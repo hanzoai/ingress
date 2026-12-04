@@ -11,9 +11,9 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	tcprouter "github.com/hanzoai/ingress/pkg/server/router/tcp"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/config/static"
+	tcprouter "hanzo.ai/ingress/pkg/server/router/tcp"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 // LocalhostCert is a PEM-encoded TLS cert with SAN IPs

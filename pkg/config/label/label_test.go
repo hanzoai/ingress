@@ -8,9 +8,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/tls"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/tls"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 func pointer[T any](v T) *T { return &v }

@@ -10,15 +10,15 @@ import (
 	"strings"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/config/runtime"
-	"github.com/hanzoai/ingress/pkg/middlewares/snicheck"
-	httpmuxer "github.com/hanzoai/ingress/pkg/muxer/http"
-	tcpmuxer "github.com/hanzoai/ingress/pkg/muxer/tcp"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
-	"github.com/hanzoai/ingress/pkg/server/provider"
-	tcpservice "github.com/hanzoai/ingress/pkg/server/service/tcp"
-	"github.com/hanzoai/ingress/pkg/tcp"
-	ingresstls "github.com/hanzoai/ingress/pkg/tls"
+	"hanzo.ai/ingress/pkg/config/runtime"
+	"hanzo.ai/ingress/pkg/middlewares/snicheck"
+	httpmuxer "hanzo.ai/ingress/pkg/muxer/http"
+	tcpmuxer "hanzo.ai/ingress/pkg/muxer/tcp"
+	"hanzo.ai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/server/provider"
+	tcpservice "hanzo.ai/ingress/pkg/server/service/tcp"
+	"hanzo.ai/ingress/pkg/tcp"
+	ingresstls "hanzo.ai/ingress/pkg/tls"
 )
 
 const maxUserPriority = math.MaxInt - 1000

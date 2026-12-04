@@ -9,8 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/ingress/pkg/middlewares/requestdecorator"
-	"github.com/hanzoai/ingress/pkg/testhelpers"
+	"hanzo.ai/ingress/pkg/middlewares/requestdecorator"
+	"hanzo.ai/ingress/pkg/testhelpers"
 )
 
 func TestMuxer(t *testing.T) {

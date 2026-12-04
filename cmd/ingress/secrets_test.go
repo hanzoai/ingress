@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ingress/pkg/config/static"
-	"github.com/hanzoai/ingress/pkg/kms"
-	"github.com/hanzoai/ingress/pkg/provider/acme"
+	"hanzo.ai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/kms"
+	"hanzo.ai/ingress/pkg/provider/acme"
 )
 
 // Every way a Cloudflare credential can reach lego: the variable, and the

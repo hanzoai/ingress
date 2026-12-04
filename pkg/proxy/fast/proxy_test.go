@@ -17,10 +17,10 @@ import (
 	"github.com/armon/go-socks5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	proxyhttputil "github.com/hanzoai/ingress/pkg/proxy/httputil"
-	"github.com/hanzoai/ingress/pkg/testhelpers"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/static"
+	proxyhttputil "hanzo.ai/ingress/pkg/proxy/httputil"
+	"hanzo.ai/ingress/pkg/testhelpers"
 )
 
 const (

@@ -7,7 +7,7 @@ import (
 	"net"
 	"syscall"
 
-	"github.com/hanzoai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/config/static"
 	"golang.org/x/sys/unix"
 )
 

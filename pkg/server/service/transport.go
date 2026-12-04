@@ -19,9 +19,9 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"github.com/spiffe/go-spiffe/v2/svid/x509svid"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	ingresstls "github.com/hanzoai/ingress/pkg/tls"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	ingresstls "hanzo.ai/ingress/pkg/tls"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 // SpiffeX509Source allows to retrieve a x509 SVID and bundle.

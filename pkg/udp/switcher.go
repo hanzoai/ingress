@@ -1,7 +1,7 @@
 package udp
 
 import (
-	"github.com/hanzoai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/safe"
 )
 
 // HandlerSwitcher is a switcher implementation of the Handler interface.

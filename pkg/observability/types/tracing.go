@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
-	ttypes "github.com/hanzoai/ingress/pkg/types"
-	"github.com/hanzoai/ingress/pkg/version"
+	ttypes "hanzo.ai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/version"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -96,7 +96,7 @@ func (c *OTelTracing) Setup(ctx context.Context, serviceName string, sampleRate 
 
 	log.Debug().Msg("OpenTelemetry tracer configured")
 
-	return tracerProvider.Tracer("github.com/hanzoai/ingress"), &tpCloser{provider: tracerProvider}, err
+	return tracerProvider.Tracer("hanzo.ai/ingress"), &tpCloser{provider: tracerProvider}, err
 }
 
 // setupExporter builds the ZAP span exporter. Endpoint is host:port — the

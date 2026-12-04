@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 // liveStore is an objectStore whose objects a test can overwrite while it serves,

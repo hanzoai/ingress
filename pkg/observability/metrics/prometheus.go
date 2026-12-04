@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/go-kit/kit/metrics"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 	stdprometheus "github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"

@@ -7,9 +7,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/middlewares/stripprefix"
-	"github.com/hanzoai/ingress/pkg/testhelpers"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/middlewares/stripprefix"
+	"hanzo.ai/ingress/pkg/testhelpers"
 )
 
 func TestStripPrefixRegex(t *testing.T) {

@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/hanzoai/ingress/pkg/rules"
+	"hanzo.ai/ingress/pkg/rules"
 	"github.com/vulcand/predicate"
 )
 

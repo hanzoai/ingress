@@ -1,6 +1,6 @@
 // Package service: zap_backend wires a ZAP-HTTP transport for selected
 // upstream backends. When a backend's host:port matches the configured
-// allowlist, requests are dialed via github.com/zap-proto/http instead of
+// allowlist, requests are dialed via zap-proto.io/http instead of
 // net/http. All other backends fall through to the wrapped RoundTripper
 // unchanged. External (client-facing) TLS is unaffected.
 //
@@ -27,13 +27,13 @@ import (
 	"sync"
 
 	"github.com/valyala/fasthttp"
-	zaphttp "github.com/zap-proto/http"
+	zaphttp "zap-proto.io/http"
 
 	"github.com/rs/zerolog/log"
 )
 
 // zapHTTPProto is the fallback protocol label used when a decoded frame
-// carries none. It matches github.com/zap-proto/http's own defaultProto so
+// carries none. It matches zap-proto.io/http's own defaultProto so
 // the reconstructed *http.Response is byte-for-byte what the previous
 // net/http ZAP-HTTP codec produced.
 const zapHTTPProto = "ZAP-HTTP/1.0"

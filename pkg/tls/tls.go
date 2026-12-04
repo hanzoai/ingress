@@ -1,6 +1,6 @@
 package tls
 
-import "github.com/hanzoai/ingress/pkg/types"
+import "hanzo.ai/ingress/pkg/types"
 
 const certificateHeader = "-----BEGIN CERTIFICATE-----\n"
 

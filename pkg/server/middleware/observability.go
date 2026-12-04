@@ -7,16 +7,16 @@ import (
 
 	"github.com/containous/alice"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	"github.com/hanzoai/ingress/pkg/middlewares/accesslog"
-	"github.com/hanzoai/ingress/pkg/middlewares/capture"
-	mmetrics "github.com/hanzoai/ingress/pkg/middlewares/metrics"
-	"github.com/hanzoai/ingress/pkg/middlewares/observability"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
-	"github.com/hanzoai/ingress/pkg/observability/metrics"
-	"github.com/hanzoai/ingress/pkg/observability/tracing"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/middlewares/accesslog"
+	"hanzo.ai/ingress/pkg/middlewares/capture"
+	mmetrics "hanzo.ai/ingress/pkg/middlewares/metrics"
+	"hanzo.ai/ingress/pkg/middlewares/observability"
+	"hanzo.ai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/observability/metrics"
+	"hanzo.ai/ingress/pkg/observability/tracing"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 )
 
 // ObservabilityMgr is a manager for observability (AccessLogs, Metrics and Tracing) enablement.

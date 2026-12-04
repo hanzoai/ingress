@@ -5,8 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/hanzoai/ingress/pkg/testhelpers"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/testhelpers"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 func TestRequestHost(t *testing.T) {

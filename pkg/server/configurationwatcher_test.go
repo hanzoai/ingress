@@ -9,11 +9,11 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/provider/aggregator"
-	"github.com/hanzoai/ingress/pkg/safe"
-	th "github.com/hanzoai/ingress/pkg/testhelpers"
-	"github.com/hanzoai/ingress/pkg/tls"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/provider/aggregator"
+	"hanzo.ai/ingress/pkg/safe"
+	th "hanzo.ai/ingress/pkg/testhelpers"
+	"hanzo.ai/ingress/pkg/tls"
 )
 
 type mockProvider struct {

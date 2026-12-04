@@ -11,7 +11,7 @@ import (
 
 	"github.com/go-acme/lego/v4/challenge/tlsalpn01"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/ip"
+	"hanzo.ai/ingress/pkg/ip"
 )
 
 var tcpFuncsV2 = map[string]func(*matchersTree, ...string) error{

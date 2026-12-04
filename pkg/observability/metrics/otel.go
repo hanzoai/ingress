@@ -2,6 +2,7 @@ package metrics
 
 import (
 	luxmetric "github.com/luxfi/metric"
+	luxmetricotel "github.com/luxfi/metric/otel"
 	"strings"
 	"context"
 	"fmt"
@@ -10,10 +11,10 @@ import (
 
 	"github.com/go-kit/kit/metrics"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/observability"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
-	"github.com/hanzoai/ingress/pkg/types"
-	"github.com/hanzoai/ingress/pkg/version"
+	"hanzo.ai/ingress/pkg/observability"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/version"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -57,7 +58,7 @@ func NewSemConvMetricRegistry(ctx context.Context, config *otypes.OTLP) (*SemCon
 		}
 	}
 
-	meter := otel.Meter("github.com/hanzoai/ingress",
+	meter := otel.Meter("hanzo.ai/ingress",
 		metric.WithInstrumentationVersion(version.Version))
 
 	httpServerRequestDuration, err := httpconv.NewServerRequestDuration(meter,
@@ -110,7 +111,7 @@ func RegisterOpenTelemetry(ctx context.Context, config *otypes.OTLP) Registry {
 		openTelemetryGaugeCollector = newOpenTelemetryGaugeCollector()
 	}
 
-	meter := otel.Meter("github.com/hanzoai/ingress",
+	meter := otel.Meter("hanzo.ai/ingress",
 		metric.WithInstrumentationVersion(version.Version))
 
 	reg := &standardRegistry{
@@ -262,7 +263,7 @@ func newExporter(config *otypes.OTLP) (sdkmetric.Exporter, error) {
 	if i := strings.IndexByte(endpoint, '/'); i >= 0 {
 		endpoint = endpoint[:i]
 	}
-	return luxmetric.NewOTelZAPExporter(luxmetric.ZAPExporterConfig{
+	return luxmetricotel.New(luxmetric.ZAPExporterConfig{
 		Endpoint: endpoint,
 		AppName:  "ingress",
 	})

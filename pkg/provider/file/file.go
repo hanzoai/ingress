@@ -18,12 +18,12 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/rs/zerolog/log"
 	"github.com/hanzoai/ingress-parser/file"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
-	"github.com/hanzoai/ingress/pkg/provider"
-	"github.com/hanzoai/ingress/pkg/safe"
-	"github.com/hanzoai/ingress/pkg/tls"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/provider"
+	"hanzo.ai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/tls"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 const providerName = "file"

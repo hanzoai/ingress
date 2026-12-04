@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 func testSignRS256(t *testing.T, priv *rsa.PrivateKey, kid string, claims map[string]any) string {

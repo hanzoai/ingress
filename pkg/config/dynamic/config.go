@@ -1,7 +1,7 @@
 package dynamic
 
 import (
-	"github.com/hanzoai/ingress/pkg/tls"
+	"hanzo.ai/ingress/pkg/tls"
 )
 
 // +k8s:deepcopy-gen=true

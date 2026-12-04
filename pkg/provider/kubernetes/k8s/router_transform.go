@@ -3,7 +3,7 @@ package k8s
 import (
 	"context"
 
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 

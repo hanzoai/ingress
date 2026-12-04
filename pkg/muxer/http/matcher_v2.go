@@ -7,8 +7,8 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/ip"
-	"github.com/hanzoai/ingress/pkg/middlewares/requestdecorator"
+	"hanzo.ai/ingress/pkg/ip"
+	"hanzo.ai/ingress/pkg/middlewares/requestdecorator"
 )
 
 var httpFuncsV2 = matcherBuilderFuncs{
