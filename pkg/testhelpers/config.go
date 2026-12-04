@@ -1,8 +1,8 @@
 package testhelpers
 
 import (
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 )
 
 // BuildConfiguration is a helper to create a configuration.

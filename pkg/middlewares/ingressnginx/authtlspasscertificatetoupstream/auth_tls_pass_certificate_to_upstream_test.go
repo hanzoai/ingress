@@ -12,10 +12,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/testhelpers"
-	"github.com/hanzoai/ingress/pkg/tls"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/testhelpers"
+	"hanzo.ai/ingress/pkg/tls"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 const (

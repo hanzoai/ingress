@@ -15,11 +15,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/config/runtime"
-	"github.com/hanzoai/ingress/pkg/proxy/httputil"
-	"github.com/hanzoai/ingress/pkg/server/provider"
-	"github.com/hanzoai/ingress/pkg/testhelpers"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/runtime"
+	"hanzo.ai/ingress/pkg/proxy/httputil"
+	"hanzo.ai/ingress/pkg/server/provider"
+	"hanzo.ai/ingress/pkg/testhelpers"
 )
 
 func pointer[T any](v T) *T { return &v }

@@ -9,12 +9,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	"github.com/hanzoai/ingress/pkg/proxy/httputil"
-	"github.com/hanzoai/ingress/pkg/server/service"
-	"github.com/hanzoai/ingress/pkg/testhelpers"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/proxy/httputil"
+	"hanzo.ai/ingress/pkg/server/service"
+	"hanzo.ai/ingress/pkg/testhelpers"
+	"hanzo.ai/ingress/pkg/types"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 )

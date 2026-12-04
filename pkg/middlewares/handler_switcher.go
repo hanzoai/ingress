@@ -3,7 +3,7 @@ package middlewares
 import (
 	"net/http"
 
-	"github.com/hanzoai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/safe"
 )
 
 // HTTPHandlerSwitcher allows hot switching of http.ServeMux.

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 // exportRoot writes the two shapes a static-site generator emits for a route

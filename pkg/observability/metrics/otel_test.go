@@ -15,8 +15,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
-	"github.com/hanzoai/ingress/pkg/version"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/version"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/otel/attribute"
 )

@@ -15,7 +15,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/observability/logs"
 	"golang.org/x/net/http/httpguts"
 )
 

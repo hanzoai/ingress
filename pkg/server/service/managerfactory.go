@@ -5,13 +5,13 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/api"
-	"github.com/hanzoai/ingress/pkg/api/dashboard"
-	"github.com/hanzoai/ingress/pkg/config/runtime"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	"github.com/hanzoai/ingress/pkg/observability/metrics"
-	"github.com/hanzoai/ingress/pkg/safe"
-	"github.com/hanzoai/ingress/pkg/server/middleware"
+	"hanzo.ai/ingress/pkg/api"
+	"hanzo.ai/ingress/pkg/api/dashboard"
+	"hanzo.ai/ingress/pkg/config/runtime"
+	"hanzo.ai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/observability/metrics"
+	"hanzo.ai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/server/middleware"
 )
 
 // ManagerFactory a factory of service manager.

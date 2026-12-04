@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ingress/pkg/kms"
-	"github.com/hanzoai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/kms"
+	"hanzo.ai/ingress/pkg/safe"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"

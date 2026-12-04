@@ -7,11 +7,11 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	"github.com/hanzoai/ingress/pkg/proxy/fast"
-	"github.com/hanzoai/ingress/pkg/proxy/httputil"
-	"github.com/hanzoai/ingress/pkg/server/service"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/proxy/fast"
+	"hanzo.ai/ingress/pkg/proxy/httputil"
+	"hanzo.ai/ingress/pkg/server/service"
 )
 
 // TransportManager manages transport used for backend communications.

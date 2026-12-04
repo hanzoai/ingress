@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"github.com/hanzoai/ingress/pkg/observability"
-	"github.com/hanzoai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/observability"
+	"hanzo.ai/ingress/pkg/observability/types"
 	otellog "go.opentelemetry.io/otel/log"
 )
 

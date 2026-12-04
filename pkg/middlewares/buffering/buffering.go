@@ -5,9 +5,9 @@ import (
 	"net/http"
 
 	"github.com/rs/zerolog"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/middlewares"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/middlewares"
+	"hanzo.ai/ingress/pkg/observability/logs"
 	oxybuffer "github.com/vulcand/oxy/v2/buffer"
 )
 

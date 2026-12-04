@@ -10,7 +10,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/config/static"
 )
 
 type entryPointRepresentation struct {

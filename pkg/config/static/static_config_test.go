@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/hanzoai/ingress/pkg/provider/acme"
+	"hanzo.ai/ingress/pkg/provider/acme"
 )
 
 func pointer[T any](v T) *T { return &v }

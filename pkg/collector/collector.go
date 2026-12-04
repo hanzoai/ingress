@@ -11,9 +11,9 @@ import (
 
 	"github.com/mitchellh/hashstructure"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	"github.com/hanzoai/ingress/pkg/redactor"
-	"github.com/hanzoai/ingress/pkg/version"
+	"hanzo.ai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/redactor"
+	"hanzo.ai/ingress/pkg/version"
 )
 
 // collectorURL URL where the stats are sent.

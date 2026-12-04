@@ -8,7 +8,7 @@ import (
 	"text/template"
 
 	"github.com/hanzoai/ingress-parser/cli"
-	"github.com/hanzoai/ingress/pkg/version"
+	"hanzo.ai/ingress/pkg/version"
 )
 
 var versionTemplate = `Version:      {{.Version}}

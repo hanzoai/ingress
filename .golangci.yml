@@ -147,15 +147,15 @@ linters:
           alias: gatev1alpha2
 
         # Ingress Kubernetes rewrites:
-        - pkg: github.com/hanzoai/ingress/v3/pkg/provider/kubernetes/crd/hanzoai/v1alpha1
+        - pkg: hanzo.ai/ingress/pkg/provider/kubernetes/crd/hanzoai/v1alpha1
           alias: ingressv1alpha1
-        - pkg: github.com/hanzoai/ingress/v3/pkg/provider/kubernetes/crd/generated/clientset/versioned
+        - pkg: hanzo.ai/ingress/pkg/provider/kubernetes/crd/generated/clientset/versioned
           alias: ingressclientset
-        - pkg: github.com/hanzoai/ingress/v3/pkg/provider/kubernetes/crd/generated/informers/externalversions
+        - pkg: hanzo.ai/ingress/pkg/provider/kubernetes/crd/generated/informers/externalversions
           alias: ingressinformers
-        - pkg: github.com/hanzoai/ingress/v3/pkg/provider/kubernetes/crd/generated/clientset/versioned/scheme
+        - pkg: hanzo.ai/ingress/pkg/provider/kubernetes/crd/generated/clientset/versioned/scheme
           alias: ingressscheme
-        - pkg: github.com/hanzoai/ingress/v3/pkg/provider/kubernetes/crd/generated/clientset/versioned/fake
+        - pkg: hanzo.ai/ingress/pkg/provider/kubernetes/crd/generated/clientset/versioned/fake
           alias: ingresscrdfake
     misspell:
       locale: US

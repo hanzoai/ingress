@@ -16,11 +16,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
-	"github.com/hanzoai/ingress/integration/try"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	"github.com/hanzoai/ingress/pkg/provider/acme"
-	"github.com/hanzoai/ingress/pkg/testhelpers"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/integration/try"
+	"hanzo.ai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/provider/acme"
+	"hanzo.ai/ingress/pkg/testhelpers"
+	"hanzo.ai/ingress/pkg/types"
 	"k8s.io/utils/strings/slices"
 )
 

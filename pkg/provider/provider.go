@@ -1,8 +1,8 @@
 package provider
 
 import (
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/safe"
 )
 
 // Provider defines methods of a provider.
