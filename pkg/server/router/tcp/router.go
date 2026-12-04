@@ -15,8 +15,8 @@ import (
 
 	"github.com/go-acme/lego/v4/challenge/tlsalpn01"
 	"github.com/rs/zerolog/log"
-	tcpmuxer "github.com/hanzoai/ingress/pkg/muxer/tcp"
-	"github.com/hanzoai/ingress/pkg/tcp"
+	tcpmuxer "hanzo.ai/ingress/pkg/muxer/tcp"
+	"hanzo.ai/ingress/pkg/tcp"
 )
 
 const (

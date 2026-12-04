@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
-	"github.com/hanzoai/ingress/integration/try"
+	"hanzo.ai/ingress/integration/try"
 )
 
 // Headers tests suite.

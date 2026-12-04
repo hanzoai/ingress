@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 // localRoot writes a small site to a temp dir and returns the path.

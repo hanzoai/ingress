@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/hanzoai/ingress/pkg/ip"
-	"github.com/hanzoai/ingress/pkg/proxy/httputil"
+	"hanzo.ai/ingress/pkg/ip"
+	"hanzo.ai/ingress/pkg/proxy/httputil"
 	"golang.org/x/net/http/httpguts"
 )
 

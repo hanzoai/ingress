@@ -14,9 +14,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	truntime "github.com/hanzoai/ingress/pkg/config/runtime"
-	"github.com/hanzoai/ingress/pkg/tcp"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	truntime "hanzo.ai/ingress/pkg/config/runtime"
+	"hanzo.ai/ingress/pkg/tcp"
 )
 
 var localhostCert = []byte(`-----BEGIN CERTIFICATE-----

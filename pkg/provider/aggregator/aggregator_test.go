@@ -9,9 +9,9 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/provider"
-	"github.com/hanzoai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/provider"
+	"hanzo.ai/ingress/pkg/safe"
 )
 
 func TestProviderAggregator_Provide(t *testing.T) {

@@ -16,10 +16,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
-	"github.com/hanzoai/ingress/integration/try"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	ingresstls "github.com/hanzoai/ingress/pkg/tls"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/integration/try"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	ingresstls "hanzo.ai/ingress/pkg/tls"
+	"hanzo.ai/ingress/pkg/types"
 	"golang.org/x/net/http2"
 )
 

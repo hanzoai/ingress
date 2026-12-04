@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/redactor"
-	"github.com/hanzoai/ingress/pkg/version"
+	"hanzo.ai/ingress/pkg/redactor"
+	"hanzo.ai/ingress/pkg/version"
 )
 
 func (h Handler) getSupportDump(rw http.ResponseWriter, req *http.Request) {

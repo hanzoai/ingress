@@ -12,9 +12,9 @@ import (
 	"strings"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	"github.com/hanzoai/ingress/pkg/observability"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/observability"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 	"go.opentelemetry.io/contrib/propagators/autoprop"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -260,7 +260,7 @@ type TracerProvider struct {
 // Tracer returns the trace.Tracer for the given options.
 // It returns specifically the Ingress Tracer when requested.
 func (t TracerProvider) Tracer(name string, options ...trace.TracerOption) trace.Tracer {
-	if name == "github.com/hanzoai/ingress" {
+	if name == "hanzo.ai/ingress" {
 		return t.tracer
 	}
 
@@ -276,7 +276,7 @@ func TracerFromContext(ctx context.Context) *Tracer {
 
 	span := trace.SpanFromContext(ctx)
 	if span != nil && span.TracerProvider() != nil {
-		tracer := span.TracerProvider().Tracer("github.com/hanzoai/ingress")
+		tracer := span.TracerProvider().Tracer("hanzo.ai/ingress")
 		if tracer, ok := tracer.(*Tracer); ok {
 			return tracer
 		}

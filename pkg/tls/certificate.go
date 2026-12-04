@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 var (

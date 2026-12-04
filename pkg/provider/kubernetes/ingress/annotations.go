@@ -4,8 +4,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/config/label"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/label"
 )
 
 const (

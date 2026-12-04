@@ -6,7 +6,7 @@ import (
 	"net"
 	"net/http"
 
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 type responseWriter struct {

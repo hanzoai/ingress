@@ -7,9 +7,9 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
-	"github.com/hanzoai/ingress/pkg/udp"
+	"hanzo.ai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/udp"
 )
 
 // UDPEntryPoints maps UDP entry points by their names.

@@ -17,7 +17,7 @@ import (
 	"strings"
 
 	luxlog "github.com/luxfi/log"
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // App builds ingress's in-process surface and returns it, for a host to
@@ -39,14 +39,14 @@ func App(brand, domain string) (*zip.App, error) {
 	app := zip.New(zip.Config{AppName: "ingress"})
 	cfg := configFromEnv()
 
-	app.Get("/_/ingress/healthz", func(c *zip.Ctx) error {
+	app.Raw("GET", "/_/ingress/healthz", func(c *zip.Ctx) error {
 		return c.JSON(http.StatusOK, map[string]any{
 			"status":  "ok",
 			"service": "ingress",
 		})
 	})
 
-	app.Get("/_/ingress/config", func(c *zip.Ctx) error {
+	app.Raw("GET", "/_/ingress/config", func(c *zip.Ctx) error {
 		// Read-only view: brand, domain, expected entrypoints. No
 		// provider credentials, no TLS material, no upstream URLs.
 		return c.JSON(http.StatusOK, map[string]any{

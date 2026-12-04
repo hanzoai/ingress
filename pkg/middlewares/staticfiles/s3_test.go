@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 // mapStore is an in-memory objectStore for hermetic tests. It exercises the real

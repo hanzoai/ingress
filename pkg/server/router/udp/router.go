@@ -6,11 +6,11 @@ import (
 	"sort"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/config/runtime"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
-	"github.com/hanzoai/ingress/pkg/server/provider"
-	udpservice "github.com/hanzoai/ingress/pkg/server/service/udp"
-	"github.com/hanzoai/ingress/pkg/udp"
+	"hanzo.ai/ingress/pkg/config/runtime"
+	"hanzo.ai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/server/provider"
+	udpservice "hanzo.ai/ingress/pkg/server/service/udp"
+	"hanzo.ai/ingress/pkg/udp"
 )
 
 // Manager is a route/router manager.

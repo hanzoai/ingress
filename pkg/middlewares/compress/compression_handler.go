@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/hanzoai/ingress/pkg/middlewares"
-	"github.com/hanzoai/ingress/pkg/middlewares/observability"
+	"hanzo.ai/ingress/pkg/middlewares"
+	"hanzo.ai/ingress/pkg/middlewares/observability"
 )
 
 const (

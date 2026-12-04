@@ -9,7 +9,7 @@ import (
 	"github.com/hanzokv/go/v9"
 	"github.com/rs/zerolog"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 	"golang.org/x/time/rate"
 )
 

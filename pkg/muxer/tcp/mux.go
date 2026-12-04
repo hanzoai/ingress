@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/rules"
-	"github.com/hanzoai/ingress/pkg/tcp"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/rules"
+	"hanzo.ai/ingress/pkg/tcp"
+	"hanzo.ai/ingress/pkg/types"
 	"github.com/vulcand/predicate"
 )
 

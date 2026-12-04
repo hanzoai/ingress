@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/config/runtime"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
-	"github.com/hanzoai/ingress/pkg/server/provider"
-	"github.com/hanzoai/ingress/pkg/udp"
+	"hanzo.ai/ingress/pkg/config/runtime"
+	"hanzo.ai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/server/provider"
+	"hanzo.ai/ingress/pkg/udp"
 )
 
 // Manager handles UDP services creation.

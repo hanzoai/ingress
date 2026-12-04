@@ -10,13 +10,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/config/runtime"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
-	"github.com/hanzoai/ingress/pkg/provider/file"
-	"github.com/hanzoai/ingress/pkg/provider/kubernetes/crd"
-	"github.com/hanzoai/ingress/pkg/provider/kubernetes/ingress"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/runtime"
+	"hanzo.ai/ingress/pkg/config/static"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/provider/file"
+	"hanzo.ai/ingress/pkg/provider/kubernetes/crd"
+	"hanzo.ai/ingress/pkg/provider/kubernetes/ingress"
 )
 
 func TestHandler_Overview(t *testing.T) {

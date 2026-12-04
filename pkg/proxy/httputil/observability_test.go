@@ -8,9 +8,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"github.com/hanzoai/ingress/pkg/middlewares/observability"
-	"github.com/hanzoai/ingress/pkg/observability/metrics"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/middlewares/observability"
+	"hanzo.ai/ingress/pkg/observability/metrics"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"

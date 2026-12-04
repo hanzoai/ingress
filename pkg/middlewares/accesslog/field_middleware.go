@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/middlewares/capture"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/middlewares/capture"
+	"hanzo.ai/ingress/pkg/observability/logs"
 	"github.com/vulcand/oxy/v2/utils"
 )
 

@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
-	th "github.com/hanzoai/ingress/pkg/testhelpers"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
+	th "hanzo.ai/ingress/pkg/testhelpers"
 	stdprometheus "github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"

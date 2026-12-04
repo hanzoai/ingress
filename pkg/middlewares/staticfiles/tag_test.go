@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 	"golang.org/x/net/html"
 )
 

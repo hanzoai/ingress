@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/hanzoai/ingress/pkg/config/label"
+	"hanzo.ai/ingress/pkg/config/label"
 )
 
 const annotationsPrefix = "hanzo.ai/"

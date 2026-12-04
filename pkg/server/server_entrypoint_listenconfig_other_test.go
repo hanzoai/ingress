@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/config/static"
 )
 
 func TestNewListenConfig(t *testing.T) {

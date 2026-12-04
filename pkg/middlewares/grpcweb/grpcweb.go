@@ -5,8 +5,8 @@ import (
 	"net/http"
 
 	"github.com/hanzoai/grpc-web/go/grpcweb"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/middlewares"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/middlewares"
 )
 
 const typeName = "GRPCWeb"

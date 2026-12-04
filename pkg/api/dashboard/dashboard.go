@@ -10,7 +10,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/webui"
+	"hanzo.ai/ingress/webui"
 )
 
 type indexTemplateData struct {

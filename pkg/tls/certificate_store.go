@@ -10,7 +10,7 @@ import (
 
 	"github.com/patrickmn/go-cache"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/safe"
 )
 
 // CertificateData holds runtime data for runtime TLS certificate handling.

@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/hanzoai/ingress/pkg/observability/metrics"
+	"hanzo.ai/ingress/pkg/observability/metrics"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog/log"
 
-	"github.com/hanzoai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/observability/logs"
 )
 
 // Seal is how the ACME state document becomes bytes at rest.

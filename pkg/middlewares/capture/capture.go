@@ -32,7 +32,7 @@ import (
 	"net"
 	"net/http"
 
-	"github.com/hanzoai/ingress/pkg/middlewares"
+	"hanzo.ai/ingress/pkg/middlewares"
 )
 
 type key string

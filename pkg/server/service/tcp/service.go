@@ -11,11 +11,11 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/config/runtime"
-	"github.com/hanzoai/ingress/pkg/healthcheck"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
-	"github.com/hanzoai/ingress/pkg/server/provider"
-	"github.com/hanzoai/ingress/pkg/tcp"
+	"hanzo.ai/ingress/pkg/config/runtime"
+	"hanzo.ai/ingress/pkg/healthcheck"
+	"hanzo.ai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/server/provider"
+	"hanzo.ai/ingress/pkg/tcp"
 )
 
 // Manager is the TCPHandlers factory.

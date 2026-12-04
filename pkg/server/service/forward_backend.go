@@ -9,7 +9,7 @@
 // This is the sibling of zap_backend.go. They are DIFFERENT protocols:
 //
 //   - zap_backend.go routes by upstream host:port over
-//     github.com/zap-proto/http (zaphttp) — a transparent HTTP transport
+//     zap-proto.io/http (zaphttp) — a transparent HTTP transport
 //     swap to a zaphttp.Server backend.
 //   - forward_backend.go routes by request-path prefix over
 //     github.com/luxfi/zap/forward — it packages the request into the
@@ -108,7 +108,7 @@ type forwardPeer struct {
 //  1. Forward leg (this file) — path-prefix routing of AI requests into the
 //     HIP-0110 Forward envelope to the gateway-relay (luxfi/zap/forward).
 //  2. ZAP-backend leg (zap_backend.go) — host:port routing of selected
-//     backends over zaphttp (github.com/zap-proto/http).
+//     backends over zaphttp (zap-proto.io/http).
 //
 // Each leg returns next unchanged when its env is empty, so with neither env
 // set this is exactly next — additive, non-breaking. The Forward leg is

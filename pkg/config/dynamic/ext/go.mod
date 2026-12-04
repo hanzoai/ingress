@@ -1,3 +1,3 @@
-module github.com/hanzoai/ingress/dynamic/ext
+module hanzo.ai/ingress/dynamic/ext
 
 go 1.26.8

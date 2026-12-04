@@ -6,9 +6,9 @@ import (
 	"net"
 	"sync"
 
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/middlewares"
-	"github.com/hanzoai/ingress/pkg/tcp"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/middlewares"
+	"hanzo.ai/ingress/pkg/tcp"
 )
 
 const typeName = "InFlightConnTCP"

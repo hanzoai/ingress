@@ -27,7 +27,7 @@ THE SOFTWARE.
 package v1alpha1
 
 import (
-	dynamic "github.com/hanzoai/ingress/pkg/config/dynamic"
+	dynamic "hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 // TLSClientConfigApplyConfiguration represents a declarative configuration of the TLSClientConfig type for use

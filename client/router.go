@@ -1,6 +1,6 @@
 // Package client — canonical client interface for Hanzo Ingress.
 //
-//	import ing "github.com/hanzoai/ingress/client"
+//	import ing "hanzo.ai/ingress/client"
 //	var r ing.Router = hanzoingress.NewRouter(cfg)
 
 package client

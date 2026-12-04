@@ -39,7 +39,7 @@ WORKDIR /src
 #
 # GOPRIVATE names what is actually private. Anything public goes through the
 # proxy, which is faster and checksum-verified.
-ENV GOPRIVATE=github.com/hanzoai/*
+ENV GOPRIVATE=hanzo.ai/*,zap-proto.io/*,github.com/hanzoai/*
 # Copy go.mod, go.sum, and the local replace target first for layer caching.
 COPY go.mod go.sum ./
 COPY pkg/config/dynamic/ext/ ./pkg/config/dynamic/ext/
@@ -60,9 +60,9 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     GOEXPERIMENT=jsonv2 CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -ldflags="-w -s \
-      -X github.com/hanzoai/ingress/v3/pkg/version.Version=${VERSION} \
-      -X github.com/hanzoai/ingress/v3/pkg/version.Codename=hanzo \
-      -X github.com/hanzoai/ingress/v3/pkg/version.BuildDate=$(date -u '+%Y-%m-%d_%I:%M:%S%p')" \
+      -X hanzo.ai/ingress/pkg/version.Version=${VERSION} \
+      -X hanzo.ai/ingress/pkg/version.Codename=hanzo \
+      -X hanzo.ai/ingress/pkg/version.BuildDate=$(date -u '+%Y-%m-%d_%I:%M:%S%p')" \
     -o /hanzo-ingress ./cmd/ingress
 
 # ---- Stage 3: Runtime ----

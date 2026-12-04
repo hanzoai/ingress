@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 // NamedHandler is a http.Handler with a name.

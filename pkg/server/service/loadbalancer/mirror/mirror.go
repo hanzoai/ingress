@@ -12,10 +12,10 @@ import (
 	"sync"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/healthcheck"
-	"github.com/hanzoai/ingress/pkg/middlewares/accesslog"
-	"github.com/hanzoai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/healthcheck"
+	"hanzo.ai/ingress/pkg/middlewares/accesslog"
+	"hanzo.ai/ingress/pkg/safe"
 )
 
 // Mirroring is an http.Handler that can mirror requests.

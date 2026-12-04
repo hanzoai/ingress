@@ -1,7 +1,7 @@
 package tcp
 
 import (
-	"github.com/hanzoai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/safe"
 )
 
 // HandlerSwitcher is a TCP handler switcher.

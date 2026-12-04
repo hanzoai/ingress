@@ -5,7 +5,7 @@ package server
 import (
 	"net"
 
-	"github.com/hanzoai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/config/static"
 )
 
 // newListenConfig creates a new net.ListenConfig for the given configuration of

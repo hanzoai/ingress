@@ -8,10 +8,10 @@ import (
 	"strings"
 
 	goauth "github.com/abbot/go-http-auth"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/middlewares"
-	"github.com/hanzoai/ingress/pkg/middlewares/accesslog"
-	"github.com/hanzoai/ingress/pkg/middlewares/observability"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/middlewares"
+	"hanzo.ai/ingress/pkg/middlewares/accesslog"
+	"hanzo.ai/ingress/pkg/middlewares/observability"
 )
 
 const (

@@ -10,9 +10,9 @@ import (
 	"github.com/go-kit/kit/util/conn"
 	gokitlog "github.com/go-kit/log"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
-	"github.com/hanzoai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/observability/logs"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/safe"
 )
 
 const (

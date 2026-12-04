@@ -15,7 +15,7 @@ fi
 
 echo "Building ${VERSION} ${CODENAME} ${DATE}"
 
-GIT_REPO_URL='github.com/hanzoai/ingress/v3/pkg/version'
+GIT_REPO_URL='hanzo.ai/ingress/pkg/version'
 GO_BUILD_CMD="go build -ldflags"
 GO_BUILD_OPT="-s -w -X ${GIT_REPO_URL}.Version=${VERSION} -X ${GIT_REPO_URL}.Codename=${CODENAME} -X ${GIT_REPO_URL}.BuildDate=${DATE}"
 

@@ -22,9 +22,9 @@ import (
 
 	"github.com/containous/alice"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"github.com/hanzoai/ingress/pkg/middlewares/capture"
-	"github.com/hanzoai/ingress/pkg/middlewares/observability"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/middlewares/capture"
+	"hanzo.ai/ingress/pkg/middlewares/observability"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"

@@ -2,7 +2,7 @@
 
 set -e -o pipefail
 
-PROJECT_MODULE="github.com/hanzoai/ingress"
+PROJECT_MODULE="hanzo.ai/ingress"
 MODULE_VERSION=""
 KUBE_VERSION=v0.34.3
 CURRENT_DIR="$(pwd)"

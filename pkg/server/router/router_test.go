@@ -16,14 +16,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/config/runtime"
-	"github.com/hanzoai/ingress/pkg/middlewares/requestdecorator"
-	httpmuxer "github.com/hanzoai/ingress/pkg/muxer/http"
-	"github.com/hanzoai/ingress/pkg/server/middleware"
-	"github.com/hanzoai/ingress/pkg/server/service"
-	"github.com/hanzoai/ingress/pkg/testhelpers"
-	ingresstls "github.com/hanzoai/ingress/pkg/tls"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/runtime"
+	"hanzo.ai/ingress/pkg/middlewares/requestdecorator"
+	httpmuxer "hanzo.ai/ingress/pkg/muxer/http"
+	"hanzo.ai/ingress/pkg/server/middleware"
+	"hanzo.ai/ingress/pkg/server/service"
+	"hanzo.ai/ingress/pkg/testhelpers"
+	ingresstls "hanzo.ai/ingress/pkg/tls"
 )
 
 func TestRouterManager_Get(t *testing.T) {

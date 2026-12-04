@@ -16,10 +16,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"github.com/hanzoai/ingress/pkg/config/static"
-	"github.com/hanzoai/ingress/pkg/middlewares/requestdecorator"
-	tcprouter "github.com/hanzoai/ingress/pkg/server/router/tcp"
-	"github.com/hanzoai/ingress/pkg/tcp"
+	"hanzo.ai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/middlewares/requestdecorator"
+	tcprouter "hanzo.ai/ingress/pkg/server/router/tcp"
+	"hanzo.ai/ingress/pkg/tcp"
 	"golang.org/x/net/http2"
 )
 

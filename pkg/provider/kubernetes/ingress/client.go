@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/provider/kubernetes/k8s"
-	"github.com/hanzoai/ingress/pkg/types"
-	ingressversion "github.com/hanzoai/ingress/pkg/version"
+	"hanzo.ai/ingress/pkg/provider/kubernetes/k8s"
+	"hanzo.ai/ingress/pkg/types"
+	ingressversion "hanzo.ai/ingress/pkg/version"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	netv1 "k8s.io/api/networking/v1"

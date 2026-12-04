@@ -6,8 +6,8 @@ import (
 	"reflect"
 
 	"github.com/mitchellh/copystructure"
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
-	"github.com/hanzoai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/types"
 	"mvdan.cc/xurls/v2"
 )
 

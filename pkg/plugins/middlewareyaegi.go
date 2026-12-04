@@ -13,7 +13,7 @@ import (
 	"github.com/mitchellh/mapstructure"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	"github.com/hanzoai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/observability/logs"
 	"github.com/hanzoai/yaegi/interp"
 	"github.com/hanzoai/yaegi/stdlib"
 	"github.com/hanzoai/yaegi/stdlib/syscall"

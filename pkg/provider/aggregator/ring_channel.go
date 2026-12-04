@@ -1,7 +1,7 @@
 package aggregator
 
 import (
-	"github.com/hanzoai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 // RingChannel implements a channel in a way that never blocks the writer.

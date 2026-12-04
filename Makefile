@@ -73,9 +73,9 @@ build: binary
 binary: generate-webui dist
 	@echo SHA: $(VERSION) $(CODENAME) $(DATE)
 	CGO_ENABLED=0 GOGC=${GOGC} GOOS=${GOOS} GOARCH=${GOARCH} go build ${FLAGS[*]} -ldflags "-s -w \
-    -X github.com/hanzoai/ingress/v3/pkg/version.Version=$(VERSION) \
-    -X github.com/hanzoai/ingress/v3/pkg/version.Codename=$(CODENAME) \
-    -X github.com/hanzoai/ingress/v3/pkg/version.BuildDate=$(DATE)" \
+    -X hanzo.ai/ingress/pkg/version.Version=$(VERSION) \
+    -X hanzo.ai/ingress/pkg/version.Codename=$(CODENAME) \
+    -X hanzo.ai/ingress/pkg/version.BuildDate=$(DATE)" \
     -installsuffix nocgo -o "./dist/${GOOS}/${GOARCH}/$(BIN_NAME)" ./cmd/ingress
 
 binary-linux-arm64: export GOOS := linux

@@ -14,7 +14,7 @@ import (
 	"sync"
 
 	"github.com/rs/zerolog/log"
-	proxyhttputil "github.com/hanzoai/ingress/pkg/proxy/httputil"
+	proxyhttputil "hanzo.ai/ingress/pkg/proxy/httputil"
 	"github.com/valyala/fasthttp"
 	"golang.org/x/net/http/httpguts"
 )

@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stvp/go-udp-testing"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	otypes "github.com/hanzoai/ingress/pkg/observability/types"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 )
 
 func TestDatadog(t *testing.T) {
