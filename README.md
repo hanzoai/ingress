@@ -421,3 +421,7 @@ middleware set and the entrypoint/router/service vocabulary come from. The
 upstream copyright is preserved in `LICENSE.md`. Anything above that describes
 Hanzo-specific deployment, naming or the HIP-0106 in-process mount is ours; the
 proxy core is theirs.
+
+## Hanzo Consensus architecture
+
+Ingress is the unified L4/L7 traffic plane, with planned consensus-backed writer pinning and protocol-aware failover. Retire `hanzo-ha-proxy` only after parity tests. Routing and health checks never grant writer authority; the storage mutation boundary enforces fencing. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md).
