@@ -422,6 +422,6 @@ upstream copyright is preserved in `LICENSE.md`. Anything above that describes
 Hanzo-specific deployment, naming or the HIP-0106 in-process mount is ours; the
 proxy core is theirs.
 
-## Hanzo Consensus architecture
+## Hanzo HA & Quasar Consensus architecture
 
-Ingress is the unified L4/L7 traffic plane, with planned consensus-backed writer pinning and protocol-aware failover. Retire `hanzo-ha-proxy` only after parity tests. Routing and health checks never grant writer authority; the storage mutation boundary enforces fencing. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md).
+Hanzo Ingress (`hanzoai/ingress`) is the unified L4/L7 traffic plane with native Quasar consensus-backed writer pinning and protocol-aware failover coordinated by Hanzo HA (`hanzoai/ha`, backed by `github.com/luxfi/consensus/protocol/quasar`). The standalone `hanzo-ha-proxy` is transitional and is being retired and absorbed into `hanzoai/ingress` once parity tests pass. Rendezvous hashing in `hanzoai/ha` proposes placement preferences only; Quasar/Kine coordination provides fenced writer ownership. Routing and health checks never grant writer authority; the storage mutation boundary enforces fencing. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md) and [HIP-0520](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0520-serving-topology.md).
