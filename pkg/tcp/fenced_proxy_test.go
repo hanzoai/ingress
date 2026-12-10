@@ -1,0 +1,222 @@
+package tcp
+
+import (
+	"context"
+	"io"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hanzoai/ha"
+	haingress "github.com/hanzoai/ha/ingress"
+	"github.com/hanzoai/ha/quasarha"
+	"github.com/hanzoai/ha/topology"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+)
+
+func startEchoTCPServer(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	return ln.Addr().String(), func() {
+		_ = ln.Close()
+		<-done
+	}
+}
+
+func newTestQuasarAuthority(t *testing.T) *quasarha.Authority {
+	t.Helper()
+	v1, err := quasarha.GenerateVoter("voter-1", "az-1", 1)
+	require.NoError(t, err)
+	v2, err := quasarha.GenerateVoter("voter-2", "az-2", 1)
+	require.NoError(t, err)
+	v3, err := quasarha.GenerateVoter("voter-3", "az-3", 1)
+	require.NoError(t, err)
+
+	auth, err := quasarha.NewAuthority(quasarha.AuthorityConfig{
+		Domain:  quasarha.DomainIngress,
+		Profile: topology.ProfileCFT3,
+		Voters:  []quasarha.VoterSigner{v1, v2, v3},
+	})
+	require.NoError(t, err)
+	return auth
+}
+
+func TestFencedProxy_DrainsConnectionsOnEpochChange(t *testing.T) {
+	backendAddr, stopBackend := startEchoTCPServer(t)
+	defer stopBackend()
+
+	dm := NewDialerManager(nil)
+	dm.Update(map[string]*dynamic.TCPServersTransport{"default@internal": {}})
+	dialer, err := dm.Build(&dynamic.TCPServersLoadBalancer{}, false)
+	require.NoError(t, err)
+	proxy, err := NewProxy(backendAddr, dialer)
+	require.NoError(t, err)
+
+	tracker := haingress.NewEpochConnectionTracker()
+	fenced, err := NewFencedProxy(proxy, FencedProxyOptions{
+		RouteName: "pg-rw",
+		Epoch:     1,
+		Tracker:   tracker,
+	})
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		fenced.ServeTCP(c.(*net.TCPConn))
+	}()
+
+	client, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer client.Close()
+
+	// Verify active TCP echo works at epoch 1.
+	_, err = client.Write([]byte("ping"))
+	require.NoError(t, err)
+	buf := make([]byte, 4)
+	_, err = io.ReadFull(client, buf)
+	require.NoError(t, err)
+	assert.Equal(t, "ping", string(buf))
+
+	// Failover advances pg-rw to epoch 2: active epoch-1 connection must be drained/closed.
+	closed := tracker.AdvanceEpoch("pg-rw", 2)
+	assert.Equal(t, 1, closed)
+
+	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = client.Read(buf)
+	assert.Error(t, err, "client connection must be closed when writer epoch advances")
+
+	select {
+	case <-served:
+	case <-time.After(2 * time.Second):
+		t.Fatal("FencedProxy.ServeTCP did not exit after epoch drain")
+	}
+}
+
+func TestFencedProxy_RejectsStaleEpochAndInvalidQuasarCert(t *testing.T) {
+	var dialed atomic.Int32
+	stubHandler := HandlerFunc(func(conn WriteCloser) {
+		dialed.Add(1)
+		_ = conn.Close()
+	})
+
+	tracker := haingress.NewEpochConnectionTracker()
+	tracker.AdvanceEpoch("pg-rw", 5)
+
+	// 1. Stale epoch (epoch 4 < active epoch 5) must be rejected before handler runs.
+	staleProxy, err := NewFencedProxy(stubHandler, FencedProxyOptions{
+		RouteName: "pg-rw",
+		Epoch:     4,
+		Tracker:   tracker,
+	})
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		staleProxy.ServeTCP(c.(*net.TCPConn))
+	}()
+
+	client, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer client.Close()
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 1)
+	_, err = client.Read(buf)
+	assert.Error(t, err)
+	assert.Equal(t, int32(0), dialed.Load(), "stale epoch connection must not reach backend handler")
+
+	// 2. Invalid Quasar certificate must be rejected even at a current epoch.
+	auth := newTestQuasarAuthority(t)
+	badCertProxy, err := NewFencedProxy(stubHandler, FencedProxyOptions{
+		RouteName: "pg-rw",
+		Epoch:     5,
+		Tracker:   tracker,
+		Authority: auth,
+		Cert:      nil, // missing cert
+	})
+	require.NoError(t, err)
+
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		badCertProxy.ServeTCP(c.(*net.TCPConn))
+	}()
+
+	client2, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer client2.Close()
+	_ = client2.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = client2.Read(buf)
+	assert.Error(t, err)
+	assert.Equal(t, int32(0), dialed.Load(), "uncertified connection must not reach backend handler")
+
+	// 3. Valid Quasar certificate + current epoch + monotonic EpochFence succeeds.
+	leaseVal := ha.Lease{Key: "pg/primary", Owner: ha.Member{ID: "pg-1", Addr: "10.0.0.1:5432"}, Round: 5}
+	cert, err := auth.CertifyLease(context.Background(), leaseVal)
+	require.NoError(t, err)
+
+	fence := ha.NewEpochFence()
+	goodProxy, err := NewFencedProxy(stubHandler, FencedProxyOptions{
+		RouteName: "pg-rw",
+		Epoch:     5,
+		Tracker:   tracker,
+		Lease:     &leaseVal,
+		Fence:     fence,
+		Authority: auth,
+		Cert:      cert,
+	})
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		goodProxy.ServeTCP(c.(*net.TCPConn))
+	}()
+
+	client3, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer client3.Close()
+	<-done
+	assert.Equal(t, int32(1), dialed.Load(), "certified current-epoch connection must reach backend handler")
+}
