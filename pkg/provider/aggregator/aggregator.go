@@ -97,6 +97,10 @@ func NewProviderAggregator(conf static.Providers) *ProviderAggregator {
 		p.quietAddProvider(conf.KubernetesGateway)
 	}
 
+	if conf.QuasarHA != nil {
+		p.quietAddProvider(conf.QuasarHA)
+	}
+
 	return p
 }
 
