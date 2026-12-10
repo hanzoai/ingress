@@ -2,15 +2,20 @@ package quasarha
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/hanzoai/ha"
 	haingress "github.com/hanzoai/ha/ingress"
+	hakine "github.com/hanzoai/ha/kine"
+	"github.com/hanzoai/ha/lease"
 	haquasar "github.com/hanzoai/ha/quasarha"
+	"github.com/hanzoai/ha/topology"
 	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/dynamic"
@@ -23,6 +28,10 @@ const (
 	ProviderName = "quasarha"
 
 	defaultPollInterval = 2 * time.Second
+
+	// Canonical lease keys shared with hanzoai/ha adapters (SQLCoordinator / KVCoordinator).
+	CanonicalPGWriterLeaseKey = "/hanzo/ha/pg/writer"
+	CanonicalKVMasterLeaseKey = "/hanzo/ha/kv/master"
 )
 
 // ListenerSpec describes one canonical HA Proxy listener absorbed natively by
@@ -34,16 +43,21 @@ type ListenerSpec struct {
 	Protocol   haingress.Protocol
 	Mode       haingress.RouteMode
 	LeaseKey   string
+	TargetPort int
+	Domain     haquasar.Domain
+	Probe      string
 }
 
-// DefaultHAListeners returns the canonical HA Proxy listener table absorbed by
-// Hanzo Ingress:
-//   - :5435 PG RW (pinned writer)
-//   - :9655 PG ZAP (pinned writer)
-//   - :5436 PG RO (healthy pool)
-//   - :6381 KV (pinned writer)
-//   - :9005 S3 (healthy pool)
-//   - :8085 / :8086 / :8087 AI (healthy pools)
+// DefaultHAListeners returns the canonical 8-port HA Proxy listener table
+// absorbed by Hanzo Ingress:
+//   - :5435 PG RW   (pinned writer, /hanzo/ha/pg/writer, DomainDataSQL)
+//   - :9655 PG ZAP  (pinned writer, shares /hanzo/ha/pg/writer with ZAP port mapping, DomainDataSQL)
+//   - :5436 PG RO   (healthy pool, local-first 10:1)
+//   - :6381 KV      (pinned writer, /hanzo/ha/kv/master, DomainDataKV)
+//   - :9005 S3      (healthy pool, HTTP)
+//   - :8085 AI Enso (healthy pool, HTTP)
+//   - :8086 AI Zen  (healthy pool, HTTP)
+//   - :8087 AI Kai  (healthy pool, HTTP)
 func DefaultHAListeners() []ListenerSpec {
 	return []ListenerSpec{
 		{
@@ -52,7 +66,9 @@ func DefaultHAListeners() []ListenerSpec {
 			Address:    ":5435",
 			Protocol:   haingress.ProtocolTCP,
 			Mode:       haingress.ModePinnedWriter,
-			LeaseKey:   "data/sql/primary",
+			LeaseKey:   CanonicalPGWriterLeaseKey,
+			Domain:     haquasar.DomainDataSQL,
+			Probe:      "pg",
 		},
 		{
 			Name:       "pg-zap",
@@ -60,7 +76,10 @@ func DefaultHAListeners() []ListenerSpec {
 			Address:    ":9655",
 			Protocol:   haingress.ProtocolTCP,
 			Mode:       haingress.ModePinnedWriter,
-			LeaseKey:   "data/sql/zap-primary",
+			LeaseKey:   CanonicalPGWriterLeaseKey,
+			TargetPort: 9652,
+			Domain:     haquasar.DomainDataSQL,
+			Probe:      "tcp",
 		},
 		{
 			Name:       "pg-ro",
@@ -68,6 +87,7 @@ func DefaultHAListeners() []ListenerSpec {
 			Address:    ":5436",
 			Protocol:   haingress.ProtocolTCP,
 			Mode:       haingress.ModeHealthyPool,
+			Probe:      "pg",
 		},
 		{
 			Name:       "kv",
@@ -75,7 +95,9 @@ func DefaultHAListeners() []ListenerSpec {
 			Address:    ":6381",
 			Protocol:   haingress.ProtocolTCP,
 			Mode:       haingress.ModePinnedWriter,
-			LeaseKey:   "data/kv/master",
+			LeaseKey:   CanonicalKVMasterLeaseKey,
+			Domain:     haquasar.DomainDataKV,
+			Probe:      "kv",
 		},
 		{
 			Name:       "s3",
@@ -83,6 +105,7 @@ func DefaultHAListeners() []ListenerSpec {
 			Address:    ":9005",
 			Protocol:   haingress.ProtocolHTTP,
 			Mode:       haingress.ModeHealthyPool,
+			Probe:      "http",
 		},
 		{
 			Name:       "ai-8085",
@@ -90,6 +113,7 @@ func DefaultHAListeners() []ListenerSpec {
 			Address:    ":8085",
 			Protocol:   haingress.ProtocolHTTP,
 			Mode:       haingress.ModeHealthyPool,
+			Probe:      "http",
 		},
 		{
 			Name:       "ai-8086",
@@ -97,6 +121,7 @@ func DefaultHAListeners() []ListenerSpec {
 			Address:    ":8086",
 			Protocol:   haingress.ProtocolHTTP,
 			Mode:       haingress.ModeHealthyPool,
+			Probe:      "http",
 		},
 		{
 			Name:       "ai-8087",
@@ -104,34 +129,84 @@ func DefaultHAListeners() []ListenerSpec {
 			Address:    ":8087",
 			Protocol:   haingress.ProtocolHTTP,
 			Mode:       haingress.ModeHealthyPool,
+			Probe:      "http",
 		},
 	}
 }
 
+// VoterConfig declares the public-key-only identity of one Quasar consensus
+// voter for static YAML/TOML/JSON configuration. Ingress never holds voter
+// private signing keys.
+type VoterConfig struct {
+	NodeID      string `description:"Stable voter node ID." json:"nodeID,omitempty" toml:"nodeID,omitempty" yaml:"nodeID,omitempty" export:"true"`
+	FaultDomain string `description:"Voter fault domain (must satisfy quorum profile placement)." json:"faultDomain,omitempty" toml:"faultDomain,omitempty" yaml:"faultDomain,omitempty" export:"true"`
+	PublicKey   string `description:"Base64-encoded FIPS 204 ML-DSA-65 public key." json:"publicKey,omitempty" toml:"publicKey,omitempty" yaml:"publicKey,omitempty"`
+	Weight      uint64 `description:"Voting weight (defaults to 1)." json:"weight,omitempty" toml:"weight,omitempty" yaml:"weight,omitempty" export:"true"`
+	KeyVersion  uint32 `description:"Key version (defaults to 1)." json:"keyVersion,omitempty" toml:"keyVersion,omitempty" yaml:"keyVersion,omitempty" export:"true"`
+}
+
+// MemberConfig describes one backend member in a declarative healthy pool.
+type MemberConfig struct {
+	ID   string `description:"Stable member node ID." json:"id,omitempty" toml:"id,omitempty" yaml:"id,omitempty" export:"true"`
+	Addr string `description:"Reachable host:port address." json:"addr,omitempty" toml:"addr,omitempty" yaml:"addr,omitempty" export:"true"`
+}
+
+// ListenerConfig declares a pinned-writer or healthy-pool listener in static
+// Hanzo Ingress configuration (replacing hanzo-ha-proxy listeners).
+type ListenerConfig struct {
+	Name        string         `description:"Route and service name (e.g. pg-rw, pg-zap, pg-ro, kv, s3, ai-8085)." json:"name,omitempty" toml:"name,omitempty" yaml:"name,omitempty" export:"true"`
+	EntryPoint  string         `description:"Hanzo Ingress entrypoint name (defaults to name)." json:"entryPoint,omitempty" toml:"entryPoint,omitempty" yaml:"entryPoint,omitempty" export:"true"`
+	Address     string         `description:"Bind address when autoEntryPoints is enabled (e.g. :5435)." json:"address,omitempty" toml:"address,omitempty" yaml:"address,omitempty" export:"true"`
+	Protocol    string         `description:"Listener protocol: tcp or http." json:"protocol,omitempty" toml:"protocol,omitempty" yaml:"protocol,omitempty" export:"true"`
+	Mode        string         `description:"Routing mode: pinned_writer or healthy_pool." json:"mode,omitempty" toml:"mode,omitempty" yaml:"mode,omitempty" export:"true"`
+	LeaseKey    string         `description:"Authoritative lease key in Kine/Quasar store (for pinned_writer)." json:"leaseKey,omitempty" toml:"leaseKey,omitempty" yaml:"leaseKey,omitempty" export:"true"`
+	TargetPort  int            `description:"Optional backend port override applied to resolved writer host (e.g. 9652 for pg-zap sharing /hanzo/ha/pg/writer)." json:"targetPort,omitempty" toml:"targetPort,omitempty" yaml:"targetPort,omitempty" export:"true"`
+	Domain      string         `description:"Expected Quasar certificate domain (e.g. data.sql, data.kv, ingress)." json:"domain,omitempty" toml:"domain,omitempty" yaml:"domain,omitempty" export:"true"`
+	Probe       string         `description:"Health probe type: pg, kv, http, tcp, or none." json:"probe,omitempty" toml:"probe,omitempty" yaml:"probe,omitempty" export:"true"`
+	LocalMember *MemberConfig  `description:"Optional local-first backend member (weight 10 vs 1)." json:"localMember,omitempty" toml:"localMember,omitempty" yaml:"localMember,omitempty" export:"true"`
+	Members     []MemberConfig `description:"Backend pool members (for healthy_pool)." json:"members,omitempty" toml:"members,omitempty" yaml:"members,omitempty" export:"true"`
+}
+
 type routeState struct {
-	epoch  uint64
-	lease  ha.Lease
-	cert   *haquasar.LeaseCertificate
-	fenced bool
+	epoch     uint64
+	lease     ha.Lease
+	cert      *haquasar.LeaseCertificate
+	expiresAt time.Time
+	domain    haquasar.Domain
+	fenced    bool
 }
 
 // Provider integrates github.com/hanzoai/ha/ingress.DynamicProvider into Hanzo
 // Ingress as a native dynamic configuration provider with Quasar-backed writer
-// pinning, monotonic epoch fencing, and active stale-connection draining.
+// pinning, per-domain ML-DSA-65 verification, monotonic epoch fencing, and
+// active stale-connection draining.
 type Provider struct {
-	PollInterval ptypes.Duration `description:"Reconciliation interval for Quasar HA leases and pools." json:"pollInterval,omitempty" toml:"pollInterval,omitempty" yaml:"pollInterval,omitempty" export:"true"`
+	PollInterval    ptypes.Duration  `description:"Reconciliation interval for Quasar HA leases and pools." json:"pollInterval,omitempty" toml:"pollInterval,omitempty" yaml:"pollInterval,omitempty" export:"true"`
+	KineEndpoints   []string         `description:"Hanzo Kine / etcd v3 endpoints for read-only writer lease observation." json:"kineEndpoints,omitempty" toml:"kineEndpoints,omitempty" yaml:"kineEndpoints,omitempty" export:"true"`
+	LocalNodeID     string           `description:"Local node identifier for local-first healthy pool affinity." json:"localNodeID,omitempty" toml:"localNodeID,omitempty" yaml:"localNodeID,omitempty" export:"true"`
+	QuorumProfile   string           `description:"Quasar quorum profile (cft-3-2of3, cft-5-3of5, bft-4-3of4, bft-5-4of5, bft-7-5of7-hip0125)." json:"quorumProfile,omitempty" toml:"quorumProfile,omitempty" yaml:"quorumProfile,omitempty" export:"true"`
+	Voters          []VoterConfig    `description:"Committed public keys of Quasar consensus voters (verify-only; no private keys)." json:"voters,omitempty" toml:"voters,omitempty" yaml:"voters,omitempty" export:"true"`
+	AutoEntryPoints bool             `description:"Automatically register missing static EntryPoints for configured listeners (or DefaultHAListeners)." json:"autoEntryPoints,omitempty" toml:"autoEntryPoints,omitempty" yaml:"autoEntryPoints,omitempty" export:"true"`
+	Listeners       []ListenerConfig `description:"Declarative HA listener definitions (pinned writers and healthy pools)." json:"listeners,omitempty" toml:"listeners,omitempty" yaml:"listeners,omitempty" export:"true"`
 
-	dynamic   *haingress.DynamicProvider
-	tracker   *haingress.EpochConnectionTracker
-	authority *haquasar.Authority
-	fence     *ha.EpochFence
+	dynamic     *haingress.DynamicProvider
+	tracker     *haingress.EpochConnectionTracker
+	authority   *haquasar.Authority
+	authorities map[haquasar.Domain]*haquasar.Authority
+	routeDomain map[string]haquasar.Domain
+	routePort   map[string]int
+	store       lease.Store
+	fence       *ha.EpochFence
+	now         func() time.Time
+	bootstrapped bool
 
 	mu     sync.RWMutex
 	states map[string]routeState
 }
 
-// New constructs a QuasarHA provider backed by dp and optional Quasar authority.
-// If dp is nil, a fresh ha/ingress.DynamicProvider is created.
+// New constructs a QuasarHA provider backed by dp and optional default Quasar
+// authority. Additional per-domain verifiers (e.g. DomainDataSQL, DomainDataKV)
+// can be installed via SetDomainAuthority.
 func New(dp *haingress.DynamicProvider, authority *haquasar.Authority) *Provider {
 	var tracker *haingress.EpochConnectionTracker
 	if dp == nil {
@@ -140,14 +215,22 @@ func New(dp *haingress.DynamicProvider, authority *haquasar.Authority) *Provider
 	} else {
 		tracker = dp.Tracker()
 	}
-	return &Provider{
+	p := &Provider{
 		PollInterval: ptypes.Duration(defaultPollInterval),
 		dynamic:      dp,
 		tracker:      tracker,
 		authority:    authority,
+		authorities:  make(map[haquasar.Domain]*haquasar.Authority),
+		routeDomain:  make(map[string]haquasar.Domain),
+		routePort:    make(map[string]int),
 		fence:        ha.NewEpochFence(),
+		now:          time.Now,
 		states:       make(map[string]routeState),
 	}
+	if authority != nil {
+		p.authorities[authority.Domain()] = authority
+	}
+	return p
 }
 
 // SetDefaults sets the default provider values.
@@ -155,8 +238,134 @@ func (p *Provider) SetDefaults() {
 	p.PollInterval = ptypes.Duration(defaultPollInterval)
 }
 
-// Init initializes internal provider state.
+// SetClock overrides the clock used for lease expiry validation (for tests).
+func (p *Provider) SetClock(now func() time.Time) {
+	if now == nil {
+		now = time.Now
+	}
+	p.mu.Lock()
+	p.now = now
+	p.mu.Unlock()
+}
+
+// SetStore injects a read-only lease.Store used during declarative Init()
+// instead of dialing KineEndpoints (useful for QuorumStore or tests).
+func (p *Provider) SetStore(store lease.Store) {
+	p.mu.Lock()
+	p.store = store
+	p.mu.Unlock()
+}
+
+// SetDomainAuthority installs a domain-specific Quasar verifier (typically
+// built via ha/quasarha.NewVerifier) and optionally binds route names to it.
+func (p *Provider) SetDomainAuthority(domain haquasar.Domain, auth *haquasar.Authority, routes ...string) {
+	p.mu.Lock()
+	if p.authorities == nil {
+		p.authorities = make(map[haquasar.Domain]*haquasar.Authority)
+	}
+	if p.routeDomain == nil {
+		p.routeDomain = make(map[string]haquasar.Domain)
+	}
+	if auth != nil {
+		p.authorities[domain] = auth
+	}
+	for _, r := range routes {
+		if r != "" {
+			p.routeDomain[r] = domain
+		}
+	}
+	p.mu.Unlock()
+}
+
+// EffectiveEntryPoints returns the entrypoint name -> bind address map needed
+// when AutoEntryPoints is enabled in static configuration.
+func (p *Provider) EffectiveEntryPoints() map[string]string {
+	out := make(map[string]string)
+	if len(p.Listeners) > 0 {
+		for _, l := range p.Listeners {
+			if l.Address == "" {
+				continue
+			}
+			ep := l.EntryPoint
+			if ep == "" {
+				ep = l.Name
+			}
+			if ep != "" {
+				out[ep] = l.Address
+			}
+		}
+		return out
+	}
+	for _, d := range DefaultHAListeners() {
+		out[d.EntryPoint] = d.Address
+	}
+	return out
+}
+
+func resolveQuorumProfile(name string) (topology.QuorumProfile, bool, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "":
+		return topology.QuorumProfile{}, false, nil
+	case "cft-3-2of3", "cft3":
+		return topology.ProfileCFT3, true, nil
+	case "cft-5-3of5", "cft5":
+		return topology.ProfileCFT5, true, nil
+	case "bft-4-3of4", "bft4":
+		return topology.ProfileBFT4, true, nil
+	case "bft-5-4of5", "bft5":
+		return topology.ProfileBFT5, true, nil
+	case "bft-7-5of7-hip0125", "bft7", "hip0125":
+		return topology.ProfileBFT7HIP0125, true, nil
+	default:
+		return topology.QuorumProfile{}, false, fmt.Errorf("quasarha: unknown quorumProfile %q", name)
+	}
+}
+
+func probeFuncForName(name string) haingress.ProbeFunc {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "pg", "postgres", "postgresql":
+		return haingress.ProbePG
+	case "kv", "redis", "resp":
+		return haingress.ProbeKV
+	case "http", "https":
+		return haingress.ProbeHTTP
+	case "tcp":
+		return haingress.ProbeTCP
+	case "none":
+		return func(string) bool { return true }
+	default:
+		return nil
+	}
+}
+
+func parsePublicVoters(cfgs []VoterConfig) ([]haquasar.PublicVoter, error) {
+	voters := make([]haquasar.PublicVoter, len(cfgs))
+	for i, vc := range cfgs {
+		pubBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(vc.PublicKey))
+		if err != nil {
+			return nil, fmt.Errorf("quasarha: decode voter %q publicKey: %w", vc.NodeID, err)
+		}
+		voters[i] = haquasar.PublicVoter{
+			NodeID:      strings.TrimSpace(vc.NodeID),
+			FaultDomain: strings.TrimSpace(vc.FaultDomain),
+			PublicKey:   pubBytes,
+			Weight:      vc.Weight,
+			KeyVersion:  vc.KeyVersion,
+		}
+	}
+	return voters, nil
+}
+
+// Init initializes internal provider state, builds verify-only per-domain
+// Quasar authorities from Voters, connects read-only Kine store if configured,
+// and registers declarative Listeners onto the underlying DynamicProvider.
 func (p *Provider) Init() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.now == nil {
+		p.now = time.Now
+	}
 	if p.tracker == nil {
 		if p.dynamic != nil {
 			p.tracker = p.dynamic.Tracker()
@@ -165,7 +374,7 @@ func (p *Provider) Init() error {
 		}
 	}
 	if p.dynamic == nil {
-		p.dynamic = haingress.NewDynamicProvider(p.tracker, nil)
+		p.dynamic = haingress.NewDynamicProvider(p.tracker, p.now)
 	}
 	if p.fence == nil {
 		p.fence = ha.NewEpochFence()
@@ -173,9 +382,164 @@ func (p *Provider) Init() error {
 	if p.states == nil {
 		p.states = make(map[string]routeState)
 	}
+	if p.authorities == nil {
+		p.authorities = make(map[haquasar.Domain]*haquasar.Authority)
+	}
+	if p.routeDomain == nil {
+		p.routeDomain = make(map[string]haquasar.Domain)
+	}
+	if p.routePort == nil {
+		p.routePort = make(map[string]int)
+	}
+	if p.authority != nil {
+		if _, exists := p.authorities[p.authority.Domain()]; !exists {
+			p.authorities[p.authority.Domain()] = p.authority
+		}
+	}
 	if p.PollInterval <= 0 {
 		p.PollInterval = ptypes.Duration(defaultPollInterval)
 	}
+
+	if p.bootstrapped {
+		return nil
+	}
+	p.bootstrapped = true
+
+	// Build verify-only per-domain Quasar authorities if public voters are configured.
+	var pubVoters []haquasar.PublicVoter
+	var verifierOpts []haquasar.VerifierOption
+	if len(p.Voters) > 0 {
+		var err error
+		pubVoters, err = parsePublicVoters(p.Voters)
+		if err != nil {
+			return err
+		}
+		if prof, ok, err := resolveQuorumProfile(p.QuorumProfile); err != nil {
+			return err
+		} else if ok {
+			verifierOpts = append(verifierOpts, haquasar.WithProfile(prof))
+		}
+		// Pre-build canonical verifiers for SQL, KV, and Ingress domains.
+		for _, dom := range []haquasar.Domain{haquasar.DomainDataSQL, haquasar.DomainDataKV, haquasar.DomainIngress} {
+			if _, exists := p.authorities[dom]; exists {
+				continue
+			}
+			v, err := haquasar.NewVerifier(pubVoters, dom, verifierOpts...)
+			if err != nil {
+				return fmt.Errorf("quasarha: build verifier for domain %q: %w", dom, err)
+			}
+			p.authorities[dom] = v
+		}
+	}
+
+	// Build read-only Kine store if KineEndpoints are provided and no store was injected.
+	if p.store == nil && len(p.KineEndpoints) > 0 {
+		p.store = hakine.NewStore(hakine.Config{
+			Endpoints: p.KineEndpoints,
+		})
+	}
+
+	// Bootstrap declarative Listeners (if configured).
+	if len(p.Listeners) > 0 {
+		for _, lc := range p.Listeners {
+			name := strings.TrimSpace(lc.Name)
+			if name == "" {
+				return errors.New("quasarha: listener name is required")
+			}
+			ep := strings.TrimSpace(lc.EntryPoint)
+			if ep == "" {
+				ep = name
+			}
+			proto := haingress.ProtocolTCP
+			if strings.EqualFold(strings.TrimSpace(lc.Protocol), string(haingress.ProtocolHTTP)) {
+				proto = haingress.ProtocolHTTP
+			}
+			probe := probeFuncForName(lc.Probe)
+			mode := strings.ToLower(strings.TrimSpace(lc.Mode))
+			if mode == "" {
+				if lc.LeaseKey != "" {
+					mode = string(haingress.ModePinnedWriter)
+				} else {
+					mode = string(haingress.ModeHealthyPool)
+				}
+			}
+
+			switch haingress.RouteMode(mode) {
+			case haingress.ModePinnedWriter:
+				if p.store == nil {
+					return fmt.Errorf("quasarha: pinned writer listener %q requires kineEndpoints or injected store", name)
+				}
+				if strings.TrimSpace(lc.LeaseKey) == "" {
+					return fmt.Errorf("quasarha: pinned writer listener %q requires leaseKey", name)
+				}
+				dom := haquasar.Domain(strings.TrimSpace(lc.Domain))
+				var auth *haquasar.Authority
+				if dom != "" {
+					p.routeDomain[name] = dom
+					auth = p.authorities[dom]
+					if auth == nil && len(pubVoters) > 0 {
+						var err error
+						auth, err = haquasar.NewVerifier(pubVoters, dom, verifierOpts...)
+						if err != nil {
+							return fmt.Errorf("quasarha: build verifier for listener %q domain %q: %w", name, dom, err)
+						}
+						p.authorities[dom] = auth
+					}
+				}
+				if auth == nil {
+					auth = p.authority
+				}
+				if lc.TargetPort > 0 {
+					p.routePort[name] = lc.TargetPort
+				}
+				if err := p.dynamic.RegisterPinnedWriter(haingress.PinnedWriterSpec{
+					Name:       name,
+					Protocol:   proto,
+					EntryPoint: ep,
+					Store:      p.store,
+					LeaseKey:   strings.TrimSpace(lc.LeaseKey),
+					TargetPort: lc.TargetPort,
+					Authority:  auth,
+					Probe:      probe,
+				}); err != nil {
+					return err
+				}
+
+			case haingress.ModeHealthyPool:
+				members := make([]ha.Member, 0, len(lc.Members))
+				var local *ha.Member
+				if lc.LocalMember != nil && lc.LocalMember.Addr != "" {
+					m := ha.Member{ID: lc.LocalMember.ID, Addr: lc.LocalMember.Addr}
+					local = &m
+				}
+				for _, mc := range lc.Members {
+					if mc.Addr == "" {
+						continue
+					}
+					m := ha.Member{ID: mc.ID, Addr: mc.Addr}
+					if local == nil && p.LocalNodeID != "" && mc.ID == p.LocalNodeID {
+						cp := m
+						local = &cp
+					}
+					members = append(members, m)
+				}
+				if err := p.dynamic.RegisterPool(haingress.PoolSpec{
+					Name:        name,
+					Protocol:    proto,
+					EntryPoint:  ep,
+					LocalMember: local,
+					Members:     members,
+					Probe:       probe,
+				}); err != nil {
+					return err
+				}
+
+			default:
+				return fmt.Errorf("quasarha: listener %q has unsupported mode %q", name, lc.Mode)
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -236,16 +600,17 @@ func (p *Provider) Provide(configurationChan chan<- dynamic.Message, pool *safe.
 }
 
 // BuildDynamicConfiguration validates snap against monotonic epoch fencing and
-// optional Quasar ML-DSA-65 certificates, drains superseded TCP connections on
+// per-domain Quasar ML-DSA-65 certificates, drains superseded TCP connections on
 // epoch/owner change or quorum loss, and translates the snapshot into Hanzo
-// Ingress dynamic TCP and HTTP routers and services.
+// Ingress dynamic TCP and HTTP routers, services, and TCPEpochFence middlewares.
 func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.Configuration {
 	_ = p.Init()
 
 	cfg := &dynamic.Configuration{
 		TCP: &dynamic.TCPConfiguration{
-			Routers:  make(map[string]*dynamic.TCPRouter),
-			Services: make(map[string]*dynamic.TCPService),
+			Routers:     make(map[string]*dynamic.TCPRouter),
+			Services:    make(map[string]*dynamic.TCPService),
+			Middlewares: make(map[string]*dynamic.TCPMiddleware),
 		},
 		HTTP: &dynamic.HTTPConfiguration{
 			Routers:  make(map[string]*dynamic.Router),
@@ -291,21 +656,77 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 			}
 
 		default: // ProtocolTCP
-			cfg.TCP.Routers[route.Name] = &dynamic.TCPRouter{
+			router := &dynamic.TCPRouter{
 				EntryPoints: []string{ep},
 				Rule:        "HostSNI(`*`)",
 				Service:     route.Name,
 			}
-			servers := make([]dynamic.TCPServer, 0, len(admittedBackends))
-			for _, b := range admittedBackends {
-				servers = append(servers, dynamic.TCPServer{
-					Address: b.Address,
-				})
+
+			if route.Mode == haingress.ModePinnedWriter {
+				// Attach TCPEpochFence middleware so RouterFactory wraps the live
+				// TCP handler in tcp.FencedProxy AND ConfigurationWatcher detects
+				// epoch/owner/expiry changes even when backend IP:port is unchanged.
+				mwName := route.Name + "-fence"
+				p.mu.RLock()
+				st := p.states[route.Name]
+				p.mu.RUnlock()
+
+				ef := &dynamic.TCPEpochFence{
+					Route:        route.Name,
+					LeaseKey:     route.LeaseKey,
+					FencedClosed: st.fenced || len(admittedBackends) == 0,
+				}
+				if !ef.FencedClosed {
+					ef.Epoch = st.epoch
+					ef.OwnerID = st.lease.Owner.ID
+					if !st.expiresAt.IsZero() {
+						ef.ExpiresAtUnix = st.expiresAt.UnixNano()
+					}
+				}
+				cfg.TCP.Middlewares[mwName] = &dynamic.TCPMiddleware{
+					EpochFence: ef,
+				}
+				router.Middlewares = []string{mwName}
 			}
-			cfg.TCP.Services[route.Name] = &dynamic.TCPService{
-				LoadBalancer: &dynamic.TCPServersLoadBalancer{
-					Servers: servers,
-				},
+			cfg.TCP.Routers[route.Name] = router
+
+			// Preserve local-first weighting (e.g. 10:1 on :5436 pg-ro) via
+			// TCPWeightedRoundRobin when a TCP healthy pool has non-uniform weights.
+			if route.Mode == haingress.ModeHealthyPool && hasNonUniformWeights(admittedBackends) {
+				wrrServices := make([]dynamic.TCPWRRService, 0, len(admittedBackends))
+				for i, b := range admittedBackends {
+					childName := fmt.Sprintf("%s-member-%d", route.Name, i)
+					cfg.TCP.Services[childName] = &dynamic.TCPService{
+						LoadBalancer: &dynamic.TCPServersLoadBalancer{
+							Servers: []dynamic.TCPServer{{Address: b.Address}},
+						},
+					}
+					w := b.Weight
+					if w <= 0 {
+						w = 1
+					}
+					wrrServices = append(wrrServices, dynamic.TCPWRRService{
+						Name:   childName,
+						Weight: &w,
+					})
+				}
+				cfg.TCP.Services[route.Name] = &dynamic.TCPService{
+					Weighted: &dynamic.TCPWeightedRoundRobin{
+						Services: wrrServices,
+					},
+				}
+			} else {
+				servers := make([]dynamic.TCPServer, 0, len(admittedBackends))
+				for _, b := range admittedBackends {
+					servers = append(servers, dynamic.TCPServer{
+						Address: b.Address,
+					})
+				}
+				cfg.TCP.Services[route.Name] = &dynamic.TCPService{
+					LoadBalancer: &dynamic.TCPServersLoadBalancer{
+						Servers: servers,
+					},
+				}
 			}
 		}
 	}
@@ -313,8 +734,58 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 	return cfg
 }
 
-// admitRoute enforces fail-closed writer fencing, Quasar cert verification, and
-// active connection draining for pinned writer routes.
+func hasNonUniformWeights(backends []haingress.Backend) bool {
+	if len(backends) < 2 {
+		return false
+	}
+	first := backends[0].Weight
+	if first <= 0 {
+		first = 1
+	}
+	for _, b := range backends[1:] {
+		w := b.Weight
+		if w <= 0 {
+			w = 1
+		}
+		if w != first {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Provider) authorityForRoute(route haingress.Route) (*haquasar.Authority, haquasar.Domain) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if dom, ok := p.routeDomain[route.Name]; ok {
+		if a := p.authorities[dom]; a != nil {
+			return a, dom
+		}
+	}
+	// If the route carries a cert with a known domain that matches a registered
+	// verifier, check whether this route is constrained to a specific domain first.
+	if route.QuasarCert != nil && route.QuasarCert.Domain != "" {
+		if a := p.authorities[route.QuasarCert.Domain]; a != nil {
+			return a, route.QuasarCert.Domain
+		}
+	}
+	if p.authority != nil {
+		return p.authority, p.authority.Domain()
+	}
+	return nil, ""
+}
+
+func sameHost(addrA, addrB string) bool {
+	hA, _, errA := net.SplitHostPort(addrA)
+	hB, _, errB := net.SplitHostPort(addrB)
+	if errA != nil || errB != nil {
+		return addrA == addrB
+	}
+	return hA == hB
+}
+
+// admitRoute enforces fail-closed writer fencing, lease expiration, per-domain
+// Quasar cert binding, and active connection draining for pinned writer routes.
 func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 	if route.Mode != haingress.ModePinnedWriter {
 		if route.FencedClosed {
@@ -330,9 +801,22 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 	}
 
 	// Pinned writer route: FAIL CLOSED on quorum loss, missing backend, zero
-	// epoch, invalid Quasar cert, or stale/regressive fencing epoch.
+	// epoch, expired lease, invalid Quasar cert, or stale/regressive fencing epoch.
 	if route.FencedClosed || route.WriterEpoch == 0 || len(route.Backends) == 0 {
 		p.failClosedRoute(route.Name, "quorum loss or no healthy writer")
+		return nil
+	}
+
+	p.mu.RLock()
+	nowFn := p.now
+	targetPort := p.routePort[route.Name]
+	p.mu.RUnlock()
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	if !route.ExpiresAt.IsZero() && !nowFn().UTC().Before(route.ExpiresAt) {
+		p.failClosedRoute(route.Name, fmt.Sprintf("writer lease expired at %s", route.ExpiresAt.UTC().Format(time.RFC3339)))
 		return nil
 	}
 
@@ -340,13 +824,6 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 	if !writer.Healthy || writer.Address == "" {
 		p.failClosedRoute(route.Name, "writer backend unhealthy")
 		return nil
-	}
-
-	if p.authority != nil {
-		if err := p.authority.VerifyLeaseCert(route.QuasarCert); err != nil {
-			p.failClosedRoute(route.Name, fmt.Sprintf("invalid quasar cert: %v", err))
-			return nil
-		}
 	}
 
 	leaseKey := route.LeaseKey
@@ -357,10 +834,26 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 	if ownerID == "" {
 		ownerID = writer.Address
 	}
+
+	// For port-remapped listeners (e.g. :9655 pg-zap sharing /hanzo/ha/pg/writer),
+	// the Quasar cert binds the writer's canonical lease address (same host,
+	// canonical PG port) while writer.Address carries the remapped ZAP port.
+	expectedLeaseAddr := writer.Address
+	if targetPort > 0 && route.QuasarCert != nil && sameHost(route.QuasarCert.Lease.Owner.Addr, writer.Address) {
+		expectedLeaseAddr = route.QuasarCert.Lease.Owner.Addr
+	}
 	leaseVal := ha.Lease{
 		Key:   leaseKey,
-		Owner: ha.Member{ID: ownerID, Addr: writer.Address},
+		Owner: ha.Member{ID: ownerID, Addr: expectedLeaseAddr},
 		Round: ha.Round(route.WriterEpoch),
+	}
+
+	auth, dom := p.authorityForRoute(route)
+	if auth != nil {
+		if err := auth.VerifyBoundLeaseGrant(route.QuasarCert, leaseVal); err != nil {
+			p.failClosedRoute(route.Name, fmt.Sprintf("invalid quasar cert: %v", err))
+			return nil
+		}
 	}
 
 	if err := p.fence.Admit(leaseVal); err != nil {
@@ -369,7 +862,7 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 	}
 
 	// Advance the tracker epoch: closes all live TCP connections bound to any
-	// superseded writer epoch immediately.
+	// superseded writer epoch immediately and clears fenced-closed state.
 	if closed := p.tracker.AdvanceEpoch(route.Name, route.WriterEpoch); closed > 0 {
 		log.Info().
 			Str("route", route.Name).
@@ -381,10 +874,12 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 
 	p.mu.Lock()
 	p.states[route.Name] = routeState{
-		epoch:  route.WriterEpoch,
-		lease:  leaseVal,
-		cert:   route.QuasarCert,
-		fenced: false,
+		epoch:     route.WriterEpoch,
+		lease:     leaseVal,
+		cert:      route.QuasarCert,
+		expiresAt: route.ExpiresAt.UTC(),
+		domain:    dom,
+		fenced:    false,
 	}
 	p.mu.Unlock()
 
@@ -392,7 +887,7 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 }
 
 func (p *Provider) failClosedRoute(routeName, reason string) {
-	closed := p.tracker.AdvanceEpoch(routeName, 0)
+	closed := p.tracker.Fence(routeName)
 	if closed > 0 {
 		log.Warn().
 			Str("route", routeName).
@@ -408,12 +903,27 @@ func (p *Provider) failClosedRoute(routeName, reason string) {
 }
 
 // WrapTCPHandler wraps next in a tcp.FencedProxy bound to the latest admitted
-// epoch, monotonic fence, and Quasar certificate for routeName. Returns an
-// error if routeName is currently fenced closed or has no admitted epoch.
+// epoch, monotonic fence, lease expiry, and per-domain Quasar certificate for
+// routeName. Returns an error if routeName is currently fenced closed or has no
+// admitted epoch.
 func (p *Provider) WrapTCPHandler(routeName string, next tcp.Handler) (tcp.Handler, error) {
 	p.mu.RLock()
 	st, ok := p.states[routeName]
+	var auth *haquasar.Authority
+	if st.domain != "" {
+		auth = p.authorities[st.domain]
+	}
+	if auth == nil {
+		if dom, has := p.routeDomain[routeName]; has {
+			auth = p.authorities[dom]
+		}
+	}
+	if auth == nil {
+		auth = p.authority
+	}
+	nowFn := p.now
 	p.mu.RUnlock()
+
 	if !ok || st.fenced || st.epoch == 0 {
 		return nil, fmt.Errorf("quasarha: route %q is fenced closed (no active writer epoch)", routeName)
 	}
@@ -424,8 +934,10 @@ func (p *Provider) WrapTCPHandler(routeName string, next tcp.Handler) (tcp.Handl
 		Tracker:   p.tracker,
 		Lease:     &leaseCopy,
 		Fence:     p.fence,
-		Authority: p.authority,
+		Authority: auth,
 		Cert:      st.cert,
+		ExpiresAt: st.expiresAt,
+		Now:       nowFn,
 	})
 }
 
@@ -448,6 +960,14 @@ func (p *Provider) RegisterAllListeners(writers map[string]haingress.PinnedWrite
 		return err
 	}
 	for _, spec := range writers {
+		if spec.Authority != nil {
+			p.SetDomainAuthority(spec.Authority.Domain(), spec.Authority, spec.Name)
+		}
+		if spec.TargetPort > 0 {
+			p.mu.Lock()
+			p.routePort[spec.Name] = spec.TargetPort
+			p.mu.Unlock()
+		}
 		if err := p.dynamic.RegisterPinnedWriter(spec); err != nil {
 			return err
 		}

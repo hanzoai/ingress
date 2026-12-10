@@ -21,14 +21,27 @@ const (
 	middlewareStackKey middlewareStackType = iota
 )
 
+// EpochFenceWrapper wraps a TCP handler with a Quasar-backed monotonic epoch
+// fence and active connection drainer (implemented by *quasarha.Provider).
+type EpochFenceWrapper interface {
+	WrapTCPHandler(routeName string, next tcp.Handler) (tcp.Handler, error)
+}
+
 // Builder the middleware builder.
 type Builder struct {
-	configs map[string]*runtime.TCPMiddlewareInfo
+	configs     map[string]*runtime.TCPMiddlewareInfo
+	epochFencer EpochFenceWrapper
 }
 
 // NewBuilder creates a new Builder.
 func NewBuilder(configs map[string]*runtime.TCPMiddlewareInfo) *Builder {
 	return &Builder{configs: configs}
+}
+
+// SetEpochFenceWrapper registers the Quasar HA provider used to wrap TCP
+// services with live epoch-fenced proxies and active connection draining.
+func (b *Builder) SetEpochFenceWrapper(w EpochFenceWrapper) {
+	b.epochFencer = w
 }
 
 // BuildChain creates a middleware chain.
@@ -110,6 +123,28 @@ func (b *Builder) buildConstructor(ctx context.Context, middlewareName string) (
 	if config.IPAllowList != nil {
 		middleware = func(next tcp.Handler) (tcp.Handler, error) {
 			return ipallowlist.New(ctx, next, *config.IPAllowList, middlewareName)
+		}
+	}
+
+	// EpochFence (Quasar HA pinned-writer fencing + active connection draining)
+	if config.EpochFence != nil {
+		ef := config.EpochFence
+		failClosedHandler := tcp.HandlerFunc(func(conn tcp.WriteCloser) {
+			_ = conn.Close()
+		})
+		middleware = func(next tcp.Handler) (tcp.Handler, error) {
+			if ef.FencedClosed || ef.Epoch == 0 || b.epochFencer == nil {
+				return failClosedHandler, nil
+			}
+			fenced, err := b.epochFencer.WrapTCPHandler(ef.Route, next)
+			if err != nil {
+				// Return a fail-closed closing handler rather than dropping the
+				// TCP route (dropping the route would let Router.ServeTCP fall
+				// through to TLS ClientHello sniffing on non-TLS entrypoints).
+				log.Ctx(ctx).Warn().Err(err).Str("route", ef.Route).Msg("TCP writer route fenced closed")
+				return failClosedHandler, nil
+			}
+			return fenced, nil
 		}
 	}
 

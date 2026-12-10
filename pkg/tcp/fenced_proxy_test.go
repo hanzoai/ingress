@@ -220,3 +220,91 @@ func TestFencedProxy_RejectsStaleEpochAndInvalidQuasarCert(t *testing.T) {
 	<-done
 	assert.Equal(t, int32(1), dialed.Load(), "certified current-epoch connection must reach backend handler")
 }
+
+func TestFencedProxy_RejectsExpiredLeaseFencedRouteAndSubstitutedCert(t *testing.T) {
+	var dialed atomic.Int32
+	stubHandler := HandlerFunc(func(conn WriteCloser) {
+		dialed.Add(1)
+		_ = conn.Close()
+	})
+
+	auth := newTestQuasarAuthority(t)
+	now := time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)
+	leaseVal := ha.Lease{Key: "/hanzo/ha/pg/writer", Owner: ha.Member{ID: "pg-1", Addr: "10.0.0.1:5432"}, Round: 5}
+	cert, err := auth.CertifyLease(context.Background(), leaseVal)
+	require.NoError(t, err)
+
+	tracker := haingress.NewEpochConnectionTracker()
+	tracker.AdvanceEpoch("pg-rw", 5)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	dialOnce := func(h Handler) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			h.ServeTCP(c.(*net.TCPConn))
+		}()
+		c, err := net.Dial("tcp", ln.Addr().String())
+		require.NoError(t, err)
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 1)
+		_, _ = c.Read(buf)
+		<-done
+	}
+
+	// 1. Expired lease must fail closed without dialing backend.
+	expiredProxy, err := NewFencedProxy(stubHandler, FencedProxyOptions{
+		RouteName: "pg-rw",
+		Epoch:     5,
+		Tracker:   tracker,
+		Lease:     &leaseVal,
+		Authority: auth,
+		Cert:      cert,
+		ExpiresAt: now.Add(-1 * time.Second),
+		Now:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	dialOnce(expiredProxy)
+	assert.Equal(t, int32(0), dialed.Load(), "expired lease must not reach backend")
+
+	// 2. Substituted cert (valid cert for a different owner) must fail closed.
+	otherLease := ha.Lease{Key: "/hanzo/ha/pg/writer", Owner: ha.Member{ID: "pg-2", Addr: "10.0.0.2:5432"}, Round: 5}
+	subProxy, err := NewFencedProxy(stubHandler, FencedProxyOptions{
+		RouteName: "pg-rw",
+		Epoch:     5,
+		Tracker:   tracker,
+		Lease:     &otherLease,
+		Authority: auth,
+		Cert:      cert, // bound to pg-1, not pg-2!
+		ExpiresAt: now.Add(15 * time.Second),
+		Now:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	dialOnce(subProxy)
+	assert.Equal(t, int32(0), dialed.Load(), "substituted cert must not reach backend")
+
+	// 3. Fenced-closed route (quorum loss) must reject even at current epoch 5.
+	tracker.Fence("pg-rw")
+	fencedProxy, err := NewFencedProxy(stubHandler, FencedProxyOptions{
+		RouteName: "pg-rw",
+		Epoch:     5,
+		Tracker:   tracker,
+		Lease:     &leaseVal,
+		Authority: auth,
+		Cert:      cert,
+		ExpiresAt: now.Add(15 * time.Second),
+		Now:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	dialOnce(fencedProxy)
+	assert.Equal(t, int32(0), dialed.Load(), "fenced-closed route must reject new connections")
+}
+

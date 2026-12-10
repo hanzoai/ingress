@@ -2,8 +2,10 @@ package quasarha
 
 import (
 	"context"
+	"encoding/base64"
 	"io"
 	"net"
+	"reflect"
 	"testing"
 	"time"
 
@@ -73,10 +75,23 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 		_, ok := byPort[port]
 		assert.True(t, ok, "missing canonical HA Proxy listener %s", port)
 	}
+	// PG RW (:5435) and PG ZAP (:9655) share the single canonical PG writer lease & DomainDataSQL.
 	assert.Equal(t, haingress.ModePinnedWriter, byPort[":5435"].Mode)
+	assert.Equal(t, CanonicalPGWriterLeaseKey, byPort[":5435"].LeaseKey)
+	assert.Equal(t, haquasar.DomainDataSQL, byPort[":5435"].Domain)
+
 	assert.Equal(t, haingress.ModePinnedWriter, byPort[":9655"].Mode)
-	assert.Equal(t, haingress.ModeHealthyPool, byPort[":5436"].Mode)
+	assert.Equal(t, CanonicalPGWriterLeaseKey, byPort[":9655"].LeaseKey)
+	assert.Equal(t, haquasar.DomainDataSQL, byPort[":9655"].Domain)
+	assert.Positive(t, byPort[":9655"].TargetPort)
+
+	// KV (:6381) uses canonical KV master lease & DomainDataKV.
 	assert.Equal(t, haingress.ModePinnedWriter, byPort[":6381"].Mode)
+	assert.Equal(t, CanonicalKVMasterLeaseKey, byPort[":6381"].LeaseKey)
+	assert.Equal(t, haquasar.DomainDataKV, byPort[":6381"].Domain)
+
+	// Read/stateless pools.
+	assert.Equal(t, haingress.ModeHealthyPool, byPort[":5436"].Mode)
 	assert.Equal(t, haingress.ModeHealthyPool, byPort[":9005"].Mode)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":9005"].Protocol)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8085"].Protocol)
@@ -84,7 +99,25 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 
 func TestProvider_WriterRoutingAndPoolTranslation(t *testing.T) {
 	ctx := context.Background()
-	auth, voters := newTestAuthority(t, haquasar.DomainIngress)
+	sqlSigner, voters := newTestAuthority(t, haquasar.DomainDataSQL)
+	pubVoters := make([]haquasar.PublicVoter, len(voters))
+	signers := make([]haquasar.VoterSigner, len(voters))
+	for i, v := range voters {
+		pubVoters[i] = haquasar.PublicVoterFromSigner(v)
+		signers[i] = v
+	}
+	kvSigner, err := haquasar.NewAuthority(haquasar.AuthorityConfig{
+		Domain:  haquasar.DomainDataKV,
+		Profile: topology.ProfileCFT3,
+		Voters:  signers,
+	})
+	require.NoError(t, err)
+
+	// Ingress uses verify-only authorities (no private keys).
+	sqlVerifier, err := haquasar.NewVerifier(pubVoters, haquasar.DomainDataSQL)
+	require.NoError(t, err)
+	kvVerifier, err := haquasar.NewVerifier(pubVoters, haquasar.DomainDataKV)
+	require.NoError(t, err)
 
 	p1 := lease.NewMemoryStore("store-1")
 	p2 := lease.NewMemoryStore("store-2")
@@ -97,45 +130,70 @@ func TestProvider_WriterRoutingAndPoolTranslation(t *testing.T) {
 	pgNode2 := ha.Member{ID: "pg-2", Addr: "10.0.0.12:5432"}
 	kvNode1 := ha.Member{ID: "kv-1", Addr: "10.0.0.21:6379"}
 
-	pgElector, err := lease.NewElector(lease.ElectorConfig{
-		Store:     qStore,
-		Key:       "data/sql/primary",
-		Self:      pgNode1,
-		Peers:     []ha.Member{pgNode1, pgNode2},
-		LeaseTTL:  15 * time.Second,
-		Authority: auth,
-		Now:       func() time.Time { return now },
-	})
+	pgLease := lease.WriterLease{
+		Key:       CanonicalPGWriterLeaseKey,
+		Node:      pgNode1.ID,
+		Addr:      pgNode1.Addr,
+		Epoch:     1,
+		TTLSec:    15,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(15 * time.Second),
+	}
+	pgCert, err := sqlSigner.CertifyLease(ctx, pgLease.ToHaLease())
 	require.NoError(t, err)
-
-	kvElector, err := lease.NewElector(lease.ElectorConfig{
-		Store:     qStore,
-		Key:       "data/kv/master",
-		Self:      kvNode1,
-		Peers:     []ha.Member{kvNode1},
-		LeaseTTL:  15 * time.Second,
-		Authority: auth,
-		Now:       func() time.Time { return now },
-	})
+	pgLease.QuasarCert = pgCert
+	ok, _, err := qStore.Create(ctx, CanonicalPGWriterLeaseKey, pgLease)
 	require.NoError(t, err)
+	require.True(t, ok)
 
-	prv := New(nil, auth)
+	kvLease := lease.WriterLease{
+		Key:       CanonicalKVMasterLeaseKey,
+		Node:      kvNode1.ID,
+		Addr:      kvNode1.Addr,
+		Epoch:     1,
+		TTLSec:    15,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(15 * time.Second),
+	}
+	kvCert, err := kvSigner.CertifyLease(ctx, kvLease.ToHaLease())
+	require.NoError(t, err)
+	kvLease.QuasarCert = kvCert
+	ok, _, err = qStore.Create(ctx, CanonicalKVMasterLeaseKey, kvLease)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	dp := haingress.NewDynamicProvider(nil, func() time.Time { return now })
+	prv := New(dp, nil)
+	prv.SetClock(func() time.Time { return now })
+
 	require.NoError(t, prv.RegisterAllListeners(
 		map[string]haingress.PinnedWriterSpec{
 			"pg-rw": {
 				Name:       "pg-rw",
 				Protocol:   haingress.ProtocolTCP,
 				EntryPoint: "pg-rw",
-				Elector:    pgElector,
-				Authority:  auth,
+				Store:      qStore,
+				LeaseKey:   CanonicalPGWriterLeaseKey,
+				Authority:  sqlVerifier,
+				Probe:      func(string) bool { return true },
+			},
+			"pg-zap": {
+				Name:       "pg-zap",
+				Protocol:   haingress.ProtocolTCP,
+				EntryPoint: "pg-zap",
+				Store:      qStore,
+				LeaseKey:   CanonicalPGWriterLeaseKey,
+				TargetPort: 9652,
+				Authority:  sqlVerifier,
 				Probe:      func(string) bool { return true },
 			},
 			"kv": {
 				Name:       "kv",
 				Protocol:   haingress.ProtocolTCP,
 				EntryPoint: "kv",
-				Elector:    kvElector,
-				Authority:  auth,
+				Store:      qStore,
+				LeaseKey:   CanonicalKVMasterLeaseKey,
+				Authority:  kvVerifier,
 				Probe:      func(string) bool { return true },
 			},
 		},
@@ -168,50 +226,215 @@ func TestProvider_WriterRoutingAndPoolTranslation(t *testing.T) {
 	snap := prv.Dynamic().Reconcile(ctx)
 	cfg := prv.BuildDynamicConfiguration(snap)
 
-	// Pinned writers route to exactly 1 certified primary.
+	// Pinned writers route to certified primary + attach TCPEpochFence middleware.
 	require.Contains(t, cfg.TCP.Services, "pg-rw")
 	require.Len(t, cfg.TCP.Services["pg-rw"].LoadBalancer.Servers, 1)
-	assert.Contains(t, []string{pgNode1.Addr, pgNode2.Addr}, cfg.TCP.Services["pg-rw"].LoadBalancer.Servers[0].Address)
-	assert.Equal(t, []string{"pg-rw"}, cfg.TCP.Routers["pg-rw"].EntryPoints)
+	assert.Equal(t, pgNode1.Addr, cfg.TCP.Services["pg-rw"].LoadBalancer.Servers[0].Address)
+	assert.Equal(t, []string{"pg-rw-fence"}, cfg.TCP.Routers["pg-rw"].Middlewares)
+	require.NotNil(t, cfg.TCP.Middlewares["pg-rw-fence"].EpochFence)
+	assert.Equal(t, uint64(1), cfg.TCP.Middlewares["pg-rw-fence"].EpochFence.Epoch)
+	assert.False(t, cfg.TCP.Middlewares["pg-rw-fence"].EpochFence.FencedClosed)
+
+	// pg-zap shares /hanzo/ha/pg/writer and rewrites target port to 9652.
+	require.Contains(t, cfg.TCP.Services, "pg-zap")
+	require.Len(t, cfg.TCP.Services["pg-zap"].LoadBalancer.Servers, 1)
+	assert.Equal(t, "10.0.0.11:9652", cfg.TCP.Services["pg-zap"].LoadBalancer.Servers[0].Address)
+	assert.Equal(t, []string{"pg-zap-fence"}, cfg.TCP.Routers["pg-zap"].Middlewares)
 
 	require.Contains(t, cfg.TCP.Services, "kv")
 	require.Len(t, cfg.TCP.Services["kv"].LoadBalancer.Servers, 1)
 	assert.Equal(t, kvNode1.Addr, cfg.TCP.Services["kv"].LoadBalancer.Servers[0].Address)
 
-	// Healthy TCP and HTTP pools route to healthy backends.
-	require.Len(t, cfg.TCP.Services["pg-ro"].LoadBalancer.Servers, 2)
-	assert.Equal(t, pgNode2.Addr, cfg.TCP.Services["pg-ro"].LoadBalancer.Servers[0].Address, "local member should be first")
+	// pg-ro preserves 10:1 local-first weight via TCPWeightedRoundRobin!
+	require.NotNil(t, cfg.TCP.Services["pg-ro"].Weighted, "pg-ro must emit Weighted TCP service for 10:1 local affinity")
+	require.Len(t, cfg.TCP.Services["pg-ro"].Weighted.Services, 2)
+	assert.Equal(t, 10, *cfg.TCP.Services["pg-ro"].Weighted.Services[0].Weight)
+	assert.Equal(t, 1, *cfg.TCP.Services["pg-ro"].Weighted.Services[1].Weight)
+	firstChild := cfg.TCP.Services["pg-ro"].Weighted.Services[0].Name
+	assert.Equal(t, pgNode2.Addr, cfg.TCP.Services[firstChild].LoadBalancer.Servers[0].Address)
+
 	require.Len(t, cfg.HTTP.Services["s3"].LoadBalancer.Servers, 1)
 	assert.Equal(t, "http://10.0.0.31:9000", cfg.HTTP.Services["s3"].LoadBalancer.Servers[0].URL)
 	require.Len(t, cfg.HTTP.Services["ai-8085"].LoadBalancer.Servers, 1)
 	assert.Equal(t, "http://10.0.0.41:8085", cfg.HTTP.Services["ai-8085"].LoadBalancer.Servers[0].URL)
 
-	// Simulate quorum loss (2 of 3 store peers down AND 2 of 3 voters offline):
-	// pinned writers MUST fail closed (0 backends).
+	// Simulate quorum loss (2 of 3 store peers down): pinned writers MUST fail closed!
 	p2.SetAvailable(false)
 	p3.SetAvailable(false)
-	voters[1].SetOnline(false)
-	voters[2].SetOnline(false)
 
 	lostSnap := prv.Dynamic().Reconcile(ctx)
 	lostCfg := prv.BuildDynamicConfiguration(lostSnap)
 	assert.Empty(t, lostCfg.TCP.Services["pg-rw"].LoadBalancer.Servers, "pg-rw must fail closed on quorum loss")
+	assert.Empty(t, lostCfg.TCP.Services["pg-zap"].LoadBalancer.Servers, "pg-zap must fail closed on quorum loss")
 	assert.Empty(t, lostCfg.TCP.Services["kv"].LoadBalancer.Servers, "kv must fail closed on quorum loss")
+	assert.True(t, lostCfg.TCP.Middlewares["pg-rw-fence"].EpochFence.FencedClosed)
 	_, open := prv.ActiveEpoch("pg-rw")
 	assert.False(t, open, "pg-rw must report fenced closed on quorum loss")
 }
 
+func TestProvider_DeclarativeStaticConfigAndAutoEntryPoints(t *testing.T) {
+	ctx := context.Background()
+	sqlSigner, voters := newTestAuthority(t, haquasar.DomainDataSQL)
+
+	voterCfgs := make([]VoterConfig, len(voters))
+	for i, v := range voters {
+		voterCfgs[i] = VoterConfig{
+			NodeID:      v.NodeID(),
+			FaultDomain: v.FaultDomain(),
+			PublicKey:   base64.StdEncoding.EncodeToString(v.PublicKey()),
+			Weight:      v.Weight(),
+			KeyVersion:  v.KeyVersion(),
+		}
+	}
+
+	now := time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)
+	store := lease.NewMemoryStore("kine-sim")
+	wl := lease.WriterLease{
+		Key:       CanonicalPGWriterLeaseKey,
+		Node:      "pg-1",
+		Addr:      "10.0.0.11:5432",
+		Epoch:     3,
+		TTLSec:    15,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(15 * time.Second),
+	}
+	cert, err := sqlSigner.CertifyLease(ctx, wl.ToHaLease())
+	require.NoError(t, err)
+	wl.QuasarCert = cert
+	ok, _, err := store.Create(ctx, CanonicalPGWriterLeaseKey, wl)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Build provider purely from declarative static configuration struct fields!
+	prv := &Provider{
+		LocalNodeID:     "pg-2",
+		QuorumProfile:   "cft-3-2of3",
+		Voters:          voterCfgs,
+		AutoEntryPoints: true,
+		Listeners: []ListenerConfig{
+			{
+				Name:       "pg-rw",
+				Address:    ":5435",
+				Protocol:   "tcp",
+				Mode:       "pinned_writer",
+				LeaseKey:   CanonicalPGWriterLeaseKey,
+				Domain:     string(haquasar.DomainDataSQL),
+				Probe:      "none",
+			},
+			{
+				Name:       "pg-zap",
+				Address:    ":9655",
+				Protocol:   "tcp",
+				Mode:       "pinned_writer",
+				LeaseKey:   CanonicalPGWriterLeaseKey,
+				TargetPort: 9652,
+				Domain:     string(haquasar.DomainDataSQL),
+				Probe:      "none",
+			},
+			{
+				Name:     "pg-ro",
+				Address:  ":5436",
+				Protocol: "tcp",
+				Mode:     "healthy_pool",
+				Probe:    "none",
+				Members: []MemberConfig{
+					{ID: "pg-1", Addr: "10.0.0.11:5432"},
+					{ID: "pg-2", Addr: "10.0.0.12:5432"},
+				},
+			},
+		},
+	}
+	prv.SetStore(store)
+	prv.SetClock(func() time.Time { return now })
+	require.NoError(t, prv.Init())
+
+	eps := prv.EffectiveEntryPoints()
+	assert.Equal(t, ":5435", eps["pg-rw"])
+	assert.Equal(t, ":9655", eps["pg-zap"])
+	assert.Equal(t, ":5436", eps["pg-ro"])
+
+	snap := prv.Dynamic().Reconcile(ctx)
+	cfg := prv.BuildDynamicConfiguration(snap)
+	require.Len(t, cfg.TCP.Services["pg-rw"].LoadBalancer.Servers, 1)
+	assert.Equal(t, "10.0.0.11:5432", cfg.TCP.Services["pg-rw"].LoadBalancer.Servers[0].Address)
+	require.Len(t, cfg.TCP.Services["pg-zap"].LoadBalancer.Servers, 1)
+	assert.Equal(t, "10.0.0.11:9652", cfg.TCP.Services["pg-zap"].LoadBalancer.Servers[0].Address)
+
+	// Advance clock past ExpiresAt -> BOTH pg-rw and pg-zap MUST fail closed!
+	now = now.Add(20 * time.Second)
+	expiredCfg := prv.BuildDynamicConfiguration(prv.Dynamic().Reconcile(ctx))
+	assert.Empty(t, expiredCfg.TCP.Services["pg-rw"].LoadBalancer.Servers)
+	assert.Empty(t, expiredCfg.TCP.Services["pg-zap"].LoadBalancer.Servers)
+	assert.True(t, expiredCfg.TCP.Middlewares["pg-rw-fence"].EpochFence.FencedClosed)
+	assert.True(t, prv.Tracker().IsFenced("pg-rw"))
+}
+
+func TestProvider_SameAddressEpochBumpChangesDynamicConfig(t *testing.T) {
+	ctx := context.Background()
+	auth, _ := newTestAuthority(t, haquasar.DomainDataSQL)
+	prv := New(nil, auth)
+	now := time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)
+	prv.SetClock(func() time.Time { return now })
+
+	l1 := ha.Lease{Key: CanonicalPGWriterLeaseKey, Owner: ha.Member{ID: "pg-1", Addr: "10.0.0.11:5432"}, Round: 1}
+	c1, err := auth.CertifyLease(ctx, l1)
+	require.NoError(t, err)
+	cfg1 := prv.BuildDynamicConfiguration(haingress.Snapshot{
+		Revision: 1,
+		Routes: map[string]haingress.Route{
+			"pg-rw": {
+				Name:        "pg-rw",
+				Protocol:    haingress.ProtocolTCP,
+				Mode:        haingress.ModePinnedWriter,
+				EntryPoint:  "pg-rw",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
+				WriterEpoch: 1,
+				ExpiresAt:   now.Add(15 * time.Second),
+				Backends:    []haingress.Backend{{NodeID: "pg-1", Address: "10.0.0.11:5432", Healthy: true, Weight: 1}},
+				QuasarCert:  c1,
+			},
+		},
+	})
+
+	// Same IP:port, bumped epoch 2 -> dynamic config MUST differ so ConfigurationWatcher reloads!
+	l2 := ha.Lease{Key: CanonicalPGWriterLeaseKey, Owner: ha.Member{ID: "pg-1", Addr: "10.0.0.11:5432"}, Round: 2}
+	c2, err := auth.CertifyLease(ctx, l2)
+	require.NoError(t, err)
+	cfg2 := prv.BuildDynamicConfiguration(haingress.Snapshot{
+		Revision: 2,
+		Routes: map[string]haingress.Route{
+			"pg-rw": {
+				Name:        "pg-rw",
+				Protocol:    haingress.ProtocolTCP,
+				Mode:        haingress.ModePinnedWriter,
+				EntryPoint:  "pg-rw",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
+				WriterEpoch: 2,
+				ExpiresAt:   now.Add(25 * time.Second),
+				Backends:    []haingress.Backend{{NodeID: "pg-1", Address: "10.0.0.11:5432", Healthy: true, Weight: 1}},
+				QuasarCert:  c2,
+			},
+		},
+	})
+
+	assert.False(t, reflect.DeepEqual(cfg1, cfg2), "same-address epoch advance must produce distinct dynamic.Configuration")
+	assert.Equal(t, uint64(1), cfg1.TCP.Middlewares["pg-rw-fence"].EpochFence.Epoch)
+	assert.Equal(t, uint64(2), cfg2.TCP.Middlewares["pg-rw-fence"].EpochFence.Epoch)
+}
+
 func TestProvider_EpochChangeDrainsActiveTCPConnections(t *testing.T) {
 	ctx := context.Background()
-	auth, _ := newTestAuthority(t, haquasar.DomainIngress)
+	auth, _ := newTestAuthority(t, haquasar.DomainDataSQL)
 	prv := New(nil, auth)
+	now := time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)
+	prv.SetClock(func() time.Time { return now })
 
 	writer1Addr, stop1 := startEchoServer(t)
 	defer stop1()
 	writer2Addr, stop2 := startEchoServer(t)
 	defer stop2()
 
-	lease1 := ha.Lease{Key: "data/sql/primary", Owner: ha.Member{ID: "pg-1", Addr: writer1Addr}, Round: 1}
+	lease1 := ha.Lease{Key: CanonicalPGWriterLeaseKey, Owner: ha.Member{ID: "pg-1", Addr: writer1Addr}, Round: 1}
 	cert1, err := auth.CertifyLease(ctx, lease1)
 	require.NoError(t, err)
 
@@ -223,8 +446,9 @@ func TestProvider_EpochChangeDrainsActiveTCPConnections(t *testing.T) {
 				Protocol:    haingress.ProtocolTCP,
 				Mode:        haingress.ModePinnedWriter,
 				EntryPoint:  "pg-rw",
-				LeaseKey:    "data/sql/primary",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
 				WriterEpoch: 1,
+				ExpiresAt:   now.Add(15 * time.Second),
 				Backends:    []haingress.Backend{{NodeID: "pg-1", Address: writer1Addr, Healthy: true, Weight: 1}},
 				QuasarCert:  cert1,
 			},
@@ -267,7 +491,7 @@ func TestProvider_EpochChangeDrainsActiveTCPConnections(t *testing.T) {
 	assert.Equal(t, "hello", string(buf))
 
 	// Owner handoff to pg-2 at epoch 2: must update target AND actively drain epoch-1 connection.
-	lease2 := ha.Lease{Key: "data/sql/primary", Owner: ha.Member{ID: "pg-2", Addr: writer2Addr}, Round: 2}
+	lease2 := ha.Lease{Key: CanonicalPGWriterLeaseKey, Owner: ha.Member{ID: "pg-2", Addr: writer2Addr}, Round: 2}
 	cert2, err := auth.CertifyLease(ctx, lease2)
 	require.NoError(t, err)
 
@@ -279,8 +503,9 @@ func TestProvider_EpochChangeDrainsActiveTCPConnections(t *testing.T) {
 				Protocol:    haingress.ProtocolTCP,
 				Mode:        haingress.ModePinnedWriter,
 				EntryPoint:  "pg-rw",
-				LeaseKey:    "data/sql/primary",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
 				WriterEpoch: 2,
+				ExpiresAt:   now.Add(15 * time.Second),
 				Backends:    []haingress.Backend{{NodeID: "pg-2", Address: writer2Addr, Healthy: true, Weight: 1}},
 				QuasarCert:  cert2,
 			},
@@ -302,11 +527,13 @@ func TestProvider_EpochChangeDrainsActiveTCPConnections(t *testing.T) {
 
 func TestProvider_RejectsStaleEpochAndOwnerConflict(t *testing.T) {
 	ctx := context.Background()
-	auth, _ := newTestAuthority(t, haquasar.DomainIngress)
+	auth, _ := newTestAuthority(t, haquasar.DomainDataSQL)
 	prv := New(nil, auth)
+	now := time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)
+	prv.SetClock(func() time.Time { return now })
 
 	// Admit epoch 5 for pg-1.
-	lease5 := ha.Lease{Key: "data/sql/primary", Owner: ha.Member{ID: "pg-1", Addr: "10.0.0.1:5432"}, Round: 5}
+	lease5 := ha.Lease{Key: CanonicalPGWriterLeaseKey, Owner: ha.Member{ID: "pg-1", Addr: "10.0.0.1:5432"}, Round: 5}
 	cert5, err := auth.CertifyLease(ctx, lease5)
 	require.NoError(t, err)
 
@@ -318,8 +545,9 @@ func TestProvider_RejectsStaleEpochAndOwnerConflict(t *testing.T) {
 				Protocol:    haingress.ProtocolTCP,
 				Mode:        haingress.ModePinnedWriter,
 				EntryPoint:  "pg-rw",
-				LeaseKey:    "data/sql/primary",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
 				WriterEpoch: 5,
+				ExpiresAt:   now.Add(15 * time.Second),
 				Backends:    []haingress.Backend{{NodeID: "pg-1", Address: "10.0.0.1:5432", Healthy: true, Weight: 1}},
 				QuasarCert:  cert5,
 			},
@@ -331,7 +559,7 @@ func TestProvider_RejectsStaleEpochAndOwnerConflict(t *testing.T) {
 	assert.Equal(t, uint64(5), ep)
 
 	// Stale epoch 4 snapshot must be rejected (fail closed).
-	lease4 := ha.Lease{Key: "data/sql/primary", Owner: ha.Member{ID: "pg-0", Addr: "10.0.0.9:5432"}, Round: 4}
+	lease4 := ha.Lease{Key: CanonicalPGWriterLeaseKey, Owner: ha.Member{ID: "pg-0", Addr: "10.0.0.9:5432"}, Round: 4}
 	cert4, err := auth.CertifyLease(ctx, lease4)
 	require.NoError(t, err)
 
@@ -343,8 +571,9 @@ func TestProvider_RejectsStaleEpochAndOwnerConflict(t *testing.T) {
 				Protocol:    haingress.ProtocolTCP,
 				Mode:        haingress.ModePinnedWriter,
 				EntryPoint:  "pg-rw",
-				LeaseKey:    "data/sql/primary",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
 				WriterEpoch: 4,
+				ExpiresAt:   now.Add(15 * time.Second),
 				Backends:    []haingress.Backend{{NodeID: "pg-0", Address: "10.0.0.9:5432", Healthy: true, Weight: 1}},
 				QuasarCert:  cert4,
 			},
@@ -355,7 +584,7 @@ func TestProvider_RejectsStaleEpochAndOwnerConflict(t *testing.T) {
 	assert.False(t, ok)
 
 	// Same epoch 5 with a different owner (split-brain attempt) must be rejected.
-	lease5Conflict := ha.Lease{Key: "data/sql/primary", Owner: ha.Member{ID: "pg-2", Addr: "10.0.0.2:5432"}, Round: 5}
+	lease5Conflict := ha.Lease{Key: CanonicalPGWriterLeaseKey, Owner: ha.Member{ID: "pg-2", Addr: "10.0.0.2:5432"}, Round: 5}
 	cert5Conflict, err := auth.CertifyLease(ctx, lease5Conflict)
 	require.NoError(t, err)
 
@@ -367,8 +596,9 @@ func TestProvider_RejectsStaleEpochAndOwnerConflict(t *testing.T) {
 				Protocol:    haingress.ProtocolTCP,
 				Mode:        haingress.ModePinnedWriter,
 				EntryPoint:  "pg-rw",
-				LeaseKey:    "data/sql/primary",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
 				WriterEpoch: 5,
+				ExpiresAt:   now.Add(15 * time.Second),
 				Backends:    []haingress.Backend{{NodeID: "pg-2", Address: "10.0.0.2:5432", Healthy: true, Weight: 1}},
 				QuasarCert:  cert5Conflict,
 			},
@@ -376,9 +606,9 @@ func TestProvider_RejectsStaleEpochAndOwnerConflict(t *testing.T) {
 	})
 	assert.Empty(t, cfgConflict.TCP.Services["pg-rw"].LoadBalancer.Servers, "conflicting owner at same epoch must be rejected")
 
-	// Cert signed for wrong domain (DomainDataSQL instead of DomainIngress) must be rejected.
-	wrongDomainAuth, _ := newTestAuthority(t, haquasar.DomainDataSQL)
-	lease6 := ha.Lease{Key: "data/sql/primary", Owner: ha.Member{ID: "pg-2", Addr: "10.0.0.2:5432"}, Round: 6}
+	// Cert signed for wrong domain (DomainDataKV instead of DomainDataSQL) must be rejected.
+	wrongDomainAuth, _ := newTestAuthority(t, haquasar.DomainDataKV)
+	lease6 := ha.Lease{Key: CanonicalPGWriterLeaseKey, Owner: ha.Member{ID: "pg-2", Addr: "10.0.0.2:5432"}, Round: 6}
 	wrongCert, err := wrongDomainAuth.CertifyLease(ctx, lease6)
 	require.NoError(t, err)
 
@@ -390,8 +620,9 @@ func TestProvider_RejectsStaleEpochAndOwnerConflict(t *testing.T) {
 				Protocol:    haingress.ProtocolTCP,
 				Mode:        haingress.ModePinnedWriter,
 				EntryPoint:  "pg-rw",
-				LeaseKey:    "data/sql/primary",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
 				WriterEpoch: 6,
+				ExpiresAt:   now.Add(15 * time.Second),
 				Backends:    []haingress.Backend{{NodeID: "pg-2", Address: "10.0.0.2:5432", Healthy: true, Weight: 1}},
 				QuasarCert:  wrongCert,
 			},
