@@ -262,6 +262,21 @@ func (c *Configuration) SetEffectiveConfiguration() {
 		}
 	}
 
+	// Auto-register missing EntryPoints for canonical QuasarHA listeners (e.g.
+	// :5435 pg-rw, :9655 pg-zap, :5436 pg-ro, :6381 kv, :9005 s3, :8085-8087 ai).
+	if c.Providers != nil && c.Providers.QuasarHA != nil && c.Providers.QuasarHA.AutoEntryPoints {
+		if c.EntryPoints == nil {
+			c.EntryPoints = make(EntryPoints)
+		}
+		for epName, addr := range c.Providers.QuasarHA.EffectiveEntryPoints() {
+			if _, ok := c.EntryPoints[epName]; !ok {
+				ep := &EntryPoint{Address: addr}
+				ep.SetDefaults()
+				c.EntryPoints[epName] = ep
+			}
+		}
+	}
+
 	if c.Tracing != nil && c.Tracing.GlobalAttributes != nil && c.Tracing.ResourceAttributes == nil {
 		c.Tracing.ResourceAttributes = c.Tracing.GlobalAttributes
 	}

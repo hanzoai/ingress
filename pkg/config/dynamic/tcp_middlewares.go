@@ -8,6 +8,23 @@ type TCPMiddleware struct {
 	// Deprecated: please use IPAllowList instead.
 	IPWhiteList *TCPIPWhiteList `json:"ipWhiteList,omitempty" toml:"ipWhiteList,omitempty" yaml:"ipWhiteList,omitempty" export:"true"`
 	IPAllowList *TCPIPAllowList `json:"ipAllowList,omitempty" toml:"ipAllowList,omitempty" yaml:"ipAllowList,omitempty" export:"true"`
+	EpochFence  *TCPEpochFence  `json:"epochFence,omitempty" toml:"epochFence,omitempty" yaml:"epochFence,omitempty" export:"true"`
+}
+
+// +k8s:deepcopy-gen=true
+
+// TCPEpochFence holds the Quasar HA monotonic writer epoch fencing middleware
+// configuration. Carrying Epoch, OwnerID, ExpiresAtUnix, and FencedClosed in
+// dynamic configuration ensures ConfigurationWatcher rebuilds and re-fences the
+// TCP handler on every epoch transition, lease renewal, or quorum-loss event
+// even when the writer IP address is unchanged.
+type TCPEpochFence struct {
+	Route         string `json:"route,omitempty" toml:"route,omitempty" yaml:"route,omitempty" export:"true"`
+	Epoch         uint64 `json:"epoch,omitempty" toml:"epoch,omitempty" yaml:"epoch,omitempty" export:"true"`
+	LeaseKey      string `json:"leaseKey,omitempty" toml:"leaseKey,omitempty" yaml:"leaseKey,omitempty" export:"true"`
+	OwnerID       string `json:"ownerID,omitempty" toml:"ownerID,omitempty" yaml:"ownerID,omitempty" export:"true"`
+	ExpiresAtUnix int64  `json:"expiresAtUnix,omitempty" toml:"expiresAtUnix,omitempty" yaml:"expiresAtUnix,omitempty" export:"true"`
+	FencedClosed  bool   `json:"fencedClosed,omitempty" toml:"fencedClosed,omitempty" yaml:"fencedClosed,omitempty" export:"true"`
 }
 
 // +k8s:deepcopy-gen=true

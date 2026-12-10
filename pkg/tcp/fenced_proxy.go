@@ -2,6 +2,7 @@ package tcp
 
 import (
 	"errors"
+	"time"
 
 	"github.com/hanzoai/ha"
 	haingress "github.com/hanzoai/ha/ingress"
@@ -9,8 +10,8 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// FencedProxyOptions configures optional Quasar certificate and monotonic epoch
-// fencing checks on a FencedProxy.
+// FencedProxyOptions configures optional Quasar certificate, lease expiry, and
+// monotonic epoch fencing checks on a FencedProxy.
 type FencedProxyOptions struct {
 	RouteName string
 	Epoch     uint64
@@ -19,6 +20,12 @@ type FencedProxyOptions struct {
 	Fence     *ha.EpochFence
 	Authority *quasarha.Authority
 	Cert      *quasarha.LeaseCertificate
+	// ExpiresAt optionally enforces hard lease expiration on the TCP hot path:
+	// when non-zero, any connection arriving at or after ExpiresAt is rejected
+	// fail-closed without dialing the backend.
+	ExpiresAt time.Time
+	// Now optionally overrides time.Now for deterministic expiry testing.
+	Now func() time.Time
 }
 
 // FencedProxy wraps a TCP Handler with Quasar-backed monotonic epoch fencing
@@ -37,6 +44,8 @@ type FencedProxy struct {
 	fence     *ha.EpochFence
 	authority *quasarha.Authority
 	cert      *quasarha.LeaseCertificate
+	expiresAt time.Time
+	now       func() time.Time
 }
 
 // NewFencedProxy wraps next with epoch fencing and active connection draining.
@@ -53,6 +62,10 @@ func NewFencedProxy(next Handler, opts FencedProxyOptions) (*FencedProxy, error)
 	if opts.Tracker == nil {
 		return nil, errors.New("tcp: fenced proxy requires an epoch connection tracker")
 	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &FencedProxy{
 		next:      next,
 		routeName: opts.RouteName,
@@ -62,16 +75,44 @@ func NewFencedProxy(next Handler, opts FencedProxyOptions) (*FencedProxy, error)
 		fence:     opts.Fence,
 		authority: opts.Authority,
 		cert:      opts.Cert,
+		expiresAt: opts.ExpiresAt.UTC(),
+		now:       nowFn,
 	}, nil
 }
 
-// ServeTCP admits conn iff the proxy's epoch and optional Quasar certificate
-// are current, registers conn in the tracker for active failover draining, and
-// forwards to the wrapped TCP handler. Stale or uncertified connections are
-// closed immediately without dialing any backend.
+// ServeTCP admits conn iff the route is not fenced closed, the lease has not
+// expired, the optional Quasar certificate is validly bound, and the epoch is
+// current. Admitted connections are registered in the tracker for active
+// failover draining and forwarded to next. Stale, expired, fenced, or
+// uncertified connections are closed immediately without dialing any backend.
 func (p *FencedProxy) ServeTCP(conn WriteCloser) {
+	if p.tracker.IsFenced(p.routeName) {
+		log.Warn().
+			Str("route", p.routeName).
+			Uint64("epoch", p.epoch).
+			Msg("Rejecting TCP connection: writer route is fenced closed")
+		_ = conn.Close()
+		return
+	}
+
+	if !p.expiresAt.IsZero() && !p.now().UTC().Before(p.expiresAt) {
+		log.Warn().
+			Str("route", p.routeName).
+			Uint64("epoch", p.epoch).
+			Time("expiresAt", p.expiresAt).
+			Msg("Rejecting TCP connection: writer lease expired")
+		_ = conn.Close()
+		return
+	}
+
 	if p.authority != nil {
-		if err := p.authority.VerifyLeaseCert(p.cert); err != nil {
+		var err error
+		if p.lease != nil {
+			err = p.authority.VerifyBoundLeaseGrant(p.cert, *p.lease)
+		} else {
+			err = p.authority.VerifyLeaseCert(p.cert)
+		}
+		if err != nil {
 			log.Warn().
 				Err(err).
 				Str("route", p.routeName).
@@ -99,7 +140,7 @@ func (p *FencedProxy) ServeTCP(conn WriteCloser) {
 			Err(err).
 			Str("route", p.routeName).
 			Uint64("epoch", p.epoch).
-			Msg("Rejecting TCP connection: superseded writer epoch")
+			Msg("Rejecting TCP connection: superseded or fenced writer epoch")
 		_ = conn.Close()
 		return
 	}
