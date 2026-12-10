@@ -37,6 +37,8 @@ type RouterFactory struct {
 
 	dialerManager *tcp.DialerManager
 
+	quasarFencer tcpmiddleware.EpochFenceWrapper
+
 	cancelPrevState func()
 
 	parser httpmuxer.SyntaxParser
@@ -77,6 +79,11 @@ func NewRouterFactory(staticConfiguration static.Configuration, managerFactory *
 		return nil, fmt.Errorf("creating parser: %w", err)
 	}
 
+	var quasarFencer tcpmiddleware.EpochFenceWrapper
+	if staticConfiguration.Providers != nil && staticConfiguration.Providers.QuasarHA != nil {
+		quasarFencer = staticConfiguration.Providers.QuasarHA
+	}
+
 	return &RouterFactory{
 		entryPointsTCP:   entryPointsTCP,
 		entryPointsUDP:   entryPointsUDP,
@@ -85,6 +92,7 @@ func NewRouterFactory(staticConfiguration static.Configuration, managerFactory *
 		tlsManager:       tlsManager,
 		pluginBuilder:    pluginBuilder,
 		dialerManager:    dialerManager,
+		quasarFencer:     quasarFencer,
 		allowACMEByPass:  allowACMEByPass,
 		parser:           parser,
 	}, nil
@@ -119,6 +127,9 @@ func (f *RouterFactory) CreateRouters(rtConf *runtime.Configuration) (map[string
 	svcTCPManager := tcpsvc.NewManager(rtConf, f.dialerManager)
 
 	middlewaresTCPBuilder := tcpmiddleware.NewBuilder(rtConf.TCPMiddlewares)
+	if f.quasarFencer != nil {
+		middlewaresTCPBuilder.SetEpochFenceWrapper(f.quasarFencer)
+	}
 
 	rtTCPManager := tcprouter.NewManager(rtConf, svcTCPManager, middlewaresTCPBuilder, handlersNonTLS, handlersTLS, f.tlsManager)
 	routersTCP := rtTCPManager.BuildHandlers(ctx, f.entryPointsTCP)
