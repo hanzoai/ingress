@@ -692,8 +692,8 @@ github.com/gtank/ristretto255 v0.2.0 h1:LeOuWr6giplWkkMizx2emfG03SRPJqKt1nfIHLVH
 github.com/gtank/ristretto255 v0.2.0/go.mod h1:OJ1ox/dWcp7sJ5grYDcZ+kkHYuj5nelW5aaL7ESVXBw=
 github.com/hanzoai/grpc-web v0.16.1 h1:3ZR/caJNjv3mnmSCIkm0P562HTO8j+XoaUxtIGvoOjg=
 github.com/hanzoai/grpc-web v0.16.1/go.mod h1:rNMbNyE1I/SpkKNuwjsaXBtKIUdA5zXqcSutSUN2xGc=
-github.com/hanzoai/ha v1.0.2 h1:lEiURarggbRkP2aaTI5H4c9SPSp1qWjvhVBkgImR+Ns=
-github.com/hanzoai/ha v1.0.2/go.mod h1:qOaOYSx/zeGMcRUbmL2W5soMJJoIYbh2n3CBXCNa40w=
+github.com/hanzoai/ha v1.0.4 h1:nN7kIv/Wqa+iAN3dzwVxEzTpQLzZqVGq/h0/RC8/wPo=
+github.com/hanzoai/ha v1.0.4/go.mod h1:qOaOYSx/zeGMcRUbmL2W5soMJJoIYbh2n3CBXCNa40w=
 github.com/hanzoai/ingress-parser v0.2.3 h1:q8tmR95HUnsOxNceqjEkaiaaxjrVgfT8cIWBqrJhMAw=
 github.com/hanzoai/ingress-parser v0.2.3/go.mod h1:bqV04MSCLynOayWZj/Fxa6nDPUcyZYK8VELpS1vuuNI=
 github.com/hanzoai/oxy/v2 v2.0.0-20260126093803-fb11d60e0fdf h1:kf8xjwcqGZGl/vAx8zJhdPZPY9DJZ/Zzb2VtBK/a2Rw=
