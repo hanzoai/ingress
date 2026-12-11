@@ -24,7 +24,7 @@ require (
 	github.com/gorilla/mux v1.8.1
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/hanzoai/grpc-web v0.16.1
-	github.com/hanzoai/ha v1.0.2
+	github.com/hanzoai/ha v1.0.4
 	github.com/hanzoai/ingress-parser v0.2.3
 	github.com/hanzoai/yaegi v0.16.2
 	github.com/hanzokv/go/v9 v9.22.1
