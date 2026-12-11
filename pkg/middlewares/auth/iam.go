@@ -138,12 +138,15 @@ func (a *iamAuth) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 	switch req.URL.Path {
 	case a.cfg.LoginPath:
+		setIAMPrivateCacheHeaders(rw.Header())
 		a.handleLogin(rw, req)
 		return
 	case a.cfg.CallbackPath:
+		setIAMPrivateCacheHeaders(rw.Header())
 		a.handleCallback(rw, req)
 		return
 	case a.cfg.LogoutPath:
+		setIAMPrivateCacheHeaders(rw.Header())
 		a.handleLogout(rw, req)
 		return
 	}
@@ -158,7 +161,7 @@ func (a *iamAuth) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	if token != "" {
 		if principal, err := a.verifyToken(req.Context(), token); err == nil {
 			injectIAMHeaders(req, principal)
-			a.next.ServeHTTP(rw, req)
+			a.next.ServeHTTP(&iamCacheIsolationWriter{ResponseWriter: rw}, req)
 			return
 		}
 	}
@@ -168,6 +171,7 @@ func (a *iamAuth) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	setIAMPrivateCacheHeaders(rw.Header())
 	if a.browserRedirect && iamWantsHTML(req) && a.cfg.ClientID != "" {
 		nextURL := req.URL.RequestURI()
 		target := a.cfg.LoginPath + "?next=" + url.QueryEscape(iamSanitizeLocalRedirect(nextURL))
@@ -177,6 +181,80 @@ func (a *iamAuth) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 	rw.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer realm="%s"`, a.cfg.Issuer))
 	writeIAMJSONError(rw, http.StatusUnauthorized, "authentication required")
+}
+
+const iamPrivateCacheControl = "private, no-store, no-cache, must-revalidate"
+
+// setIAMPrivateCacheHeaders enforces strict authenticated cache isolation so
+// shared caches (CDN/proxies) never store user-scoped or auth-flow responses.
+func setIAMPrivateCacheHeaders(h http.Header) {
+	h.Set("Cache-Control", iamPrivateCacheControl)
+	h.Set("Pragma", "no-cache")
+	ensureVaryTokens(h, "Authorization", "Cookie")
+}
+
+func ensureVaryTokens(h http.Header, tokens ...string) {
+	existing := map[string]bool{}
+	var parts []string
+	for _, v := range h.Values("Vary") {
+		for _, tok := range strings.Split(v, ",") {
+			t := strings.TrimSpace(tok)
+			if t == "" {
+				continue
+			}
+			low := strings.ToLower(t)
+			if !existing[low] {
+				existing[low] = true
+				parts = append(parts, t)
+			}
+		}
+	}
+	for _, tok := range tokens {
+		low := strings.ToLower(tok)
+		if !existing[low] {
+			existing[low] = true
+			parts = append(parts, tok)
+		}
+	}
+	if len(parts) > 0 {
+		h.Set("Vary", strings.Join(parts, ", "))
+	}
+}
+
+// iamCacheIsolationWriter guards authenticated responses against downstream
+// handlers (such as staticFiles default HTML caching) emitting shared-cache
+// headers (public / s-maxage) or omitting Cache-Control / Vary.
+type iamCacheIsolationWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *iamCacheIsolationWriter) enforce() {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	h := w.Header()
+	ensureVaryTokens(h, "Authorization", "Cookie")
+	cc := strings.ToLower(h.Get("Cache-Control"))
+	if cc == "" || strings.Contains(cc, "public") || strings.Contains(cc, "s-maxage") {
+		h.Set("Cache-Control", iamPrivateCacheControl)
+		h.Set("Pragma", "no-cache")
+	}
+}
+
+func (w *iamCacheIsolationWriter) WriteHeader(code int) {
+	w.enforce()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *iamCacheIsolationWriter) Write(p []byte) (int, error) {
+	w.enforce()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *iamCacheIsolationWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (a *iamAuth) handleLogin(rw http.ResponseWriter, req *http.Request) {
