@@ -280,4 +280,75 @@ func TestIAMAuth_FullOIDCPKCE_JWKS_HeaderInjection_And_SuperAdmin(t *testing.T) 
 	if !cleared {
 		t.Errorf("logout did not clear session cookie: %v", rec.Result().Cookies())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != iamPrivateCacheControl {
+		t.Errorf("logout Cache-Control = %q, want %q", got, iamPrivateCacheControl)
+	}
+}
+
+func TestIAMAuth_AuthenticatedCacheIsolation(t *testing.T) {
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa keygen: %v", err)
+	}
+	jwk := map[string]any{
+		"kty": "RSA", "kid": "rsa-iso", "use": "sig", "alg": "RS256",
+		"n": base64.RawURLEncoding.EncodeToString(rsaPriv.N.Bytes()),
+		"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaPriv.E)).Bytes()),
+	}
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{jwk}})
+	}))
+	defer idp.Close()
+
+	// Downstream simulates staticFiles setting a shared-cache HTML header.
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=0, s-maxage=60")
+		w.Header().Set("Vary", "Accept-Encoding")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html>dashboard</html>"))
+	})
+
+	mw, err := NewIAM(context.Background(), next, dynamic.IAMAuth{
+		Issuer:   idp.URL,
+		JWKSURL:  idp.URL + "/.well-known/jwks",
+		Optional: true,
+	}, "iam-cache-isolation")
+	if err != nil {
+		t.Fatalf("NewIAM: %v", err)
+	}
+
+	// 1. Authenticated request: public/s-maxage MUST be rewritten to private no-store + Vary: Authorization, Cookie.
+	tok := testSignRS256(t, rsaPriv, "rsa-iso", map[string]any{
+		"iss": idp.URL,
+		"sub": "u-iso",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "https://app.hanzo.ai/", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	mw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != iamPrivateCacheControl {
+		t.Fatalf("authenticated Cache-Control = %q, want %q", got, iamPrivateCacheControl)
+	}
+	vary := rec.Header().Get("Vary")
+	for _, want := range []string{"Accept-Encoding", "Authorization", "Cookie"} {
+		if !strings.Contains(vary, want) {
+			t.Errorf("authenticated Vary = %q, missing %q", vary, want)
+		}
+	}
+
+	// 2. Anonymous request under Optional: true preserves downstream public Cache-Control.
+	anonRec := httptest.NewRecorder()
+	anonReq := httptest.NewRequest(http.MethodGet, "https://app.hanzo.ai/", nil)
+	mw.ServeHTTP(anonRec, anonReq)
+	if anonRec.Code != http.StatusOK {
+		t.Fatalf("anon status = %d, want 200", anonRec.Code)
+	}
+	if got := anonRec.Header().Get("Cache-Control"); got != "public, max-age=0, s-maxage=60" {
+		t.Fatalf("anonymous Cache-Control = %q, want downstream public policy", got)
+	}
 }
