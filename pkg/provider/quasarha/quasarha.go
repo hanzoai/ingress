@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -29,9 +31,12 @@ const (
 
 	defaultPollInterval = 2 * time.Second
 
-	// Canonical lease keys shared with hanzoai/ha adapters (SQLCoordinator / KVCoordinator).
-	CanonicalPGWriterLeaseKey = "/hanzo/ha/pg/writer"
-	CanonicalKVMasterLeaseKey = "/hanzo/ha/kv/master"
+	// Canonical lease keys shared with hanzoai/ha adapters & hanzod coordinator.
+	CanonicalPGWriterLeaseKey        = "/hanzo/ha/pg/writer"
+	CanonicalKVMasterLeaseKey        = "/hanzo/ha/kv/master"
+	CanonicalDatastoreWriterLeaseKey = "/hanzo/ha/datastore/writer"
+	CanonicalS3FilerLeaseKey         = "/hanzo/ha/s3/filer"
+	CanonicalBaseWriterLeaseKey      = "/hanzo/ha/base/writer"
 )
 
 // ListenerSpec describes one canonical HA Proxy listener absorbed natively by
@@ -48,16 +53,20 @@ type ListenerSpec struct {
 	Probe      string
 }
 
-// DefaultHAListeners returns the canonical 8-port HA Proxy listener table
+// DefaultHAListeners returns the canonical HA Proxy listener table
 // absorbed by Hanzo Ingress:
-//   - :5435 PG RW   (pinned writer, /hanzo/ha/pg/writer, DomainDataSQL)
-//   - :9655 PG ZAP  (pinned writer, shares /hanzo/ha/pg/writer with ZAP port mapping, DomainDataSQL)
-//   - :5436 PG RO   (healthy pool, local-first 10:1)
-//   - :6381 KV      (pinned writer, /hanzo/ha/kv/master, DomainDataKV)
-//   - :9005 S3      (healthy pool, HTTP)
-//   - :8085 AI Enso (healthy pool, HTTP)
-//   - :8086 AI Zen  (healthy pool, HTTP)
-//   - :8087 AI Kai  (healthy pool, HTTP)
+//   - :5435 PG RW            (pinned writer, /hanzo/ha/pg/writer, DomainDataSQL)
+//   - :9655 PG ZAP           (pinned writer, shares /hanzo/ha/pg/writer, targetPort 9652, DomainDataSQL)
+//   - :5436 PG RO            (healthy pool, local-first 10:1)
+//   - :6381 KV               (pinned writer, /hanzo/ha/kv/master, DomainDataKV)
+//   - :8125 Datastore HTTP   (pinned writer, /hanzo/ha/datastore/writer, DomainDataDatastore)
+//   - :9015 Datastore Native (pinned writer, /hanzo/ha/datastore/writer, targetPort 9010, DomainDataDatastore)
+//   - :8126 Datastore RO     (healthy pool, HTTP /ping)
+//   - :8095 Base             (pinned writer, /hanzo/ha/base/writer, DomainDataBase)
+//   - :9005 S3               (healthy pool, HTTP)
+//   - :8085 AI Enso          (healthy pool, HTTP)
+//   - :8086 AI Zen           (healthy pool, HTTP)
+//   - :8087 AI Kai           (healthy pool, HTTP)
 func DefaultHAListeners() []ListenerSpec {
 	return []ListenerSpec{
 		{
@@ -98,6 +107,45 @@ func DefaultHAListeners() []ListenerSpec {
 			LeaseKey:   CanonicalKVMasterLeaseKey,
 			Domain:     haquasar.DomainDataKV,
 			Probe:      "kv",
+		},
+		{
+			Name:       "datastore-http",
+			EntryPoint: "datastore-http",
+			Address:    ":8125",
+			Protocol:   haingress.ProtocolHTTP,
+			Mode:       haingress.ModePinnedWriter,
+			LeaseKey:   CanonicalDatastoreWriterLeaseKey,
+			Domain:     haquasar.DomainDataDatastore,
+			Probe:      "datastore",
+		},
+		{
+			Name:       "datastore-native",
+			EntryPoint: "datastore-native",
+			Address:    ":9015",
+			Protocol:   haingress.ProtocolTCP,
+			Mode:       haingress.ModePinnedWriter,
+			LeaseKey:   CanonicalDatastoreWriterLeaseKey,
+			TargetPort: 9010,
+			Domain:     haquasar.DomainDataDatastore,
+			Probe:      "tcp",
+		},
+		{
+			Name:       "datastore-ro",
+			EntryPoint: "datastore-ro",
+			Address:    ":8126",
+			Protocol:   haingress.ProtocolHTTP,
+			Mode:       haingress.ModeHealthyPool,
+			Probe:      "datastore",
+		},
+		{
+			Name:       "base",
+			EntryPoint: "base",
+			Address:    ":8095",
+			Protocol:   haingress.ProtocolHTTP,
+			Mode:       haingress.ModePinnedWriter,
+			LeaseKey:   CanonicalBaseWriterLeaseKey,
+			Domain:     haquasar.DomainDataBase,
+			Probe:      "http",
 		},
 		{
 			Name:       "s3",
@@ -321,12 +369,46 @@ func resolveQuorumProfile(name string) (topology.QuorumProfile, bool, error) {
 	}
 }
 
+// ProbeDatastore checks a Hanzo Datastore HTTP endpoint via GET /ping and
+// requires HTTP 200 with a body starting with "Ok.".
+func ProbeDatastore(addr string) bool {
+	return ProbeDatastoreWithTimeout(addr, 1200*time.Millisecond)
+}
+
+// ProbeDatastoreWithTimeout runs ProbeDatastore with a custom timeout.
+func ProbeDatastoreWithTimeout(addr string, timeout time.Duration) bool {
+	u := strings.TrimSpace(addr)
+	if u == "" {
+		return false
+	}
+	if !strings.Contains(u, "://") {
+		u = "http://" + u
+	}
+	u = strings.TrimRight(u, "/") + "/ping"
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Get(u)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(string(body)), "Ok.")
+}
+
 func probeFuncForName(name string) haingress.ProbeFunc {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "pg", "postgres", "postgresql":
 		return haingress.ProbePG
 	case "kv", "redis", "resp":
 		return haingress.ProbeKV
+	case "datastore", "datastore-http", "ping":
+		return ProbeDatastore
 	case "http", "https":
 		return haingress.ProbeHTTP
 	case "tcp":
@@ -419,8 +501,15 @@ func (p *Provider) Init() error {
 		} else if ok {
 			verifierOpts = append(verifierOpts, haquasar.WithProfile(prof))
 		}
-		// Pre-build canonical verifiers for SQL, KV, and Ingress domains.
-		for _, dom := range []haquasar.Domain{haquasar.DomainDataSQL, haquasar.DomainDataKV, haquasar.DomainIngress} {
+		// Pre-build canonical verifiers for all unified data-plane & ingress domains.
+		for _, dom := range []haquasar.Domain{
+			haquasar.DomainDataSQL,
+			haquasar.DomainDataKV,
+			haquasar.DomainDataS3,
+			haquasar.DomainDataDatastore,
+			haquasar.DomainDataBase,
+			haquasar.DomainIngress,
+		} {
 			if _, exists := p.authorities[dom]; exists {
 				continue
 			}

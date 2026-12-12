@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 	"time"
@@ -70,7 +72,11 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 		byPort[l.Address] = l
 	}
 
-	expectedPorts := []string{":5435", ":9655", ":5436", ":6381", ":9005", ":8085", ":8086", ":8087"}
+	expectedPorts := []string{
+		":5435", ":9655", ":5436", ":6381",
+		":8125", ":9015", ":8126", ":8095",
+		":9005", ":8085", ":8086", ":8087",
+	}
 	for _, port := range expectedPorts {
 		_, ok := byPort[port]
 		assert.True(t, ok, "missing canonical HA Proxy listener %s", port)
@@ -90,8 +96,29 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 	assert.Equal(t, CanonicalKVMasterLeaseKey, byPort[":6381"].LeaseKey)
 	assert.Equal(t, haquasar.DomainDataKV, byPort[":6381"].Domain)
 
+	// Datastore HTTP (:8125) & Native (:9015) share /hanzo/ha/datastore/writer & DomainDataDatastore.
+	assert.Equal(t, haingress.ModePinnedWriter, byPort[":8125"].Mode)
+	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8125"].Protocol)
+	assert.Equal(t, CanonicalDatastoreWriterLeaseKey, byPort[":8125"].LeaseKey)
+	assert.Equal(t, haquasar.DomainDataDatastore, byPort[":8125"].Domain)
+	assert.Equal(t, "datastore", byPort[":8125"].Probe)
+
+	assert.Equal(t, haingress.ModePinnedWriter, byPort[":9015"].Mode)
+	assert.Equal(t, haingress.ProtocolTCP, byPort[":9015"].Protocol)
+	assert.Equal(t, CanonicalDatastoreWriterLeaseKey, byPort[":9015"].LeaseKey)
+	assert.Equal(t, haquasar.DomainDataDatastore, byPort[":9015"].Domain)
+	assert.Equal(t, 9010, byPort[":9015"].TargetPort)
+
+	// Base (:8095) uses canonical Base writer lease & DomainDataBase.
+	assert.Equal(t, haingress.ModePinnedWriter, byPort[":8095"].Mode)
+	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8095"].Protocol)
+	assert.Equal(t, CanonicalBaseWriterLeaseKey, byPort[":8095"].LeaseKey)
+	assert.Equal(t, haquasar.DomainDataBase, byPort[":8095"].Domain)
+
 	// Read/stateless pools.
 	assert.Equal(t, haingress.ModeHealthyPool, byPort[":5436"].Mode)
+	assert.Equal(t, haingress.ModeHealthyPool, byPort[":8126"].Mode)
+	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8126"].Protocol)
 	assert.Equal(t, haingress.ModeHealthyPool, byPort[":9005"].Mode)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":9005"].Protocol)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8085"].Protocol)
@@ -660,4 +687,149 @@ func TestProvider_ProvideEmitsDynamicMessages(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for dynamic.Message from quasarha.Provider")
 	}
+}
+
+func TestProbeDatastore_And_UnifiedDataDomains(t *testing.T) {
+	ctx := context.Background()
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ping" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("Ok.\n"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer okSrv.Close()
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("Not ok"))
+	}))
+	defer badSrv.Close()
+
+	assert.True(t, ProbeDatastore(okSrv.Listener.Addr().String()))
+	assert.False(t, ProbeDatastore(badSrv.Listener.Addr().String()))
+	assert.NotNil(t, probeFuncForName("datastore"))
+
+	// Verify Init pre-builds verifiers for DomainDataDatastore and DomainDataBase
+	// and enforces Quasar cert binding on datastore-http, datastore-native, and base.
+	_, voters := newTestAuthority(t, haquasar.DomainDataDatastore)
+	signers := make([]haquasar.VoterSigner, len(voters))
+	voterCfgs := make([]VoterConfig, len(voters))
+	for i, v := range voters {
+		signers[i] = v
+		voterCfgs[i] = VoterConfig{
+			NodeID:      v.NodeID(),
+			FaultDomain: v.FaultDomain(),
+			PublicKey:   base64.StdEncoding.EncodeToString(v.PublicKey()),
+			Weight:      v.Weight(),
+			KeyVersion:  v.KeyVersion(),
+		}
+	}
+	dsSigner, err := haquasar.NewAuthority(haquasar.AuthorityConfig{
+		Domain:  haquasar.DomainDataDatastore,
+		Profile: topology.ProfileCFT3,
+		Voters:  signers,
+	})
+	require.NoError(t, err)
+	baseSigner, err := haquasar.NewAuthority(haquasar.AuthorityConfig{
+		Domain:  haquasar.DomainDataBase,
+		Profile: topology.ProfileCFT3,
+		Voters:  signers,
+	})
+	require.NoError(t, err)
+
+	now := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
+	store := lease.NewMemoryStore("kine-sim")
+
+	dsLease := lease.WriterLease{
+		Key:       CanonicalDatastoreWriterLeaseKey,
+		Node:      "evo",
+		Addr:      "10.0.0.57:8123",
+		Epoch:     4,
+		TTLSec:    15,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(15 * time.Second),
+	}
+	dsCert, err := dsSigner.CertifyLease(ctx, dsLease.ToHaLease())
+	require.NoError(t, err)
+	dsLease.QuasarCert = dsCert
+	ok, _, err := store.Create(ctx, CanonicalDatastoreWriterLeaseKey, dsLease)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	baseLease := lease.WriterLease{
+		Key:       CanonicalBaseWriterLeaseKey,
+		Node:      "dgx",
+		Addr:      "10.0.0.19:8090",
+		Epoch:     2,
+		TTLSec:    15,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(15 * time.Second),
+	}
+	baseCert, err := baseSigner.CertifyLease(ctx, baseLease.ToHaLease())
+	require.NoError(t, err)
+	baseLease.QuasarCert = baseCert
+	ok, _, err = store.Create(ctx, CanonicalBaseWriterLeaseKey, baseLease)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	prv := &Provider{
+		LocalNodeID:     "dgx",
+		QuorumProfile:   "cft-3-2of3",
+		Voters:          voterCfgs,
+		AutoEntryPoints: true,
+		Listeners: []ListenerConfig{
+			{
+				Name:     "datastore-http",
+				Address:  ":8125",
+				Protocol: "http",
+				Mode:     "pinned_writer",
+				LeaseKey: CanonicalDatastoreWriterLeaseKey,
+				Domain:   string(haquasar.DomainDataDatastore),
+				Probe:    "none",
+			},
+			{
+				Name:       "datastore-native",
+				Address:    ":9015",
+				Protocol:   "tcp",
+				Mode:       "pinned_writer",
+				LeaseKey:   CanonicalDatastoreWriterLeaseKey,
+				TargetPort: 9010,
+				Domain:     string(haquasar.DomainDataDatastore),
+				Probe:      "none",
+			},
+			{
+				Name:     "base",
+				Address:  ":8095",
+				Protocol: "http",
+				Mode:     "pinned_writer",
+				LeaseKey: CanonicalBaseWriterLeaseKey,
+				Domain:   string(haquasar.DomainDataBase),
+				Probe:    "none",
+			},
+		},
+	}
+	prv.SetStore(store)
+	prv.SetClock(func() time.Time { return now })
+	require.NoError(t, prv.Init())
+
+	snap := prv.Dynamic().Reconcile(ctx)
+	cfg := prv.BuildDynamicConfiguration(snap)
+
+	require.Len(t, cfg.HTTP.Services["datastore-http"].LoadBalancer.Servers, 1)
+	assert.Equal(t, "http://10.0.0.57:8123", cfg.HTTP.Services["datastore-http"].LoadBalancer.Servers[0].URL)
+	require.Len(t, cfg.TCP.Services["datastore-native"].LoadBalancer.Servers, 1)
+	assert.Equal(t, "10.0.0.57:9010", cfg.TCP.Services["datastore-native"].LoadBalancer.Servers[0].Address)
+	assert.Equal(t, uint64(4), cfg.TCP.Middlewares["datastore-native-fence"].EpochFence.Epoch)
+	require.Len(t, cfg.HTTP.Services["base"].LoadBalancer.Servers, 1)
+	assert.Equal(t, "http://10.0.0.19:8090", cfg.HTTP.Services["base"].LoadBalancer.Servers[0].URL)
+
+	// Expire leases -> fail closed across both HTTP and TCP dataservice routes.
+	now = now.Add(20 * time.Second)
+	expiredCfg := prv.BuildDynamicConfiguration(prv.Dynamic().Reconcile(ctx))
+	assert.Empty(t, expiredCfg.HTTP.Services["datastore-http"].LoadBalancer.Servers)
+	assert.Empty(t, expiredCfg.TCP.Services["datastore-native"].LoadBalancer.Servers)
+	assert.True(t, expiredCfg.TCP.Middlewares["datastore-native-fence"].EpochFence.FencedClosed)
+	assert.Empty(t, expiredCfg.HTTP.Services["base"].LoadBalancer.Servers)
 }
