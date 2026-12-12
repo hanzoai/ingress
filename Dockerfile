@@ -20,8 +20,8 @@ ENV GOTOOLCHAIN=auto
 
 RUN apk add --no-cache git tzdata ca-certificates
 
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+ARG TARGETOS
+ARG TARGETARCH
 ARG VERSION=v0.1.0
 
 WORKDIR /src
@@ -63,7 +63,12 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       -X hanzo.ai/ingress/pkg/version.Version=${VERSION} \
       -X hanzo.ai/ingress/pkg/version.Codename=hanzo \
       -X hanzo.ai/ingress/pkg/version.BuildDate=$(date -u '+%Y-%m-%d_%I:%M:%S%p')" \
-    -o /hanzo-ingress ./cmd/ingress
+    -o /hanzo-ingress ./cmd/ingress && \
+    em=$(od -An -tx1 -j18 -N1 /hanzo-ingress | tr -d ' \n') && \
+    case "${TARGETARCH}" in \
+      amd64) [ "$em" = "3e" ] || { echo "FATAL: expected x86-64 (0x3e) for amd64, got 0x$em" >&2; exit 1; } ;; \
+      arm64) [ "$em" = "b7" ] || { echo "FATAL: expected aarch64 (0xb7) for arm64, got 0x$em" >&2; exit 1; } ;; \
+    esac
 
 # ---- Stage 3: Runtime ----
 
