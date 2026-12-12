@@ -78,7 +78,7 @@ func TestStaticConfig_QuasarHAAutoEntryPoints(t *testing.T) {
 		"datastore-http":   ":8125",
 		"datastore-native": ":9015",
 		"datastore-ro":     ":8126",
-		"base":             ":8095",
+		"base":             ":8097",
 		"s3":               ":9005",
 		"ai-8085":          ":8085",
 		"ai-8086":          ":8086",

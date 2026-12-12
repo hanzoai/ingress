@@ -74,7 +74,7 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 
 	expectedPorts := []string{
 		":5435", ":9655", ":5436", ":6381",
-		":8125", ":9015", ":8126", ":8095",
+		":8125", ":9015", ":8126", ":8097",
 		":9005", ":8085", ":8086", ":8087",
 	}
 	for _, port := range expectedPorts {
@@ -109,11 +109,11 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 	assert.Equal(t, haquasar.DomainDataDatastore, byPort[":9015"].Domain)
 	assert.Equal(t, 9010, byPort[":9015"].TargetPort)
 
-	// Base (:8095) uses canonical Base writer lease & DomainDataBase.
-	assert.Equal(t, haingress.ModePinnedWriter, byPort[":8095"].Mode)
-	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8095"].Protocol)
-	assert.Equal(t, CanonicalBaseWriterLeaseKey, byPort[":8095"].LeaseKey)
-	assert.Equal(t, haquasar.DomainDataBase, byPort[":8095"].Domain)
+	// Base (:8097) uses canonical Base writer lease & DomainDataBase.
+	assert.Equal(t, haingress.ModePinnedWriter, byPort[":8097"].Mode)
+	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8097"].Protocol)
+	assert.Equal(t, CanonicalBaseWriterLeaseKey, byPort[":8097"].LeaseKey)
+	assert.Equal(t, haquasar.DomainDataBase, byPort[":8097"].Domain)
 
 	// Read/stateless pools.
 	assert.Equal(t, haingress.ModeHealthyPool, byPort[":5436"].Mode)
@@ -121,6 +121,7 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8126"].Protocol)
 	assert.Equal(t, haingress.ModeHealthyPool, byPort[":9005"].Mode)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":9005"].Protocol)
+	assert.Equal(t, "s3-master", byPort[":9005"].Probe)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8085"].Protocol)
 }
 
@@ -711,6 +712,30 @@ func TestProbeDatastore_And_UnifiedDataDomains(t *testing.T) {
 	assert.False(t, ProbeDatastore(badSrv.Listener.Addr().String()))
 	assert.NotNil(t, probeFuncForName("datastore"))
 
+	s3MasterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cluster/status" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"IsWriter":true,"Writer":"10.0.0.19:9333.19333","Members":["10.0.0.19:9333.19333","10.0.0.57:9333.19333"]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer s3MasterSrv.Close()
+
+	s3StandbySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cluster/status" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"IsWriter":false,"Writer":"10.0.0.19:9333.19333","Members":["10.0.0.19:9333.19333"]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer s3StandbySrv.Close()
+
+	assert.True(t, ProbeS3Master(s3MasterSrv.Listener.Addr().String()))
+	assert.False(t, ProbeS3Master(s3StandbySrv.Listener.Addr().String()))
+	assert.NotNil(t, probeFuncForName("s3-master"))
+
 	// Verify Init pre-builds verifiers for DomainDataDatastore and DomainDataBase
 	// and enforces Quasar cert binding on datastore-http, datastore-native, and base.
 	_, voters := newTestAuthority(t, haquasar.DomainDataDatastore)
@@ -801,7 +826,7 @@ func TestProbeDatastore_And_UnifiedDataDomains(t *testing.T) {
 			},
 			{
 				Name:     "base",
-				Address:  ":8095",
+				Address:  ":8097",
 				Protocol: "http",
 				Mode:     "pinned_writer",
 				LeaseKey: CanonicalBaseWriterLeaseKey,

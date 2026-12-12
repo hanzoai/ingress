@@ -3,6 +3,7 @@ package quasarha
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -62,8 +63,8 @@ type ListenerSpec struct {
 //   - :8125 Datastore HTTP   (pinned writer, /hanzo/ha/datastore/writer, DomainDataDatastore)
 //   - :9015 Datastore Native (pinned writer, /hanzo/ha/datastore/writer, targetPort 9010, DomainDataDatastore)
 //   - :8126 Datastore RO     (healthy pool, HTTP /ping)
-//   - :8095 Base             (pinned writer, /hanzo/ha/base/writer, DomainDataBase)
-//   - :9005 S3               (healthy pool, HTTP)
+//   - :8097 Base             (pinned writer, /hanzo/ha/base/writer, DomainDataBase; :8095/:8096 reserved for hanzo-status)
+//   - :9005 S3               (healthy pool, S3 master quorum probe on :9333/cluster/status)
 //   - :8085 AI Enso          (healthy pool, HTTP)
 //   - :8086 AI Zen           (healthy pool, HTTP)
 //   - :8087 AI Kai           (healthy pool, HTTP)
@@ -140,7 +141,7 @@ func DefaultHAListeners() []ListenerSpec {
 		{
 			Name:       "base",
 			EntryPoint: "base",
-			Address:    ":8095",
+			Address:    ":8097",
 			Protocol:   haingress.ProtocolHTTP,
 			Mode:       haingress.ModePinnedWriter,
 			LeaseKey:   CanonicalBaseWriterLeaseKey,
@@ -153,7 +154,7 @@ func DefaultHAListeners() []ListenerSpec {
 			Address:    ":9005",
 			Protocol:   haingress.ProtocolHTTP,
 			Mode:       haingress.ModeHealthyPool,
-			Probe:      "http",
+			Probe:      "s3-master",
 		},
 		{
 			Name:       "ai-8085",
@@ -371,6 +372,8 @@ func resolveQuorumProfile(name string) (topology.QuorumProfile, bool, error) {
 
 // ProbeDatastore checks a Hanzo Datastore HTTP endpoint via GET /ping and
 // requires HTTP 200 with a body starting with "Ok.".
+// NOTE: Ingress probes verify reachability/readiness of a lease-selected endpoint
+// only; Ingress never elects writers itself.
 func ProbeDatastore(addr string) bool {
 	return ProbeDatastoreWithTimeout(addr, 1200*time.Millisecond)
 }
@@ -401,6 +404,47 @@ func ProbeDatastoreWithTimeout(addr string, timeout time.Duration) bool {
 	return strings.HasPrefix(strings.TrimSpace(string(body)), "Ok.")
 }
 
+// ProbeS3Master verifies SeaweedFS/S3 master leadership via GET /cluster/status
+// (mapping filer port 9000 to master port 9333) and requires IsWriter=true.
+// NOTE: Ingress probes verify readiness/reachability of endpoints; writer leases
+// remain governed by the Quasar HA coordinator.
+func ProbeS3Master(addr string) bool {
+	return ProbeS3MasterWithTimeout(addr, 1200*time.Millisecond)
+}
+
+// ProbeS3MasterWithTimeout runs ProbeS3Master with a custom timeout.
+func ProbeS3MasterWithTimeout(addr string, timeout time.Duration) bool {
+	raw := strings.TrimSpace(addr)
+	if raw == "" {
+		return false
+	}
+	raw = strings.TrimPrefix(raw, "http://")
+	raw = strings.TrimPrefix(raw, "https://")
+	raw = strings.SplitN(raw, "/", 2)[0]
+	host, port, err := net.SplitHostPort(raw)
+	target := raw
+	if err == nil && (port == "9000" || port == "") {
+		target = net.JoinHostPort(host, "9333")
+	}
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Get("http://" + target + "/cluster/status")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var status struct {
+		IsWriter bool     `json:"IsWriter"`
+		Members  []string `json:"Members"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&status); err != nil {
+		return false
+	}
+	return status.IsWriter && len(status.Members) > 0
+}
+
 func probeFuncForName(name string) haingress.ProbeFunc {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "pg", "postgres", "postgresql":
@@ -409,6 +453,8 @@ func probeFuncForName(name string) haingress.ProbeFunc {
 		return haingress.ProbeKV
 	case "datastore", "datastore-http", "ping":
 		return ProbeDatastore
+	case "s3", "s3-master", "s3_master":
+		return ProbeS3Master
 	case "http", "https":
 		return haingress.ProbeHTTP
 	case "tcp":
