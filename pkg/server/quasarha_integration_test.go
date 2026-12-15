@@ -71,14 +71,18 @@ func TestStaticConfig_QuasarHAAutoEntryPoints(t *testing.T) {
 	cfg.SetEffectiveConfiguration()
 
 	expected := map[string]string{
-		"pg-rw":   ":5435",
-		"pg-zap":  ":9655",
-		"pg-ro":   ":5436",
-		"kv":      ":6381",
-		"s3":      ":9005",
-		"ai-8085": ":8085",
-		"ai-8086": ":8086",
-		"ai-8087": ":8087",
+		"pg-rw":            ":5435",
+		"pg-zap":           ":9655",
+		"pg-ro":            ":5436",
+		"kv":               ":6381",
+		"datastore-http":   ":8125",
+		"datastore-native": ":9015",
+		"datastore-ro":     ":8126",
+		"base":             ":8097",
+		"s3":               ":9005",
+		"ai-8085":          ":8085",
+		"ai-8086":          ":8086",
+		"ai-8087":          ":8087",
 	}
 	for ep, addr := range expected {
 		got, ok := cfg.EntryPoints[ep]

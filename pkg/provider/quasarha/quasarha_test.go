@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -76,7 +78,11 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 		byPort[l.Address] = l
 	}
 
-	expectedPorts := []string{":5435", ":9655", ":5436", ":6381", ":9005", ":8085", ":8086", ":8087"}
+	expectedPorts := []string{
+		":5435", ":9655", ":5436", ":6381",
+		":8125", ":9015", ":8126", ":8097",
+		":9005", ":8085", ":8086", ":8087",
+	}
 	for _, port := range expectedPorts {
 		_, ok := byPort[port]
 		assert.True(t, ok, "missing canonical HA Proxy listener %s", port)
@@ -96,10 +102,32 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 	assert.Equal(t, CanonicalKVMasterLeaseKey, byPort[":6381"].LeaseKey)
 	assert.Equal(t, haquasar.DomainDataKV, byPort[":6381"].Domain)
 
+	// Datastore HTTP (:8125) & Native (:9015) share /hanzo/ha/datastore/writer & DomainDataDatastore.
+	assert.Equal(t, haingress.ModePinnedWriter, byPort[":8125"].Mode)
+	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8125"].Protocol)
+	assert.Equal(t, CanonicalDatastoreLeaseKey, byPort[":8125"].LeaseKey)
+	assert.Equal(t, haquasar.DomainDataDatastore, byPort[":8125"].Domain)
+	assert.Equal(t, "datastore", byPort[":8125"].Probe)
+
+	assert.Equal(t, haingress.ModePinnedWriter, byPort[":9015"].Mode)
+	assert.Equal(t, haingress.ProtocolTCP, byPort[":9015"].Protocol)
+	assert.Equal(t, CanonicalDatastoreLeaseKey, byPort[":9015"].LeaseKey)
+	assert.Equal(t, haquasar.DomainDataDatastore, byPort[":9015"].Domain)
+	assert.Equal(t, 9010, byPort[":9015"].TargetPort)
+
+	// Base (:8097) uses canonical Base writer lease & DomainDataBase.
+	assert.Equal(t, haingress.ModePinnedWriter, byPort[":8097"].Mode)
+	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8097"].Protocol)
+	assert.Equal(t, CanonicalBaseWriterLeaseKey, byPort[":8097"].LeaseKey)
+	assert.Equal(t, haquasar.DomainDataBase, byPort[":8097"].Domain)
+
 	// Read/stateless pools.
 	assert.Equal(t, haingress.ModeHealthyPool, byPort[":5436"].Mode)
+	assert.Equal(t, haingress.ModeHealthyPool, byPort[":8126"].Mode)
+	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8126"].Protocol)
 	assert.Equal(t, haingress.ModeHealthyPool, byPort[":9005"].Mode)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":9005"].Protocol)
+	assert.Equal(t, "s3-master", byPort[":9005"].Probe)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8085"].Protocol)
 }
 
@@ -1010,4 +1038,50 @@ func TestProvider_KineEndpointRotationAndTransientRPCErrorHoldsUnexpiredLease(t 
 	assert.Empty(t, cfgExpired.TCP.Services["pg-rw"].LoadBalancer.Servers, "expired lease during RPC error must fail closed")
 	assert.True(t, cfgExpired.TCP.Middlewares["pg-rw-fence"].EpochFence.FencedClosed)
 	assert.True(t, prv.Tracker().IsFenced("pg-rw"))
+}
+
+func TestProbeDatastore_And_ProbeS3Master(t *testing.T) {
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ping" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("Ok.\n"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer okSrv.Close()
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("Not ok"))
+	}))
+	defer badSrv.Close()
+
+	assert.True(t, ProbeDatastore(okSrv.Listener.Addr().String()))
+	assert.False(t, ProbeDatastore(badSrv.Listener.Addr().String()))
+	assert.NotNil(t, probeFuncForName("datastore"))
+
+	s3MasterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cluster/status" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"IsWriter":true,"Writer":"10.0.0.19:9333.19333","Members":["10.0.0.19:9333.19333","10.0.0.57:9333.19333"]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer s3MasterSrv.Close()
+
+	s3StandbySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cluster/status" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"IsWriter":false,"Writer":"10.0.0.19:9333.19333","Members":["10.0.0.19:9333.19333"]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer s3StandbySrv.Close()
+
+	assert.True(t, ProbeS3Master(s3MasterSrv.Listener.Addr().String()))
+	assert.False(t, ProbeS3Master(s3StandbySrv.Listener.Addr().String()))
+	assert.NotNil(t, probeFuncForName("s3-master"))
 }
