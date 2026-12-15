@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hanzo.ai/ha"
@@ -224,6 +226,13 @@ type routeState struct {
 	fenced    bool
 }
 
+type verifiedCertEntry struct {
+	auth  *haquasar.Authority
+	dom   haquasar.Domain
+	lease ha.Lease
+	cert  *haquasar.LeaseCertificate
+}
+
 // Provider integrates hanzo.ai/ha/ingress.DynamicProvider into Hanzo
 // Ingress as a native dynamic configuration provider with Quasar-backed writer
 // pinning, per-domain ML-DSA-65 verification, monotonic epoch fencing, and
@@ -237,19 +246,21 @@ type Provider struct {
 	AutoEntryPoints bool             `description:"Automatically register missing static EntryPoints for configured listeners (or DefaultHAListeners)." json:"autoEntryPoints,omitempty" toml:"autoEntryPoints,omitempty" yaml:"autoEntryPoints,omitempty" export:"true"`
 	Listeners       []ListenerConfig `description:"Declarative HA listener definitions (pinned writers and healthy pools)." json:"listeners,omitempty" toml:"listeners,omitempty" yaml:"listeners,omitempty" export:"true"`
 
-	dynamic     *haingress.DynamicProvider
-	tracker     *haingress.EpochConnectionTracker
-	authority   *haquasar.Authority
-	authorities map[haquasar.Domain]*haquasar.Authority
-	routeDomain map[string]haquasar.Domain
-	routePort   map[string]int
-	store       lease.Store
-	fence       *ha.EpochFence
-	now         func() time.Time
+	dynamic      *haingress.DynamicProvider
+	tracker      *haingress.EpochConnectionTracker
+	authority    *haquasar.Authority
+	authorities  map[haquasar.Domain]*haquasar.Authority
+	routeDomain  map[string]haquasar.Domain
+	routePort    map[string]int
+	store        lease.Store
+	fence        *ha.EpochFence
+	now          func() time.Time
 	bootstrapped bool
 
-	mu     sync.RWMutex
-	states map[string]routeState
+	mu       sync.RWMutex
+	states   map[string]routeState
+	expiries map[string]*atomic.Int64
+	verified map[string]verifiedCertEntry
 }
 
 // New constructs a QuasarHA provider backed by dp and optional default Quasar
@@ -263,9 +274,11 @@ func New(dp *haingress.DynamicProvider, authority *haquasar.Authority) *Provider
 		authorities:  make(map[haquasar.Domain]*haquasar.Authority),
 		routeDomain:  make(map[string]haquasar.Domain),
 		routePort:    make(map[string]int),
-		fence:        ha.NewEpochFence(),
-		now:          time.Now,
-		states:       make(map[string]routeState),
+		fence:       ha.NewEpochFence(),
+		now:         time.Now,
+		states:      make(map[string]routeState),
+		expiries:    make(map[string]*atomic.Int64),
+		verified:    make(map[string]verifiedCertEntry),
 	}
 	if dp == nil {
 		p.tracker = haingress.NewEpochConnectionTracker()
@@ -438,6 +451,12 @@ func (p *Provider) Init() error {
 	}
 	if p.states == nil {
 		p.states = make(map[string]routeState)
+	}
+	if p.expiries == nil {
+		p.expiries = make(map[string]*atomic.Int64)
+	}
+	if p.verified == nil {
+		p.verified = make(map[string]verifiedCertEntry)
 	}
 	if p.authorities == nil {
 		p.authorities = make(map[haquasar.Domain]*haquasar.Authority)
@@ -640,6 +659,7 @@ func (p *Provider) Provide(configurationChan chan<- dynamic.Message, pool *safe.
 
 	pool.GoCtx(func(ctx context.Context) {
 		ch := p.dynamic.Watch(ctx, interval)
+		var lastCfg *dynamic.Configuration
 		for {
 			select {
 			case <-ctx.Done():
@@ -649,6 +669,10 @@ func (p *Provider) Provide(configurationChan chan<- dynamic.Message, pool *safe.
 					return
 				}
 				cfg := p.BuildDynamicConfiguration(snap)
+				if lastCfg != nil && reflect.DeepEqual(lastCfg, cfg) {
+					continue
+				}
+				lastCfg = cfg.DeepCopy()
 				select {
 				case configurationChan <- dynamic.Message{
 					ProviderName:  ProviderName,
@@ -744,9 +768,10 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 				if !ef.FencedClosed {
 					ef.Epoch = st.epoch
 					ef.OwnerID = st.lease.Owner.ID
-					if !st.expiresAt.IsZero() {
-						ef.ExpiresAtUnix = st.expiresAt.UnixNano()
-					}
+					// Live lease expiry is tracked in-place via Provider's atomic
+					// route expiry read by FencedProxy.ExpiresAtFunc so routine
+					// lease-TTL renewals do not mutate TCPEpochFence and trigger
+					// full RouterFactory.CreateRouters rebuilds every few seconds.
 				}
 				cfg.TCP.Middlewares[mwName] = &dynamic.TCPMiddleware{
 					EpochFence: ef,
@@ -915,9 +940,30 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 
 	auth, dom := p.authorityForRoute(route)
 	if auth != nil {
-		if err := auth.VerifyBoundLeaseGrant(route.QuasarCert, leaseVal); err != nil {
-			p.failClosedRoute(route.Name, fmt.Sprintf("invalid quasar cert: %v", err))
-			return nil
+		p.mu.RLock()
+		prev, hasPrev := p.verified[route.Name]
+		p.mu.RUnlock()
+		alreadyVerified := hasPrev &&
+			prev.auth == auth &&
+			prev.dom == dom &&
+			prev.lease == leaseVal &&
+			reflect.DeepEqual(prev.cert, route.QuasarCert)
+		if !alreadyVerified {
+			if err := auth.VerifyBoundLeaseGrant(route.QuasarCert, leaseVal); err != nil {
+				p.failClosedRoute(route.Name, fmt.Sprintf("invalid quasar cert: %v", err))
+				return nil
+			}
+			p.mu.Lock()
+			if p.verified == nil {
+				p.verified = make(map[string]verifiedCertEntry)
+			}
+			p.verified[route.Name] = verifiedCertEntry{
+				auth:  auth,
+				dom:   dom,
+				lease: leaseVal,
+				cert:  route.QuasarCert,
+			}
+			p.mu.Unlock()
 		}
 	}
 
@@ -938,6 +984,19 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 	}
 
 	p.mu.Lock()
+	if p.expiries == nil {
+		p.expiries = make(map[string]*atomic.Int64)
+	}
+	expAtom := p.expiries[route.Name]
+	if expAtom == nil {
+		expAtom = &atomic.Int64{}
+		p.expiries[route.Name] = expAtom
+	}
+	if !route.ExpiresAt.IsZero() {
+		expAtom.Store(route.ExpiresAt.UTC().UnixNano())
+	} else {
+		expAtom.Store(0)
+	}
 	p.states[route.Name] = routeState{
 		epoch:     route.WriterEpoch,
 		lease:     leaseVal,
@@ -964,6 +1023,7 @@ func (p *Provider) failClosedRoute(routeName, reason string) {
 	st := p.states[routeName]
 	st.fenced = true
 	p.states[routeName] = st
+	delete(p.verified, routeName)
 	p.mu.Unlock()
 }
 
@@ -974,6 +1034,7 @@ func (p *Provider) failClosedRoute(routeName, reason string) {
 func (p *Provider) WrapTCPHandler(routeName string, next tcp.Handler) (tcp.Handler, error) {
 	p.mu.RLock()
 	st, ok := p.states[routeName]
+	expAtom := p.expiries[routeName]
 	var auth *haquasar.Authority
 	if st.domain != "" {
 		auth = p.authorities[st.domain]
@@ -992,17 +1053,27 @@ func (p *Provider) WrapTCPHandler(routeName string, next tcp.Handler) (tcp.Handl
 	if !ok || st.fenced || st.epoch == 0 {
 		return nil, fmt.Errorf("quasarha: route %q is fenced closed (no active writer epoch)", routeName)
 	}
+	var expFn func() time.Time
+	if expAtom != nil {
+		expFn = func() time.Time {
+			if ns := expAtom.Load(); ns > 0 {
+				return time.Unix(0, ns).UTC()
+			}
+			return time.Time{}
+		}
+	}
 	leaseCopy := st.lease
 	return tcp.NewFencedProxy(next, tcp.FencedProxyOptions{
-		RouteName: routeName,
-		Epoch:     st.epoch,
-		Tracker:   p.tracker,
-		Lease:     &leaseCopy,
-		Fence:     p.fence,
-		Authority: auth,
-		Cert:      st.cert,
-		ExpiresAt: st.expiresAt,
-		Now:       nowFn,
+		RouteName:     routeName,
+		Epoch:         st.epoch,
+		Tracker:       p.tracker,
+		Lease:         &leaseCopy,
+		Fence:         p.fence,
+		Authority:     auth,
+		Cert:          st.cert,
+		ExpiresAt:     st.expiresAt,
+		ExpiresAtFunc: expFn,
+		Now:           nowFn,
 	})
 }
 
