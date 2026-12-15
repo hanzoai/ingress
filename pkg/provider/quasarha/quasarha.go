@@ -3,9 +3,12 @@ package quasarha
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
@@ -98,16 +101,20 @@ type ListenerSpec struct {
 	Probe      string
 }
 
-// DefaultHAListeners returns the canonical 8-port HA Proxy listener table
+// DefaultHAListeners returns the canonical HA Proxy listener table
 // absorbed by Hanzo Ingress:
-//   - :5435 PG RW   (pinned writer, /hanzo/ha/pg/writer, DomainDataSQL)
-//   - :9655 PG ZAP  (pinned writer, shares /hanzo/ha/pg/writer with ZAP port mapping, DomainDataSQL)
-//   - :5436 PG RO   (healthy pool, local-first 10:1)
-//   - :6381 KV      (pinned writer, /hanzo/ha/kv/master, DomainDataKV)
-//   - :9005 S3      (healthy pool, HTTP)
-//   - :8085 AI Enso (healthy pool, HTTP)
-//   - :8086 AI Zen  (healthy pool, HTTP)
-//   - :8087 AI Kai  (healthy pool, HTTP)
+//   - :5435 PG RW            (pinned writer, /hanzo/ha/pg/writer, DomainDataSQL)
+//   - :9655 PG ZAP           (pinned writer, shares /hanzo/ha/pg/writer with ZAP port mapping, DomainDataSQL)
+//   - :5436 PG RO            (healthy pool, local-first 10:1)
+//   - :6381 KV               (pinned writer, /hanzo/ha/kv/master, DomainDataKV)
+//   - :8125 Datastore HTTP   (pinned writer, /hanzo/ha/datastore/writer, DomainDataDatastore)
+//   - :9015 Datastore Native (pinned writer, /hanzo/ha/datastore/writer, targetPort 9010, DomainDataDatastore)
+//   - :8126 Datastore RO     (healthy pool, HTTP /ping)
+//   - :8097 Base             (pinned writer, /hanzo/ha/base/writer, DomainDataBase; :8095/:8096 reserved for hanzo-status)
+//   - :9005 S3               (healthy pool, S3 master quorum probe on :9333/cluster/status)
+//   - :8085 AI Enso          (healthy pool, HTTP)
+//   - :8086 AI Zen           (healthy pool, HTTP)
+//   - :8087 AI Kai           (healthy pool, HTTP)
 func DefaultHAListeners() []ListenerSpec {
 	return []ListenerSpec{
 		{
@@ -150,12 +157,51 @@ func DefaultHAListeners() []ListenerSpec {
 			Probe:      "kv",
 		},
 		{
+			Name:       "datastore-http",
+			EntryPoint: "datastore-http",
+			Address:    ":8125",
+			Protocol:   haingress.ProtocolHTTP,
+			Mode:       haingress.ModePinnedWriter,
+			LeaseKey:   CanonicalDatastoreLeaseKey,
+			Domain:     haquasar.DomainDataDatastore,
+			Probe:      "datastore",
+		},
+		{
+			Name:       "datastore-native",
+			EntryPoint: "datastore-native",
+			Address:    ":9015",
+			Protocol:   haingress.ProtocolTCP,
+			Mode:       haingress.ModePinnedWriter,
+			LeaseKey:   CanonicalDatastoreLeaseKey,
+			TargetPort: 9010,
+			Domain:     haquasar.DomainDataDatastore,
+			Probe:      "tcp",
+		},
+		{
+			Name:       "datastore-ro",
+			EntryPoint: "datastore-ro",
+			Address:    ":8126",
+			Protocol:   haingress.ProtocolHTTP,
+			Mode:       haingress.ModeHealthyPool,
+			Probe:      "datastore",
+		},
+		{
+			Name:       "base",
+			EntryPoint: "base",
+			Address:    ":8097",
+			Protocol:   haingress.ProtocolHTTP,
+			Mode:       haingress.ModePinnedWriter,
+			LeaseKey:   CanonicalBaseWriterLeaseKey,
+			Domain:     haquasar.DomainDataBase,
+			Probe:      "http",
+		},
+		{
 			Name:       "s3",
 			EntryPoint: "s3",
 			Address:    ":9005",
 			Protocol:   haingress.ProtocolHTTP,
 			Mode:       haingress.ModeHealthyPool,
-			Probe:      "http",
+			Probe:      "s3-master",
 		},
 		{
 			Name:       "ai-8085",
@@ -391,12 +437,87 @@ func resolveQuorumProfile(name string) (topology.QuorumProfile, bool, error) {
 	}
 }
 
+// ProbeDatastore checks Hanzo Datastore HTTP health on GET /ping ("Ok.").
+// Ingress probes verify readiness/reachability only; writer election stays in hanzod.
+func ProbeDatastore(addr string) bool {
+	return ProbeDatastoreWithTimeout(addr, 1200*time.Millisecond)
+}
+
+// ProbeDatastoreWithTimeout runs ProbeDatastore with a custom timeout.
+func ProbeDatastoreWithTimeout(addr string, timeout time.Duration) bool {
+	u := strings.TrimSpace(addr)
+	if u == "" {
+		return false
+	}
+	if !strings.Contains(u, "://") {
+		u = "http://" + u
+	}
+	u = strings.TrimRight(u, "/") + "/ping"
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Get(u)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(string(body)), "Ok.")
+}
+
+// ProbeS3Master verifies Hanzo S3 master leadership via GET /cluster/status
+// (mapping filer port 9000 to master port 9333) and requires IsWriter=true.
+func ProbeS3Master(addr string) bool {
+	return ProbeS3MasterWithTimeout(addr, 1200*time.Millisecond)
+}
+
+// ProbeS3MasterWithTimeout runs ProbeS3Master with a custom timeout.
+func ProbeS3MasterWithTimeout(addr string, timeout time.Duration) bool {
+	raw := strings.TrimSpace(addr)
+	if raw == "" {
+		return false
+	}
+	raw = strings.TrimPrefix(raw, "http://")
+	raw = strings.TrimPrefix(raw, "https://")
+	raw = strings.SplitN(raw, "/", 2)[0]
+	host, port, err := net.SplitHostPort(raw)
+	target := raw
+	if err == nil && (port == "9000" || port == "") {
+		target = net.JoinHostPort(host, "9333")
+	}
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Get("http://" + target + "/cluster/status")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var status struct {
+		IsWriter bool     `json:"IsWriter"`
+		Members  []string `json:"Members"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&status); err != nil {
+		return false
+	}
+	return status.IsWriter && len(status.Members) > 0
+}
+
 func probeFuncForName(name string) haingress.ProbeFunc {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "pg", "postgres", "postgresql":
 		return haingress.ProbePG
 	case "kv", "redis", "resp":
 		return haingress.ProbeKV
+	case "datastore", "datastore-http", "ping":
+		return ProbeDatastore
+	case "s3", "s3-master", "s3_master":
+		return ProbeS3Master
 	case "http", "https":
 		return haingress.ProbeHTTP
 	case "tcp":
