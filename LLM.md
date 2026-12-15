@@ -535,3 +535,23 @@ Secret, so `FromEnv` returns no client, the seal is `Plain()`, and the process
 warns once and serves exactly as it does today. Nothing is sealed until universe
 adds the env — which is the change that needs the pre-flight above, not the
 image.
+
+## Shared-store provider (`providers.store`)
+
+Routing config lives in the etcd-API store (Hanzo kine), one fragment per key
+under `<prefix>config/<name>` (default prefix `/hanzo/ingress/v1/`, each value
+YAML/JSON in the dynamic schema, 1 MiB cap). Every node reads the same keys;
+the only per-node input is `nodeID`, used for the applied-hash report under
+`<prefix>nodes/<id>` (omit it for a read-only instance).
+
+- Applies on watch events (250 ms coalesce) plus a resync every `pollInterval`.
+- A set that does not assemble (decode error, a resource defined in two
+  fragments) is rejected and the previous config keeps serving.
+- Start fails fast if the store is unreachable; the aggregator retries.
+- Kine supports only single-key create/update/delete transactions (with a Range
+  failure arm), so writes guard on the key's own revision; there is no global
+  counter. Reads of a combined set are what enforce cross-key invariants.
+- `hanzo-ingress config ls|get|put|rm|import|export|check|nodes` validates the
+  whole resulting set before any write.
+- Site roots may be `s3://bucket/prefix` (S3_ENDPOINT etc. from the ingress
+  environment); with that, a node holds no local state.

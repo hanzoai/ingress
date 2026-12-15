@@ -101,6 +101,10 @@ func NewProviderAggregator(conf static.Providers) *ProviderAggregator {
 		p.quietAddProvider(conf.QuasarHA)
 	}
 
+	if conf.Store != nil {
+		p.quietAddProvider(conf.Store)
+	}
+
 	return p
 }
 
