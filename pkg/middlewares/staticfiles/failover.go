@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	s3 "github.com/hanzos3/go"
@@ -24,7 +23,6 @@ const downFor = 5 * time.Second
 type failoverStore struct {
 	members []objectStore
 	now     func() time.Time
-	next    atomic.Uint64
 
 	mu   sync.Mutex
 	down []time.Time // member i is passed over until down[i]
@@ -37,17 +35,17 @@ func newFailoverStore(members []objectStore) objectStore {
 	return &failoverStore{members: members, now: time.Now, down: make([]time.Time, len(members))}
 }
 
-// order lists member indexes to try: healthy members first, rotated so load
-// spreads, then members currently marked down.
+// order lists member indexes to try: healthy members in the order configured
+// (the first is the preferred, usually node-local, member), then members
+// currently marked down.
 func (f *failoverStore) order() []int {
 	n := len(f.members)
-	start := int(f.next.Add(1) % uint64(n))
 	now := f.now()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	up, dn := make([]int, 0, n), make([]int, 0, n)
 	for i := 0; i < n; i++ {
-		m := (start + i) % n
+		m := i
 		if now.Before(f.down[m]) {
 			dn = append(dn, m)
 		} else {
