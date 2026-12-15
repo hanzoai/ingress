@@ -93,7 +93,6 @@ func TestFailoverKillsEndpointMidRead(t *testing.T) {
 	body := bytes.Repeat([]byte("0123456789abcdef"), 4096) // 64 KiB
 	a, b, f := pair(body)
 	// Member a serves the read first and is killed 10 KiB in.
-	f.next.Store(1)
 	a.dieAt = 10 << 10
 
 	rc, err := f.open(context.Background(), "a/big.bin", "")
