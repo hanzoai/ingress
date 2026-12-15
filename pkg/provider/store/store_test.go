@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	gotls "crypto/tls"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -57,6 +58,13 @@ func newFake(kv map[string]string) *fake {
 func (f *fake) set(name, v string) {
 	f.mu.Lock()
 	f.entries[name] = []byte(v)
+	f.mu.Unlock()
+	f.events <- struct{}{}
+}
+
+func (f *fake) remove(name string) {
+	f.mu.Lock()
+	delete(f.entries, name)
 	f.mu.Unlock()
 	f.events <- struct{}{}
 }
@@ -151,6 +159,57 @@ func TestProviderAppliesChangesAndKeepsLastGood(t *testing.T) {
 		t.Fatalf("emitted an invalid configuration: %v", m)
 	case <-time.After(700 * time.Millisecond):
 	}
+}
+
+// Removing every fragment must not unroute the node: the previous set keeps
+// serving, and a later non-empty set applies.
+func TestEmptyStoreKeepsPreviousConfiguration(t *testing.T) {
+	f := newFake(map[string]string{"a": fragA})
+	p := &Provider{backend: f}
+	p.SetDefaults()
+	p.PollInterval = 0
+	require.NoError(t, p.Init())
+
+	ch := make(chan dynamic.Message, 4)
+	pool := safe.NewPool(context.Background())
+	defer pool.Stop()
+	require.NoError(t, p.Provide(ch, pool))
+	assert.Len(t, recv(t, ch).Configuration.HTTP.Routers, 1)
+
+	f.remove("a")
+	select {
+	case m := <-ch:
+		t.Fatalf("emitted a configuration for an emptied store: %v", m)
+	case <-time.After(700 * time.Millisecond):
+	}
+
+	f.set("b", fragB)
+	m := recv(t, ch)
+	assert.Len(t, m.Configuration.HTTP.Routers, 1)
+}
+
+// The store is never dialed in the clear: no TLS block, a nil config, or an
+// http:// endpoint is an error, not a warning.
+func TestStoreRefusesPlaintext(t *testing.T) {
+	p := &Provider{Endpoints: []string{"127.0.0.1:2379"}}
+	p.SetDefaults()
+	err := p.Init()
+	require.ErrorIs(t, err, ErrPlaintext)
+
+	_, err = Dial([]string{"127.0.0.1:2379"}, "/hanzo/ingress/v1/", time.Second, nil)
+	require.ErrorIs(t, err, ErrPlaintext)
+
+	_, err = Dial([]string{"http://127.0.0.1:2379"}, "/hanzo/ingress/v1/", time.Second, &gotls.Config{MinVersion: gotls.VersionTLS13})
+	require.ErrorIs(t, err, ErrPlaintext)
+}
+
+// A TLS dial builds a client carrying the keepalive settings.
+func TestDialOverTLSBuildsClient(t *testing.T) {
+	b, err := Dial([]string{"https://127.0.0.1:1"}, "/hanzo/ingress/v1/", time.Second, &gotls.Config{MinVersion: gotls.VersionTLS13})
+	require.NoError(t, err)
+	require.NoError(t, b.Close())
+	assert.Equal(t, 10*time.Second, keepaliveTime)
+	assert.Equal(t, 2*time.Second, keepaliveTimeout)
 }
 
 func TestSnapshotServesWhenStoreDownAtStart(t *testing.T) {
