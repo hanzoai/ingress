@@ -714,11 +714,17 @@ func TestProvider_LeaseRenewalSkipsConfigReloadAndUpdatesLiveExpiry(t *testing.T
 	require.NoError(t, err)
 	rawProxy, err := tcp.NewProxy(writerAddr, dialer)
 	require.NoError(t, err)
-	fencedHandler, err := prv.WrapTCPHandler("pg-rw", rawProxy)
+	var backendDials atomic.Int32
+	countingBackend := tcp.HandlerFunc(func(conn tcp.WriteCloser) {
+		backendDials.Add(1)
+		rawProxy.ServeTCP(conn)
+	})
+	fencedHandler, err := prv.WrapTCPHandler("pg-rw", countingBackend)
 	require.NoError(t, err)
 
-	// Lease renewal: same epoch/owner/backend, extended ExpiresAt -> dynamic.Configuration MUST be identical!
+	// Lease renewal: same owner/epoch/backend, extended ExpiresAt -> dynamic.Configuration MUST be identical!
 	now1 := now0.Add(10 * time.Second)
+	finalDeadline := now1.Add(15 * time.Second) // now0 + 25s
 	nowNs.Store(now1.UnixNano())
 	cfg2 := prv.BuildDynamicConfiguration(haingress.Snapshot{
 		Revision: 2,
@@ -730,7 +736,7 @@ func TestProvider_LeaseRenewalSkipsConfigReloadAndUpdatesLiveExpiry(t *testing.T
 				EntryPoint:  "pg-rw",
 				LeaseKey:    CanonicalPGWriterLeaseKey,
 				WriterEpoch: 1,
-				ExpiresAt:   now1.Add(15 * time.Second),
+				ExpiresAt:   finalDeadline,
 				Backends:    []haingress.Backend{{NodeID: "pg-1", Address: writerAddr, Healthy: true, Weight: 1}},
 				QuasarCert:  c1,
 			},
@@ -738,7 +744,8 @@ func TestProvider_LeaseRenewalSkipsConfigReloadAndUpdatesLiveExpiry(t *testing.T
 	})
 	assert.True(t, reflect.DeepEqual(cfg1, cfg2), "routine lease renewal must produce identical dynamic.Configuration")
 
-	// Existing fencedHandler (not rebuilt) must honor the renewed expiry at now0+20s (past original now0+15s)!
+	// Existing fencedHandler (installed once, never rebuilt) must accept connections
+	// after the original deadline (now0+15s) while the renewed lease is valid.
 	nowNs.Store(now0.Add(20 * time.Second).UnixNano())
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -763,16 +770,21 @@ func TestProvider_LeaseRenewalSkipsConfigReloadAndUpdatesLiveExpiry(t *testing.T
 	_, err = io.ReadFull(c, buf)
 	require.NoError(t, err)
 	assert.Equal(t, "ok", string(buf))
+	assert.Equal(t, int32(1), backendDials.Load(), "accepted post-original-deadline connection must dial backend")
 	_ = c.Close()
 
-	// Advance past renewed expiry -> existing fencedHandler MUST fail closed immediately!
-	nowNs.Store(now0.Add(30 * time.Second).UnixNano())
-	cExp, err := net.Dial("tcp", ln.Addr().String())
-	require.NoError(t, err)
-	defer cExp.Close()
-	_ = cExp.SetReadDeadline(time.Now().Add(time.Second))
-	_, err = cExp.Read(buf)
-	assert.Error(t, err, "must fail closed once live renewed expiry lapses")
+	// Reconciliation has stopped (no further Reconcile/BuildDynamicConfiguration calls).
+	// At the exact final deadline AND after it, connections MUST be rejected with ZERO backend dials.
+	for _, ts := range []time.Time{finalDeadline, finalDeadline.Add(5 * time.Second)} {
+		nowNs.Store(ts.UnixNano())
+		cExp, err := net.Dial("tcp", ln.Addr().String())
+		require.NoError(t, err)
+		_ = cExp.SetReadDeadline(time.Now().Add(time.Second))
+		_, err = cExp.Read(buf)
+		assert.Error(t, err, "must fail closed at/after final deadline %s", ts)
+		_ = cExp.Close()
+		assert.Equal(t, int32(1), backendDials.Load(), "rejected connection at/after final deadline must make zero backend dials")
+	}
 }
 
 func TestProvider_AllCanonicalQuasarHADomainsAndCustomDomain(t *testing.T) {
