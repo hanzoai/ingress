@@ -557,3 +557,6 @@ the only per-node input is `nodeID`, used for the applied-hash report under
   whole resulting set before any write.
 - Site roots may be `s3://bucket/prefix` (S3_ENDPOINT etc. from the ingress
   environment); with that, a node holds no local state.
+
+### Object-store failover (`S3_ENDPOINT`)
+`S3_ENDPOINT` takes one endpoint or a comma-separated list of equivalent ones (staticfiles `s3://` roots). An availability error (connect, timeout, 5xx) moves the call to the next member; a failed member is passed over for 5 s; not-found/denied return at once. An open read that loses its member resumes on another at the same offset, pinned to the object's ETag. When every member is down the object cache keeps serving the last good entry (<=2 MiB objects). Larger objects stream and have no last-good copy.
