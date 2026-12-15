@@ -1,8 +1,12 @@
 package headers
 
 import (
+	"bufio"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -656,4 +660,175 @@ func TestNewHeader_customResponseHeaders(t *testing.T) {
 			assert.Equal(t, test.expected, rw.Result().Header)
 		})
 	}
+}
+
+func TestNewHeader_CORSOnErrorResponses(t *testing.T) {
+	cfg := dynamic.Headers{
+		AccessControlAllowOriginList:  []string{"https://hanzo.app"},
+		AccessControlAllowCredentials: true,
+		AccessControlExposeHeaders:    []string{"X-Request-Id"},
+		AddVaryHeader:                 true,
+	}
+
+	t.Run("502 Bad Gateway for allowlisted origin sets CORS headers", func(t *testing.T) {
+		badGatewayHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("Bad Gateway"))
+		})
+
+		mid, err := NewHeader(badGatewayHandler, cfg)
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+		req.Header.Set("Origin", "https://hanzo.app")
+
+		rw := httptest.NewRecorder()
+		mid.ServeHTTP(rw, req)
+
+		res := rw.Result()
+		assert.Equal(t, http.StatusBadGateway, res.StatusCode)
+		assert.Equal(t, "https://hanzo.app", res.Header.Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "true", res.Header.Get("Access-Control-Allow-Credentials"))
+		assert.Equal(t, "X-Request-Id", res.Header.Get("Access-Control-Expose-Headers"))
+		assert.Contains(t, res.Header.Get("Vary"), "Origin")
+		assert.Len(t, res.Header.Values("Access-Control-Allow-Origin"), 1)
+		assert.Len(t, res.Header.Values("Access-Control-Allow-Credentials"), 1)
+	})
+
+	t.Run("502 Bad Gateway for untrusted origin omits ACAO and ACAC", func(t *testing.T) {
+		badGatewayHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("Bad Gateway"))
+		})
+
+		mid, err := NewHeader(badGatewayHandler, cfg)
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+		req.Header.Set("Origin", "https://evil.example")
+
+		rw := httptest.NewRecorder()
+		mid.ServeHTTP(rw, req)
+
+		res := rw.Result()
+		assert.Equal(t, http.StatusBadGateway, res.StatusCode)
+		assert.Empty(t, res.Header.Get("Access-Control-Allow-Origin"))
+		assert.Empty(t, res.Header.Get("Access-Control-Allow-Credentials"))
+	})
+
+	t.Run("503 and 504 error responses for allowlisted origin preserve CORS and do not duplicate Vary", func(t *testing.T) {
+		for _, status := range []int{http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Vary", "Accept-Encoding, Origin")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(http.StatusText(status)))
+			})
+
+			mid, err := NewHeader(handler, cfg)
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+			req.Header.Set("Origin", "https://hanzo.app")
+
+			rw := httptest.NewRecorder()
+			mid.ServeHTTP(rw, req)
+
+			res := rw.Result()
+			assert.Equal(t, status, res.StatusCode)
+			assert.Equal(t, "https://hanzo.app", res.Header.Get("Access-Control-Allow-Origin"))
+			assert.Equal(t, "true", res.Header.Get("Access-Control-Allow-Credentials"))
+			assert.Equal(t, "Accept-Encoding, Origin", res.Header.Get("Vary"))
+		}
+	})
+
+	t.Run("ReverseProxy ErrorHandler 502 receives validated CORS headers", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		closedAddr := ln.Addr().String()
+		require.NoError(t, ln.Close())
+
+		target, err := url.Parse("http://" + closedAddr)
+		require.NoError(t, err)
+		proxy := httputil.NewSingleHostReverseProxy(target)
+
+		mid, err := NewHeader(proxy, cfg)
+		require.NoError(t, err)
+
+		req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+		req.Header.Set("Origin", "https://hanzo.app")
+
+		rw := httptest.NewRecorder()
+		mid.ServeHTTP(rw, req)
+
+		res := rw.Result()
+		assert.Equal(t, http.StatusBadGateway, res.StatusCode)
+		assert.Equal(t, "https://hanzo.app", res.Header.Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "true", res.Header.Get("Access-Control-Allow-Credentials"))
+		assert.Contains(t, res.Header.Get("Vary"), "Origin")
+	})
+}
+
+type mockFlusherHijackerRW struct {
+	*httptest.ResponseRecorder
+	flushed  bool
+	hijacked bool
+}
+
+func (m *mockFlusherHijackerRW) Flush() {
+	m.flushed = true
+	m.ResponseRecorder.Flush()
+}
+
+func (m *mockFlusherHijackerRW) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	m.hijacked = true
+	return nil, nil, nil
+}
+
+func TestCorsResponseWriter_DirectFallbackAndInterfaces(t *testing.T) {
+	cfg := dynamic.Headers{
+		AccessControlAllowOriginList:  []string{"https://hanzo.app"},
+		AccessControlAllowCredentials: true,
+		AccessControlExposeHeaders:    []string{"X-Request-Id"},
+		AddVaryHeader:                 true,
+	}
+
+	mid, err := NewHeader(nil, cfg)
+	require.NoError(t, err)
+
+	t.Run("applies validated CORS headers on direct WriteHeader without ModifyResponse", func(t *testing.T) {
+		base := &mockFlusherHijackerRW{ResponseRecorder: httptest.NewRecorder()}
+		crw := newCorsResponseWriter(base, mid, "https://hanzo.app")
+
+		crw.WriteHeader(http.StatusBadGateway)
+		_, writeErr := crw.Write([]byte("Bad Gateway"))
+		require.NoError(t, writeErr)
+
+		assert.Equal(t, http.StatusBadGateway, base.Code)
+		assert.Equal(t, "https://hanzo.app", base.Header().Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "true", base.Header().Get("Access-Control-Allow-Credentials"))
+		assert.Equal(t, "X-Request-Id", base.Header().Get("Access-Control-Expose-Headers"))
+		assert.Equal(t, "Origin", base.Header().Get("Vary"))
+
+		var _ http.Flusher = crw
+		var _ http.Hijacker = crw
+		assert.Same(t, base, crw.Unwrap())
+
+		crw.Flush()
+		assert.True(t, base.flushed)
+
+		_, _, hijackErr := crw.Hijack()
+		require.NoError(t, hijackErr)
+		assert.True(t, base.hijacked)
+	})
+
+	t.Run("rejects untrusted origin on direct Write without ModifyResponse", func(t *testing.T) {
+		base := httptest.NewRecorder()
+		crw := newCorsResponseWriter(base, mid, "https://evil.example")
+
+		_, writeErr := crw.Write([]byte("error"))
+		require.NoError(t, writeErr)
+
+		assert.Empty(t, base.Header().Get("Access-Control-Allow-Origin"))
+		assert.Empty(t, base.Header().Get("Access-Control-Allow-Credentials"))
+	})
 }

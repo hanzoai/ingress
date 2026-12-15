@@ -1,7 +1,9 @@
 package headers
 
 import (
+	"bufio"
 	"fmt"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -60,7 +62,18 @@ func (s *Header) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 	// If there is a next, call it.
 	if s.next != nil {
-		s.next.ServeHTTP(middlewares.NewResponseModifier(rw, req, s.PostRequestModifyResponseHeaders), req)
+		nextRW := rw
+		var corsRW *corsResponseWriter
+		if s.hasCorsHeaders {
+			if origin := req.Header.Get("Origin"); origin != "" {
+				corsRW = newCorsResponseWriter(rw, s, origin)
+				nextRW = corsRW
+			}
+		}
+		s.next.ServeHTTP(middlewares.NewResponseModifier(nextRW, req, s.PostRequestModifyResponseHeaders), req)
+		if corsRW != nil && !corsRW.headersWritten {
+			corsRW.ensureCorsHeaders()
+		}
 	}
 }
 
@@ -77,47 +90,144 @@ func (s *Header) PostRequestModifyResponseHeaders(res *http.Response) error {
 		}
 	}
 
+	hasOriginReq := res != nil && res.Request != nil
+	var originHeader string
+	if hasOriginReq {
+		originHeader = res.Request.Header.Get("Origin")
+	}
+	s.applyCorsHeaders(res.Header, originHeader, hasOriginReq, true)
+	return nil
+}
+
+// applyCorsHeaders writes the validated CORS response headers onto h.
+// When overwrite is true (PostRequestModifyResponseHeaders), configured CORS
+// headers replace any values previously set by the backend. When overwrite is
+// false (direct/error ResponseWriter fallback), existing headers are preserved
+// so nothing is duplicated.
+func (s *Header) applyCorsHeaders(h http.Header, originHeader string, checkOrigin bool, overwrite bool) {
 	// Access-Control-Allow-Credentials MUST only be emitted alongside a matched
 	// Access-Control-Allow-Origin. Emitting it unconditionally lets a
 	// credentialed response pair with a reflected/foreign origin set by another
 	// layer (backend or CDN) — the near-account-takeover class. Gate the
 	// credentials header on the same allow decision as the origin.
 	originAllowed := false
-	if res != nil && res.Request != nil {
-		originHeader := res.Request.Header.Get("Origin")
+	if checkOrigin {
 		allowed, match := s.isOriginAllowed(originHeader)
 		originAllowed = allowed
 
-		if allowed {
-			res.Header.Set("Access-Control-Allow-Origin", match)
+		if allowed && (overwrite || h.Get("Access-Control-Allow-Origin") == "") {
+			h.Set("Access-Control-Allow-Origin", match)
 		}
 	}
 
-	if originAllowed && s.headers.AccessControlAllowCredentials {
-		res.Header.Set("Access-Control-Allow-Credentials", "true")
+	if originAllowed && s.headers.AccessControlAllowCredentials && (overwrite || h.Get("Access-Control-Allow-Credentials") == "") {
+		h.Set("Access-Control-Allow-Credentials", "true")
 	}
 
-	if len(s.headers.AccessControlExposeHeaders) > 0 {
+	if len(s.headers.AccessControlExposeHeaders) > 0 && (overwrite || h.Get("Access-Control-Expose-Headers") == "") {
 		exposeHeaders := strings.Join(s.headers.AccessControlExposeHeaders, ",")
-		res.Header.Set("Access-Control-Expose-Headers", exposeHeaders)
+		h.Set("Access-Control-Expose-Headers", exposeHeaders)
 	}
 
 	if !s.headers.AddVaryHeader {
-		return nil
+		return
 	}
 
-	varyHeader := res.Header.Get("Vary")
-	if varyHeader == "Origin" {
-		return nil
+	addVaryOrigin(h)
+}
+
+func addVaryOrigin(h http.Header) {
+	values := h.Values("Vary")
+	for _, v := range values {
+		for _, token := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "Origin") {
+				return
+			}
+		}
 	}
 
+	varyHeader := strings.Join(values, ",")
 	if varyHeader != "" {
 		varyHeader += ","
 	}
 	varyHeader += "Origin"
 
-	res.Header.Set("Vary", varyHeader)
-	return nil
+	h.Set("Vary", varyHeader)
+}
+
+// corsResponseWriter guarantees validated CORS headers are applied on
+// WriteHeader/Write even when a downstream handler (such as a proxy
+// ErrorHandler writing 502/503/504) writes directly to the ResponseWriter
+// without going through PostRequestModifyResponseHeaders.
+type corsResponseWriter struct {
+	rw             http.ResponseWriter
+	header         *Header
+	origin         string
+	headersWritten bool
+}
+
+func newCorsResponseWriter(rw http.ResponseWriter, header *Header, origin string) *corsResponseWriter {
+	return &corsResponseWriter{
+		rw:     rw,
+		header: header,
+		origin: origin,
+	}
+}
+
+func (w *corsResponseWriter) ensureCorsHeaders() {
+	w.header.applyCorsHeaders(w.rw.Header(), w.origin, true, false)
+}
+
+func (w *corsResponseWriter) Header() http.Header {
+	return w.rw.Header()
+}
+
+func (w *corsResponseWriter) WriteHeader(code int) {
+	if w.headersWritten {
+		return
+	}
+
+	// Pass 1xx informational responses straight through without committing
+	// final CORS headers.
+	if code >= 100 && code <= 199 {
+		w.rw.WriteHeader(code)
+		return
+	}
+
+	w.ensureCorsHeaders()
+	w.headersWritten = true
+	w.rw.WriteHeader(code)
+}
+
+func (w *corsResponseWriter) Write(b []byte) (int, error) {
+	if !w.headersWritten {
+		w.ensureCorsHeaders()
+		w.headersWritten = true
+	}
+	return w.rw.Write(b)
+}
+
+// Flush implements http.Flusher.
+func (w *corsResponseWriter) Flush() {
+	if !w.headersWritten {
+		w.ensureCorsHeaders()
+	}
+	if flusher, ok := w.rw.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// Hijack implements http.Hijacker.
+func (w *corsResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if hijacker, ok := w.rw.(http.Hijacker); ok {
+		return hijacker.Hijack()
+	}
+	return nil, nil, fmt.Errorf("not a hijacker: %T", w.rw)
+}
+
+// Unwrap exposes the underlying ResponseWriter for http.ResponseController.
+func (w *corsResponseWriter) Unwrap() http.ResponseWriter {
+	return w.rw
 }
 
 // modifyCustomRequestHeaders sets or deletes custom request headers.
