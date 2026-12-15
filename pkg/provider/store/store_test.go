@@ -1,0 +1,171 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/safe"
+)
+
+const (
+	fragA = `
+http:
+  routers:
+    a: {rule: "Host(` + "`a.test`" + `)", service: sa}
+  services:
+    sa:
+      loadBalancer:
+        servers: [{url: "http://127.0.0.1:1"}]
+`
+	fragB = `
+http:
+  routers:
+    b: {rule: "Host(` + "`b.test`" + `)", service: sb}
+  services:
+    sb:
+      loadBalancer:
+        servers: [{url: "http://127.0.0.1:2"}]
+`
+)
+
+type fake struct {
+	mu      sync.Mutex
+	entries map[string][]byte
+	down    bool
+	events  chan struct{}
+	reports map[string][]byte
+}
+
+func newFake(kv map[string]string) *fake {
+	f := &fake{entries: map[string][]byte{}, events: make(chan struct{}, 8), reports: map[string][]byte{}}
+	for k, v := range kv {
+		f.entries[k] = []byte(v)
+	}
+	return f
+}
+
+func (f *fake) set(name, v string) {
+	f.mu.Lock()
+	f.entries[name] = []byte(v)
+	f.mu.Unlock()
+	f.events <- struct{}{}
+}
+
+func (f *fake) List(context.Context) ([]Entry, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down {
+		return nil, 0, errors.New("down")
+	}
+	var out []Entry
+	for k, v := range f.entries {
+		out = append(out, Entry{k, v})
+	}
+	return out, 1, nil
+}
+func (f *fake) Watch(context.Context) <-chan struct{}            { return f.events }
+func (f *fake) Put(context.Context, string, []byte) error        { return nil }
+func (f *fake) Delete(context.Context, string) error             { return nil }
+func (f *fake) Nodes(context.Context) (map[string][]byte, error) { return f.reports, nil }
+func (f *fake) Close() error                                     { return nil }
+func (f *fake) Report(_ context.Context, id string, v []byte) error {
+	f.mu.Lock()
+	f.reports[id] = v
+	f.mu.Unlock()
+	return nil
+}
+
+func TestAssembleMergesFragments(t *testing.T) {
+	c, err := Assemble([]Entry{{"a", []byte(fragA)}, {"b", []byte(fragB)}})
+	require.NoError(t, err)
+	assert.Len(t, c.HTTP.Routers, 2)
+	assert.Len(t, c.HTTP.Services, 2)
+}
+
+func TestAssembleRejectsDuplicate(t *testing.T) {
+	_, err := Assemble([]Entry{{"a", []byte(fragA)}, {"b", []byte(fragA)}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "http.router/a defined in \"a\" and \"b\"")
+}
+
+func TestAssembleRejectsOversizeAndGarbage(t *testing.T) {
+	_, err := Assemble([]Entry{{"big", make([]byte, MaxFragmentBytes+1)}})
+	require.Error(t, err)
+	_, err = Assemble([]Entry{{"bad", []byte("http: [")}})
+	require.Error(t, err)
+}
+
+func TestDigestIgnoresOrder(t *testing.T) {
+	x := []Entry{{"a", []byte(fragA)}, {"b", []byte(fragB)}}
+	y := []Entry{{"b", []byte(fragB)}, {"a", []byte(fragA)}}
+	assert.Equal(t, Digest(x), Digest(y))
+	assert.NotEqual(t, Digest(x), Digest(x[:1]))
+}
+
+func recv(t *testing.T, ch <-chan dynamic.Message) dynamic.Message {
+	t.Helper()
+	select {
+	case m := <-ch:
+		return m
+	case <-time.After(3 * time.Second):
+		t.Fatal("no configuration")
+		return dynamic.Message{}
+	}
+}
+
+func TestProviderAppliesChangesAndKeepsLastGood(t *testing.T) {
+	f := newFake(map[string]string{"a": fragA})
+	p := &Provider{NodeID: "n1", backend: f}
+	p.SetDefaults()
+	p.PollInterval = 0
+	require.NoError(t, p.Init())
+
+	ch := make(chan dynamic.Message, 4)
+	pool := safe.NewPool(context.Background())
+	defer pool.Stop()
+	require.NoError(t, p.Provide(ch, pool))
+
+	m := recv(t, ch)
+	assert.Equal(t, ProviderName, m.ProviderName)
+	assert.Len(t, m.Configuration.HTTP.Routers, 1)
+	assert.Contains(t, string(f.reports["n1"]), `"fragments":1`)
+
+	f.set("b", fragB)
+	m = recv(t, ch)
+	assert.Len(t, m.Configuration.HTTP.Routers, 2)
+
+	// A colliding write is rejected; nothing is emitted.
+	f.set("c", fragA)
+	select {
+	case m := <-ch:
+		t.Fatalf("emitted an invalid configuration: %v", m)
+	case <-time.After(700 * time.Millisecond):
+	}
+}
+
+func TestProviderFailsFastWhenStoreDown(t *testing.T) {
+	f := newFake(nil)
+	f.down = true
+	p := &Provider{backend: f}
+	p.SetDefaults()
+	err := p.Provide(make(chan dynamic.Message, 1), safe.NewPool(context.Background()))
+	require.Error(t, err)
+}
+
+func TestReadOnlyInstanceReportsNothing(t *testing.T) {
+	f := newFake(map[string]string{"a": fragA})
+	p := &Provider{backend: f}
+	p.SetDefaults()
+	ch := make(chan dynamic.Message, 1)
+	pool := safe.NewPool(context.Background())
+	defer pool.Stop()
+	require.NoError(t, p.Provide(ch, pool))
+	recv(t, ch)
+	assert.Empty(t, f.reports)
+}
