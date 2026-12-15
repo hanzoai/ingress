@@ -4,6 +4,7 @@ package config
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/hanzoai/ingress-parser/cli"
 	"hanzo.ai/ingress/pkg/provider/store"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 // NewCmd builds the config command.
@@ -41,6 +43,9 @@ func run(args []string) error {
 	fs := flag.NewFlagSet("config", flag.ContinueOnError)
 	endpoints := fs.String("endpoints", "127.0.0.1:2379", "comma-separated etcd-API endpoints")
 	prefix := fs.String("prefix", "/hanzo/ingress/v1/", "store key prefix")
+	ca := fs.String("ca", "", "TLS CA file (enables TLS)")
+	cert := fs.String("cert", "", "TLS client certificate file")
+	key := fs.String("key", "", "TLS client key file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -59,7 +64,15 @@ func run(args []string) error {
 		return report(entries)
 	}
 
-	b, err := store.Dial(strings.Split(*endpoints, ","), *prefix, 5*time.Second)
+	var tlsCfg *tls.Config
+	if *ca != "" || *cert != "" || *key != "" {
+		c, err := (&types.ClientTLS{CA: *ca, Cert: *cert, Key: *key}).CreateTLSConfig(context.Background())
+		if err != nil {
+			return err
+		}
+		tlsCfg = c
+	}
+	b, err := store.Dial(strings.Split(*endpoints, ","), *prefix, 5*time.Second, tlsCfg)
 	if err != nil {
 		return err
 	}

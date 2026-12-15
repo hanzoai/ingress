@@ -2,6 +2,7 @@ package quasarha
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,17 +16,19 @@ import (
 	"sync/atomic"
 	"time"
 
+	ptypes "github.com/hanzoai/ingress-parser/types"
+	"github.com/rs/zerolog/log"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"hanzo.ai/ha"
 	haingress "hanzo.ai/ha/ingress"
 	hakine "hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 	haquasar "hanzo.ai/ha/quasarha"
 	"hanzo.ai/ha/topology"
-	ptypes "github.com/hanzoai/ingress-parser/types"
-	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/safe"
 	"hanzo.ai/ingress/pkg/tcp"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 const (
@@ -285,6 +288,7 @@ type verifiedCertEntry struct {
 // active stale-connection draining.
 type Provider struct {
 	PollInterval    ptypes.Duration  `description:"Reconciliation interval for Quasar HA leases and pools." json:"pollInterval,omitempty" toml:"pollInterval,omitempty" yaml:"pollInterval,omitempty" export:"true"`
+	KineTLS         *types.ClientTLS `description:"Client TLS (ca, cert, key) for the Kine endpoints; use a read-only client certificate." json:"kineTLS,omitempty" toml:"kineTLS,omitempty" yaml:"kineTLS,omitempty" export:"true"`
 	KineEndpoints   []string         `description:"Hanzo Kine / etcd v3 endpoints for read-only writer lease observation." json:"kineEndpoints,omitempty" toml:"kineEndpoints,omitempty" yaml:"kineEndpoints,omitempty" export:"true"`
 	LocalNodeID     string           `description:"Local node identifier for local-first healthy pool affinity." json:"localNodeID,omitempty" toml:"localNodeID,omitempty" yaml:"localNodeID,omitempty" export:"true"`
 	QuorumProfile   string           `description:"Quasar quorum profile (cft-3-2of3, cft-5-3of5, bft-4-3of4, bft-5-4of5, bft-7-5of7-hip0125)." json:"quorumProfile,omitempty" toml:"quorumProfile,omitempty" yaml:"quorumProfile,omitempty" export:"true"`
@@ -320,11 +324,11 @@ func New(dp *haingress.DynamicProvider, authority *haquasar.Authority) *Provider
 		authorities:  make(map[haquasar.Domain]*haquasar.Authority),
 		routeDomain:  make(map[string]haquasar.Domain),
 		routePort:    make(map[string]int),
-		fence:       ha.NewEpochFence(),
-		now:         time.Now,
-		states:      make(map[string]routeState),
-		expiries:    make(map[string]*atomic.Int64),
-		verified:    make(map[string]verifiedCertEntry),
+		fence:        ha.NewEpochFence(),
+		now:          time.Now,
+		states:       make(map[string]routeState),
+		expiries:     make(map[string]*atomic.Int64),
+		verified:     make(map[string]verifiedCertEntry),
 	}
 	if dp == nil {
 		p.tracker = haingress.NewEpochConnectionTracker()
@@ -633,9 +637,15 @@ func (p *Provider) Init() error {
 
 	// Build read-only Kine store if KineEndpoints are provided and no store was injected.
 	if p.store == nil && len(p.KineEndpoints) > 0 {
-		p.store = hakine.NewStore(hakine.Config{
-			Endpoints: p.KineEndpoints,
-		})
+		kcfg := hakine.Config{Endpoints: p.KineEndpoints}
+		if p.KineTLS != nil {
+			tlsCfg, err := p.KineTLS.CreateTLSConfig(context.Background())
+			if err != nil {
+				return fmt.Errorf("quasarha: kineTLS: %w", err)
+			}
+			kcfg.Dial = kineDial(tlsCfg)
+		}
+		p.store = hakine.NewStore(kcfg)
 	}
 
 	// Bootstrap declarative Listeners (if configured).
@@ -1239,3 +1249,18 @@ func (p *Provider) RegisterAllListeners(writers map[string]haingress.PinnedWrite
 
 // ErrStaleEpoch wraps ha.ErrStaleRound for callers checking fence rejections.
 var ErrStaleEpoch = errors.New("quasarha: stale writer epoch")
+
+// kineDial opens the etcd v3 client over mutual TLS, with the keepalive the
+// default dial uses, so a lease read survives a half-open connection.
+func kineDial(tlsCfg *tls.Config) func([]string, time.Duration) (hakine.KVClient, error) {
+	return func(endpoints []string, dialTimeout time.Duration) (hakine.KVClient, error) {
+		return clientv3.New(clientv3.Config{
+			Endpoints:            endpoints,
+			DialTimeout:          dialTimeout,
+			DialKeepAliveTime:    10 * time.Second,
+			DialKeepAliveTimeout: 2 * time.Second,
+			PermitWithoutStream:  true,
+			TLS:                  tlsCfg,
+		})
+	}
+}
