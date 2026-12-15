@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"strings"
@@ -36,15 +37,16 @@ type etcdBackend struct {
 	prefix string
 }
 
-// Dial opens a Backend on etcd-API endpoints under prefix.
-func Dial(endpoints []string, prefix string, timeout time.Duration) (Backend, error) {
+// Dial opens a Backend on etcd-API endpoints under prefix. A non-nil tlsCfg
+// secures the connection (use https:// endpoints or the server's TLS port).
+func Dial(endpoints []string, prefix string, timeout time.Duration, tlsCfg *tls.Config) (Backend, error) {
 	if len(endpoints) == 0 {
 		return nil, errors.New("store: no endpoints")
 	}
 	if !strings.HasPrefix(prefix, "/") || !strings.HasSuffix(prefix, "/") {
 		return nil, fmt.Errorf("store: prefix %q must start and end with /", prefix)
 	}
-	cli, err := clientv3.New(clientv3.Config{Endpoints: endpoints, DialTimeout: timeout})
+	cli, err := clientv3.New(clientv3.Config{Endpoints: endpoints, DialTimeout: timeout, TLS: tlsCfg})
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"hanzo.ai/ingress/pkg/observability/logs"
 	"hanzo.ai/ingress/pkg/provider"
 	"hanzo.ai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 // ProviderName is the provider identifier emitted in dynamic.Message.
@@ -37,12 +39,13 @@ var _ provider.Provider = (*Provider)(nil)
 // Provider reads the routing configuration from a shared store. Every node
 // reads the same keys; NodeID only names this node in its health report.
 type Provider struct {
-	Endpoints    []string        `description:"etcd-API (Hanzo kine) endpoints holding the routing configuration." json:"endpoints,omitempty" toml:"endpoints,omitempty" yaml:"endpoints,omitempty" export:"true"`
-	Prefix       string          `description:"Key prefix; fragments live under <prefix>config/." json:"prefix,omitempty" toml:"prefix,omitempty" yaml:"prefix,omitempty" export:"true"`
-	NodeID       string          `description:"This node's identifier. When set, the node reports its applied configuration hash under <prefix>nodes/<id>. Leave empty for a read-only instance." json:"nodeID,omitempty" toml:"nodeID,omitempty" yaml:"nodeID,omitempty" export:"true"`
-	PollInterval ptypes.Duration `description:"Full resync interval; watch events apply sooner." json:"pollInterval,omitempty" toml:"pollInterval,omitempty" yaml:"pollInterval,omitempty" export:"true"`
-	Snapshot     string          `description:"File that caches the last applied set. Loaded only when the store is unreachable at start; the store stays the source of truth." json:"snapshot,omitempty" toml:"snapshot,omitempty" yaml:"snapshot,omitempty" export:"true"`
-	DialTimeout  ptypes.Duration `description:"Timeout for the first connection to the store." json:"dialTimeout,omitempty" toml:"dialTimeout,omitempty" yaml:"dialTimeout,omitempty" export:"true"`
+	TLS          *types.ClientTLS `description:"Client TLS (ca, cert, key) for the store connection." json:"tls,omitempty" toml:"tls,omitempty" yaml:"tls,omitempty" export:"true"`
+	Endpoints    []string         `description:"etcd-API (Hanzo kine) endpoints holding the routing configuration." json:"endpoints,omitempty" toml:"endpoints,omitempty" yaml:"endpoints,omitempty" export:"true"`
+	Prefix       string           `description:"Key prefix; fragments live under <prefix>config/." json:"prefix,omitempty" toml:"prefix,omitempty" yaml:"prefix,omitempty" export:"true"`
+	NodeID       string           `description:"This node's identifier. When set, the node reports its applied configuration hash under <prefix>nodes/<id>. Leave empty for a read-only instance." json:"nodeID,omitempty" toml:"nodeID,omitempty" yaml:"nodeID,omitempty" export:"true"`
+	PollInterval ptypes.Duration  `description:"Full resync interval; watch events apply sooner." json:"pollInterval,omitempty" toml:"pollInterval,omitempty" yaml:"pollInterval,omitempty" export:"true"`
+	Snapshot     string           `description:"File that caches the last applied set. Loaded only when the store is unreachable at start; the store stays the source of truth." json:"snapshot,omitempty" toml:"snapshot,omitempty" yaml:"snapshot,omitempty" export:"true"`
+	DialTimeout  ptypes.Duration  `description:"Timeout for the first connection to the store." json:"dialTimeout,omitempty" toml:"dialTimeout,omitempty" yaml:"dialTimeout,omitempty" export:"true"`
 
 	backend Backend // set by tests; Provide dials otherwise
 }
@@ -67,7 +70,15 @@ func (p *Provider) Init() error {
 // It then follows the store until ctx ends.
 func (p *Provider) Provide(configurationChan chan<- dynamic.Message, pool *safe.Pool) error {
 	if p.backend == nil {
-		b, err := Dial(p.Endpoints, p.Prefix, time.Duration(p.DialTimeout))
+		var tlsCfg *tls.Config
+		if p.TLS != nil {
+			c, err := p.TLS.CreateTLSConfig(context.Background())
+			if err != nil {
+				return fmt.Errorf("store provider: tls: %w", err)
+			}
+			tlsCfg = c
+		}
+		b, err := Dial(p.Endpoints, p.Prefix, time.Duration(p.DialTimeout), tlsCfg)
 		if err != nil {
 			return err
 		}

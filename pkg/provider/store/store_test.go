@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/safe"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 const (
@@ -211,4 +213,15 @@ func TestReadOnlyInstanceReportsNothing(t *testing.T) {
 	require.NoError(t, p.Provide(ch, pool))
 	recv(t, ch)
 	assert.Empty(t, f.reports)
+}
+
+// A TLS block that cannot be loaded stops the provider; it never falls back to
+// plaintext.
+func TestProvideBadTLSFails(t *testing.T) {
+	p := &Provider{Endpoints: []string{"127.0.0.1:1"}, TLS: &types.ClientTLS{CA: "not a pem"}}
+	p.SetDefaults()
+	err := p.Provide(make(chan dynamic.Message, 1), safe.NewPool(context.Background()))
+	if err == nil || !strings.Contains(err.Error(), "tls") {
+		t.Fatalf("Provide err=%v, want tls failure", err)
+	}
 }
