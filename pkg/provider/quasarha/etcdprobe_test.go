@@ -96,6 +96,7 @@ func TestPoolMemberThatLeavesLosesItsConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxy, _ := tcp.NewProxy(addr, dialer)
+	proxy.ForRoute("etcd@quasarha")
 	go func() {
 		c, err := front.Accept()
 		if err == nil {

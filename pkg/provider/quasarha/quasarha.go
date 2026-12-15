@@ -1282,7 +1282,7 @@ func (p *Provider) drainDepartedMembers(route string, admitted []haingress.Backe
 		if _, ok := now[addr]; ok {
 			continue
 		}
-		if n := tcp.DrainBackend(addr); n > 0 {
+		if n := tcp.DrainBackend(route, addr); n > 0 {
 			log.Warn().Str("route", route).Str("backend", addr).Int("closed", n).
 				Msg("Pool member left; closed its live connections")
 		}
