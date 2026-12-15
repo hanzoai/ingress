@@ -4,9 +4,9 @@ import (
 	"errors"
 	"time"
 
-	"github.com/hanzoai/ha"
-	haingress "github.com/hanzoai/ha/ingress"
-	"github.com/hanzoai/ha/quasarha"
+	"hanzo.ai/ha"
+	haingress "hanzo.ai/ha/ingress"
+	"hanzo.ai/ha/quasarha"
 	"github.com/rs/zerolog/log"
 )
 

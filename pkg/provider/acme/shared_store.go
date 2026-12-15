@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/ha"
+	"hanzo.ai/ha"
 	"github.com/rs/zerolog/log"
 	coordv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -44,7 +44,7 @@ import (
 //
 // # One writer, and the rest read
 //
-// WHO writes is decided by github.com/hanzoai/ha, the fleet's one election, at
+// WHO writes is decided by hanzo.ai/ha, the fleet's one election, at
 // the single key "acme": with one key an HRW owner IS a single leader, which is
 // the one shape where that word is accurate. A replica that does not own the key
 // never orders and never writes — it READS, so it serves every certificate the
