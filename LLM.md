@@ -547,7 +547,9 @@ the only per-node input is `nodeID`, used for the applied-hash report under
 - Applies on watch events (250 ms coalesce) plus a resync every `pollInterval`.
 - A set that does not assemble (decode error, a resource defined in two
   fragments) is rejected and the previous config keeps serving.
-- Start fails fast if the store is unreachable; the aggregator retries.
+- Start fails fast if the store is unreachable and no snapshot exists; the aggregator retries.
+- `snapshot: <file>` caches the last applied set (atomic, 0600). It is read only
+  when the store is unreachable at start; once the store answers it wins.
 - Kine supports only single-key create/update/delete transactions (with a Range
   failure arm), so writes guard on the key's own revision; there is no global
   counter. Reads of a combined set are what enforce cross-key invariants.
