@@ -62,6 +62,9 @@ func (p *Provider) Init() error {
 	if p.backend == nil && len(p.Endpoints) == 0 {
 		return fmt.Errorf("store provider: endpoints are required")
 	}
+	if p.backend == nil && p.TLS == nil {
+		return fmt.Errorf("store provider: %w", ErrPlaintext)
+	}
 	return nil
 }
 
@@ -167,6 +170,12 @@ func (p *Provider) resync(ctx context.Context, logger zerolog.Logger, ch chan<- 
 	}
 	h := digest(entries)
 	if h == last {
+		return last
+	}
+	// An emptied store would unroute every host at once. A real teardown writes
+	// the replacement set first; removing the last fragment is refused.
+	if len(entries) == 0 && last != "" && last != digest(nil) {
+		logger.Error().Msg("store holds no fragments after a non-empty set was applied; keeping the previous configuration")
 		return last
 	}
 	cfg, err := Assemble(entries)

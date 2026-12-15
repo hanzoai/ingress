@@ -37,16 +37,43 @@ type etcdBackend struct {
 	prefix string
 }
 
-// Dial opens a Backend on etcd-API endpoints under prefix. A non-nil tlsCfg
-// secures the connection (use https:// endpoints or the server's TLS port).
+// ErrPlaintext means the connection would carry routing configuration in the
+// clear. The store decides every route and certificate this node serves, so it
+// is only ever dialed over TLS.
+var ErrPlaintext = errors.New("store: refusing a plaintext connection; configure TLS (ca, cert, key)")
+
+// Keepalive makes a half-open connection fail within keepaliveTime plus
+// keepaliveTimeout instead of stalling every resync.
+const (
+	keepaliveTime    = 10 * time.Second
+	keepaliveTimeout = 2 * time.Second
+)
+
+// Dial opens a Backend on etcd-API endpoints under prefix over TLS. A nil
+// tlsCfg or an http:// endpoint is refused with ErrPlaintext.
 func Dial(endpoints []string, prefix string, timeout time.Duration, tlsCfg *tls.Config) (Backend, error) {
 	if len(endpoints) == 0 {
 		return nil, errors.New("store: no endpoints")
 	}
+	if tlsCfg == nil {
+		return nil, ErrPlaintext
+	}
+	for _, e := range endpoints {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(e)), "http://") {
+			return nil, fmt.Errorf("%w: endpoint %q", ErrPlaintext, e)
+		}
+	}
 	if !strings.HasPrefix(prefix, "/") || !strings.HasSuffix(prefix, "/") {
 		return nil, fmt.Errorf("store: prefix %q must start and end with /", prefix)
 	}
-	cli, err := clientv3.New(clientv3.Config{Endpoints: endpoints, DialTimeout: timeout, TLS: tlsCfg})
+	cli, err := clientv3.New(clientv3.Config{
+		Endpoints:            endpoints,
+		DialTimeout:          timeout,
+		DialKeepAliveTime:    keepaliveTime,
+		DialKeepAliveTimeout: keepaliveTimeout,
+		PermitWithoutStream:  true,
+		TLS:                  tlsCfg,
+	})
 	if err != nil {
 		return nil, err
 	}
