@@ -39,11 +39,12 @@ WORKDIR /src
 #
 # GOPRIVATE names what is actually private. Anything public goes through the
 # proxy, which is faster and checksum-verified.
-ENV GOPRIVATE=hanzo.ai/*,zap-proto.io/*,github.com/hanzoai/*
+ENV GOPRIVATE=hanzo.ai/*,zap-proto.io/*,github.com/hanzoai/*,github.com/luxfi/*
 # Copy go.mod, go.sum, and the local replace target first for layer caching.
 COPY go.mod go.sum ./
 COPY pkg/config/dynamic/ext/ ./pkg/config/dynamic/ext/
 RUN --mount=type=secret,id=gh_token \
+    --mount=type=cache,target=/go/pkg/mod \
     if [ -s /run/secrets/gh_token ]; then \
       export GIT_CONFIG_COUNT=1 \
              GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/gh_token)@github.com/.insteadOf" \
@@ -56,8 +57,14 @@ COPY . .
 # Overlay built webui assets.
 COPY --from=webui /src/webui/static ./webui/static
 
-RUN --mount=type=cache,target=/go/pkg/mod \
+RUN --mount=type=secret,id=gh_token \
+    --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
+    if [ -s /run/secrets/gh_token ]; then \
+      export GIT_CONFIG_COUNT=1 \
+             GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/gh_token)@github.com/.insteadOf" \
+             GIT_CONFIG_VALUE_0="https://github.com/"; \
+    fi; \
     GOEXPERIMENT=jsonv2 CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -ldflags="-w -s \
       -X hanzo.ai/ingress/pkg/version.Version=${VERSION} \
