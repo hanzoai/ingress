@@ -3,10 +3,12 @@ package store
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"hanzo.ai/ingress/pkg/config/dynamic"
@@ -147,6 +149,47 @@ func TestProviderAppliesChangesAndKeepsLastGood(t *testing.T) {
 		t.Fatalf("emitted an invalid configuration: %v", m)
 	case <-time.After(700 * time.Millisecond):
 	}
+}
+
+func TestSnapshotServesWhenStoreDownAtStart(t *testing.T) {
+	snap := filepath.Join(t.TempDir(), "snap.json")
+
+	// Node 1 applies from the store and writes the snapshot.
+	f := newFake(map[string]string{"a": fragA, "b": fragB})
+	p := &Provider{backend: f, Snapshot: snap}
+	p.SetDefaults()
+	ch := make(chan dynamic.Message, 2)
+	pool := safe.NewPool(context.Background())
+	defer pool.Stop()
+	require.NoError(t, p.Provide(ch, pool))
+	recv(t, ch)
+	require.FileExists(t, snap)
+
+	// Cold start with the store down: the cache is served, then the store wins.
+	down := newFake(nil)
+	down.down = true
+	q := &Provider{backend: down, Snapshot: snap}
+	q.SetDefaults()
+	q.PollInterval = ptypes.Duration(100 * time.Millisecond)
+	ch2 := make(chan dynamic.Message, 2)
+	require.NoError(t, q.Provide(ch2, pool))
+	m := recv(t, ch2)
+	assert.Len(t, m.Configuration.HTTP.Routers, 2)
+
+	down.mu.Lock()
+	down.down = false
+	down.entries["a"] = []byte(fragA)
+	down.mu.Unlock()
+	m = recv(t, ch2)
+	assert.Len(t, m.Configuration.HTTP.Routers, 1, "the store, once back, is the source of truth")
+}
+
+func TestNoSnapshotMeansFailFast(t *testing.T) {
+	down := newFake(nil)
+	down.down = true
+	p := &Provider{backend: down, Snapshot: filepath.Join(t.TempDir(), "missing.json")}
+	p.SetDefaults()
+	require.Error(t, p.Provide(make(chan dynamic.Message, 1), safe.NewPool(context.Background())))
 }
 
 func TestProviderFailsFastWhenStoreDown(t *testing.T) {

@@ -5,7 +5,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"time"
 
@@ -38,6 +41,7 @@ type Provider struct {
 	Prefix       string          `description:"Key prefix; fragments live under <prefix>config/." json:"prefix,omitempty" toml:"prefix,omitempty" yaml:"prefix,omitempty" export:"true"`
 	NodeID       string          `description:"This node's identifier. When set, the node reports its applied configuration hash under <prefix>nodes/<id>. Leave empty for a read-only instance." json:"nodeID,omitempty" toml:"nodeID,omitempty" yaml:"nodeID,omitempty" export:"true"`
 	PollInterval ptypes.Duration `description:"Full resync interval; watch events apply sooner." json:"pollInterval,omitempty" toml:"pollInterval,omitempty" yaml:"pollInterval,omitempty" export:"true"`
+	Snapshot     string          `description:"File that caches the last applied set. Loaded only when the store is unreachable at start; the store stays the source of truth." json:"snapshot,omitempty" toml:"snapshot,omitempty" yaml:"snapshot,omitempty" export:"true"`
 	DialTimeout  ptypes.Duration `description:"Timeout for the first connection to the store." json:"dialTimeout,omitempty" toml:"dialTimeout,omitempty" yaml:"dialTimeout,omitempty" export:"true"`
 
 	backend Backend // set by tests; Provide dials otherwise
@@ -74,16 +78,30 @@ func (p *Provider) Provide(configurationChan chan<- dynamic.Message, pool *safe.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(p.DialTimeout)+5*time.Second)
 	entries, _, err := p.backend.List(ctx)
 	cancel()
-	if err != nil {
-		return fmt.Errorf("store: initial load: %w", err)
+
+	last := ""
+	switch {
+	case err != nil:
+		cached, serr := p.loadSnapshot()
+		if serr != nil {
+			return fmt.Errorf("store: initial load: %w", err)
+		}
+		cfg, aerr := Assemble(cached)
+		if aerr != nil {
+			return fmt.Errorf("store: initial load: %w; snapshot unusable: %v", err, aerr)
+		}
+		logger.Warn().Err(err).Str("snapshot", p.Snapshot).Int("fragments", len(cached)).Msg("store unreachable at start; serving the last applied set")
+		configurationChan <- dynamic.Message{ProviderName: ProviderName, Configuration: cfg}
+	default:
+		cfg, aerr := Assemble(entries)
+		if aerr != nil {
+			return fmt.Errorf("store: initial configuration is invalid: %w", aerr)
+		}
+		last = digest(entries)
+		configurationChan <- dynamic.Message{ProviderName: ProviderName, Configuration: cfg}
+		p.saveSnapshot(logger, entries)
+		p.report(logger, last, len(entries))
 	}
-	cfg, err := Assemble(entries)
-	if err != nil {
-		return fmt.Errorf("store: initial configuration is invalid: %w", err)
-	}
-	last := digest(entries)
-	configurationChan <- dynamic.Message{ProviderName: ProviderName, Configuration: cfg}
-	p.report(logger, last, len(entries))
 
 	pool.GoCtx(func(ctx context.Context) { p.follow(ctx, logger, configurationChan, last) })
 	return nil
@@ -151,6 +169,7 @@ func (p *Provider) resync(ctx context.Context, logger zerolog.Logger, ch chan<- 
 		return last
 	}
 	logger.Info().Str("hash", h[:12]).Int("fragments", len(entries)).Msg("applied configuration")
+	p.saveSnapshot(logger, entries)
 	p.report(logger, h, len(entries))
 	return h
 }
@@ -183,4 +202,48 @@ func digest(entries []Entry) string {
 		h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// saveSnapshot caches the applied set atomically. It is best effort: a failed
+// write never affects routing.
+func (p *Provider) saveSnapshot(logger zerolog.Logger, entries []Entry) {
+	if p.Snapshot == "" {
+		return
+	}
+	m := make(map[string]string, len(entries))
+	for _, e := range entries {
+		m[e.Name] = string(e.Content)
+	}
+	data, err := json.Marshal(m)
+	if err == nil {
+		tmp := p.Snapshot + ".tmp"
+		if err = os.WriteFile(tmp, data, 0o600); err == nil {
+			err = os.Rename(tmp, p.Snapshot)
+		}
+	}
+	if err != nil {
+		logger.Warn().Err(err).Str("snapshot", p.Snapshot).Msg("could not write snapshot")
+	}
+}
+
+func (p *Provider) loadSnapshot() ([]Entry, error) {
+	if p.Snapshot == "" {
+		return nil, errors.New("no snapshot configured")
+	}
+	data, err := os.ReadFile(p.Snapshot)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]string
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	if len(m) == 0 {
+		return nil, errors.New("snapshot is empty")
+	}
+	out := make([]Entry, 0, len(m))
+	for k, v := range m {
+		out = append(out, Entry{Name: k, Content: []byte(v)})
+	}
+	return out, nil
 }
