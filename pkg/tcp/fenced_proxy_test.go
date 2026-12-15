@@ -308,3 +308,66 @@ func TestFencedProxy_RejectsExpiredLeaseFencedRouteAndSubstitutedCert(t *testing
 	assert.Equal(t, int32(0), dialed.Load(), "fenced-closed route must reject new connections")
 }
 
+func TestFencedProxy_LiveExpiresAtFuncTracksLeaseRenewal(t *testing.T) {
+	var dialed atomic.Int32
+	stubHandler := HandlerFunc(func(conn WriteCloser) {
+		dialed.Add(1)
+		_ = conn.Close()
+	})
+
+	var nowNs atomic.Int64
+	nowNs.Store(time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC).UnixNano())
+	var liveExp atomic.Int64
+	liveExp.Store(time.Unix(0, nowNs.Load()).Add(15 * time.Second).UnixNano())
+
+	tracker := haingress.NewEpochConnectionTracker()
+	tracker.AdvanceEpoch("pg-rw", 5)
+
+	proxy, err := NewFencedProxy(stubHandler, FencedProxyOptions{
+		RouteName: "pg-rw",
+		Epoch:     5,
+		Tracker:   tracker,
+		ExpiresAt: time.Unix(0, liveExp.Load()).UTC(),
+		ExpiresAtFunc: func() time.Time {
+			return time.Unix(0, liveExp.Load()).UTC()
+		},
+		Now: func() time.Time { return time.Unix(0, nowNs.Load()).UTC() },
+	})
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	dialOnce := func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			proxy.ServeTCP(c.(*net.TCPConn))
+		}()
+		c, err := net.Dial("tcp", ln.Addr().String())
+		require.NoError(t, err)
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 1)
+		_, _ = c.Read(buf)
+		<-done
+	}
+
+	// Lease renewed in-place past initial 15s snapshot without rebuilding FencedProxy.
+	t2 := time.Unix(0, nowNs.Load()).Add(20 * time.Second)
+	nowNs.Store(t2.UnixNano())
+	liveExp.Store(t2.Add(15 * time.Second).UnixNano())
+	dialOnce()
+	assert.Equal(t, int32(1), dialed.Load(), "renewed live expiry must admit connection")
+
+	// Once clock crosses renewed live expiry, fail closed immediately.
+	nowNs.Store(t2.Add(16 * time.Second).UnixNano())
+	dialOnce()
+	assert.Equal(t, int32(1), dialed.Load(), "expired live expiry must fail closed")
+}
+

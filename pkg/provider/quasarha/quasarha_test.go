@@ -666,6 +666,113 @@ func TestProvider_ProvideEmitsDynamicMessages(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for dynamic.Message from quasarha.Provider")
 	}
+
+	// Unchanged polling ticks must NOT re-emit duplicate dynamic.Messages.
+	select {
+	case extra := <-ch:
+		t.Fatalf("unexpected duplicate dynamic.Message emitted for unchanged config: %+v", extra)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestProvider_LeaseRenewalSkipsConfigReloadAndUpdatesLiveExpiry(t *testing.T) {
+	ctx := context.Background()
+	auth, _ := newTestAuthority(t, haquasar.DomainDataSQL)
+	prv := New(nil, auth)
+	var nowNs atomic.Int64
+	now0 := time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)
+	nowNs.Store(now0.UnixNano())
+	prv.SetClock(func() time.Time { return time.Unix(0, nowNs.Load()).UTC() })
+
+	writerAddr, stop := startEchoServer(t)
+	defer stop()
+
+	l1 := ha.Lease{Key: CanonicalPGWriterLeaseKey, Owner: ha.Member{ID: "pg-1", Addr: writerAddr}, Round: 1}
+	c1, err := auth.CertifyLease(ctx, l1)
+	require.NoError(t, err)
+
+	cfg1 := prv.BuildDynamicConfiguration(haingress.Snapshot{
+		Revision: 1,
+		Routes: map[string]haingress.Route{
+			"pg-rw": {
+				Name:        "pg-rw",
+				Protocol:    haingress.ProtocolTCP,
+				Mode:        haingress.ModePinnedWriter,
+				EntryPoint:  "pg-rw",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
+				WriterEpoch: 1,
+				ExpiresAt:   now0.Add(15 * time.Second),
+				Backends:    []haingress.Backend{{NodeID: "pg-1", Address: writerAddr, Healthy: true, Weight: 1}},
+				QuasarCert:  c1,
+			},
+		},
+	})
+
+	dm := tcp.NewDialerManager(nil)
+	dm.Update(map[string]*dynamic.TCPServersTransport{"default@internal": {}})
+	dialer, err := dm.Build(&dynamic.TCPServersLoadBalancer{}, false)
+	require.NoError(t, err)
+	rawProxy, err := tcp.NewProxy(writerAddr, dialer)
+	require.NoError(t, err)
+	fencedHandler, err := prv.WrapTCPHandler("pg-rw", rawProxy)
+	require.NoError(t, err)
+
+	// Lease renewal: same epoch/owner/backend, extended ExpiresAt -> dynamic.Configuration MUST be identical!
+	now1 := now0.Add(10 * time.Second)
+	nowNs.Store(now1.UnixNano())
+	cfg2 := prv.BuildDynamicConfiguration(haingress.Snapshot{
+		Revision: 2,
+		Routes: map[string]haingress.Route{
+			"pg-rw": {
+				Name:        "pg-rw",
+				Protocol:    haingress.ProtocolTCP,
+				Mode:        haingress.ModePinnedWriter,
+				EntryPoint:  "pg-rw",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
+				WriterEpoch: 1,
+				ExpiresAt:   now1.Add(15 * time.Second),
+				Backends:    []haingress.Backend{{NodeID: "pg-1", Address: writerAddr, Healthy: true, Weight: 1}},
+				QuasarCert:  c1,
+			},
+		},
+	})
+	assert.True(t, reflect.DeepEqual(cfg1, cfg2), "routine lease renewal must produce identical dynamic.Configuration")
+
+	// Existing fencedHandler (not rebuilt) must honor the renewed expiry at now0+20s (past original now0+15s)!
+	nowNs.Store(now0.Add(20 * time.Second).UnixNano())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go fencedHandler.ServeTCP(c.(*net.TCPConn))
+		}
+	}()
+
+	c, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	_, err = c.Write([]byte("ok"))
+	require.NoError(t, err)
+	buf := make([]byte, 2)
+	_ = c.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = io.ReadFull(c, buf)
+	require.NoError(t, err)
+	assert.Equal(t, "ok", string(buf))
+	_ = c.Close()
+
+	// Advance past renewed expiry -> existing fencedHandler MUST fail closed immediately!
+	nowNs.Store(now0.Add(30 * time.Second).UnixNano())
+	cExp, err := net.Dial("tcp", ln.Addr().String())
+	require.NoError(t, err)
+	defer cExp.Close()
+	_ = cExp.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = cExp.Read(buf)
+	assert.Error(t, err, "must fail closed once live renewed expiry lapses")
 }
 
 func TestProvider_AllCanonicalQuasarHADomainsAndCustomDomain(t *testing.T) {

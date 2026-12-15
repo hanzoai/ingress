@@ -24,6 +24,11 @@ type FencedProxyOptions struct {
 	// when non-zero, any connection arriving at or after ExpiresAt is rejected
 	// fail-closed without dialing the backend.
 	ExpiresAt time.Time
+	// ExpiresAtFunc optionally reads a live-updated lease expiration timestamp
+	// (for example from an atomic timestamp updated on lease renewal without
+	// rebuilding dynamic router configuration). When non-nil and returning a
+	// non-zero time, it supersedes the static ExpiresAt snapshot.
+	ExpiresAtFunc func() time.Time
 	// Now optionally overrides time.Now for deterministic expiry testing.
 	Now func() time.Time
 }
@@ -36,16 +41,18 @@ type FencedProxyOptions struct {
 // active client connection registered under a superseded epoch, interrupting
 // ongoing TCP copies and preventing split-brain writes to a deposed primary.
 type FencedProxy struct {
-	next      Handler
-	routeName string
-	epoch     uint64
-	tracker   *haingress.EpochConnectionTracker
-	lease     *ha.Lease
-	fence     *ha.EpochFence
-	authority *quasarha.Authority
-	cert      *quasarha.LeaseCertificate
-	expiresAt time.Time
-	now       func() time.Time
+	next          Handler
+	routeName     string
+	epoch         uint64
+	tracker       *haingress.EpochConnectionTracker
+	lease         *ha.Lease
+	fence         *ha.EpochFence
+	authority     *quasarha.Authority
+	cert          *quasarha.LeaseCertificate
+	certErr       error
+	expiresAt     time.Time
+	expiresAtFunc func() time.Time
+	now           func() time.Time
 }
 
 // NewFencedProxy wraps next with epoch fencing and active connection draining.
@@ -66,17 +73,30 @@ func NewFencedProxy(next Handler, opts FencedProxyOptions) (*FencedProxy, error)
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	// Cert, lease, and authority on a FencedProxy instance are immutable, so
+	// verify the Quasar certificate once here rather than repeating ML-DSA-65
+	// signature verification on every accepted TCP connection.
+	var certErr error
+	if opts.Authority != nil {
+		if opts.Lease != nil {
+			certErr = opts.Authority.VerifyBoundLeaseGrant(opts.Cert, *opts.Lease)
+		} else {
+			certErr = opts.Authority.VerifyLeaseCert(opts.Cert)
+		}
+	}
 	return &FencedProxy{
-		next:      next,
-		routeName: opts.RouteName,
-		epoch:     opts.Epoch,
-		tracker:   opts.Tracker,
-		lease:     opts.Lease,
-		fence:     opts.Fence,
-		authority: opts.Authority,
-		cert:      opts.Cert,
-		expiresAt: opts.ExpiresAt.UTC(),
-		now:       nowFn,
+		next:          next,
+		routeName:     opts.RouteName,
+		epoch:         opts.Epoch,
+		tracker:       opts.Tracker,
+		lease:         opts.Lease,
+		fence:         opts.Fence,
+		authority:     opts.Authority,
+		cert:          opts.Cert,
+		certErr:       certErr,
+		expiresAt:     opts.ExpiresAt.UTC(),
+		expiresAtFunc: opts.ExpiresAtFunc,
+		now:           nowFn,
 	}, nil
 }
 
@@ -95,32 +115,30 @@ func (p *FencedProxy) ServeTCP(conn WriteCloser) {
 		return
 	}
 
-	if !p.expiresAt.IsZero() && !p.now().UTC().Before(p.expiresAt) {
+	exp := p.expiresAt
+	if p.expiresAtFunc != nil {
+		if live := p.expiresAtFunc(); !live.IsZero() {
+			exp = live.UTC()
+		}
+	}
+	if !exp.IsZero() && !p.now().UTC().Before(exp) {
 		log.Warn().
 			Str("route", p.routeName).
 			Uint64("epoch", p.epoch).
-			Time("expiresAt", p.expiresAt).
+			Time("expiresAt", exp).
 			Msg("Rejecting TCP connection: writer lease expired")
 		_ = conn.Close()
 		return
 	}
 
-	if p.authority != nil {
-		var err error
-		if p.lease != nil {
-			err = p.authority.VerifyBoundLeaseGrant(p.cert, *p.lease)
-		} else {
-			err = p.authority.VerifyLeaseCert(p.cert)
-		}
-		if err != nil {
-			log.Warn().
-				Err(err).
-				Str("route", p.routeName).
-				Uint64("epoch", p.epoch).
-				Msg("Rejecting TCP connection: invalid Quasar lease certificate")
-			_ = conn.Close()
-			return
-		}
+	if p.certErr != nil {
+		log.Warn().
+			Err(p.certErr).
+			Str("route", p.routeName).
+			Uint64("epoch", p.epoch).
+			Msg("Rejecting TCP connection: invalid Quasar lease certificate")
+		_ = conn.Close()
+		return
 	}
 
 	if p.fence != nil && p.lease != nil {
