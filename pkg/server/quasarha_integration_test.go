@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ha/lease"
-	haquasar "github.com/hanzoai/ha/quasarha"
-	"github.com/hanzoai/ha/topology"
+	"hanzo.ai/ha/lease"
+	haquasar "hanzo.ai/ha/quasarha"
+	"hanzo.ai/ha/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"hanzo.ai/ingress/pkg/config/dynamic"

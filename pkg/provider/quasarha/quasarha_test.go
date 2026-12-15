@@ -3,17 +3,23 @@ package quasarha
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/hanzoai/ha"
-	haingress "github.com/hanzoai/ha/ingress"
-	"github.com/hanzoai/ha/lease"
-	haquasar "github.com/hanzoai/ha/quasarha"
-	"github.com/hanzoai/ha/topology"
+	mvccpb "go.etcd.io/etcd/api/v3/mvccpb"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"hanzo.ai/ha"
+	haingress "hanzo.ai/ha/ingress"
+	hakine "hanzo.ai/ha/kine"
+	"hanzo.ai/ha/lease"
+	haquasar "hanzo.ai/ha/quasarha"
+	"hanzo.ai/ha/topology"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"hanzo.ai/ingress/pkg/config/dynamic"
@@ -660,4 +666,229 @@ func TestProvider_ProvideEmitsDynamicMessages(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for dynamic.Message from quasarha.Provider")
 	}
+}
+
+func TestProvider_AllCanonicalQuasarHADomainsAndCustomDomain(t *testing.T) {
+	ctx := context.Background()
+	_, voters := newTestAuthority(t, haquasar.DomainDataSQL)
+
+	signers := make([]haquasar.VoterSigner, len(voters))
+	voterCfgs := make([]VoterConfig, len(voters))
+	for i, v := range voters {
+		signers[i] = v
+		voterCfgs[i] = VoterConfig{
+			NodeID:      v.NodeID(),
+			FaultDomain: v.FaultDomain(),
+			PublicKey:   base64.StdEncoding.EncodeToString(v.PublicKey()),
+			Weight:      v.Weight(),
+			KeyVersion:  v.KeyVersion(),
+		}
+	}
+
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	store := lease.NewMemoryStore("quasar-all-domains")
+
+	type domainCase struct {
+		name         string
+		leaseKey     string
+		domain       haquasar.Domain
+		explicitDom  bool
+		nodeID       string
+		addr         string
+		targetPort   int
+		expectedAddr string
+	}
+
+	cases := []domainCase{
+		{name: "pg-rw", leaseKey: CanonicalPGWriterLeaseKey, domain: haquasar.DomainDataSQL, nodeID: "pg-1", addr: "10.0.1.1:5432", expectedAddr: "10.0.1.1:5432"},
+		{name: "pg-zap", leaseKey: CanonicalPGWriterLeaseKey, domain: haquasar.DomainDataSQL, nodeID: "pg-1", addr: "10.0.1.1:5432", targetPort: 9652, expectedAddr: "10.0.1.1:9652"},
+		{name: "kv", leaseKey: CanonicalKVMasterLeaseKey, domain: haquasar.DomainDataKV, nodeID: "kv-1", addr: "10.0.2.1:6379", expectedAddr: "10.0.2.1:6379"},
+		{name: "s3", leaseKey: CanonicalS3FilerLeaseKey, domain: haquasar.DomainDataS3, nodeID: "s3-1", addr: "10.0.3.1:9000", expectedAddr: "10.0.3.1:9000"},
+		{name: "datastore", leaseKey: CanonicalDatastoreLeaseKey, domain: haquasar.DomainDataDatastore, nodeID: "ds-1", addr: "10.0.4.1:9000", expectedAddr: "10.0.4.1:9000"},
+		{name: "base", leaseKey: CanonicalBaseWriterLeaseKey, domain: haquasar.DomainDataBase, nodeID: "base-1", addr: "10.0.5.1:8090", expectedAddr: "10.0.5.1:8090"},
+		{name: "cloud", leaseKey: CanonicalCloudLeaderLeaseKey, domain: haquasar.DomainCloud, nodeID: "cloud-1", addr: "10.0.6.1:8080", expectedAddr: "10.0.6.1:8080"},
+		{name: "chain", leaseKey: CanonicalChainLeaderLeaseKey, domain: haquasar.DomainChain, nodeID: "chain-1", addr: "10.0.7.1:9650", expectedAddr: "10.0.7.1:9650"},
+		{name: "custom-svc", leaseKey: "/custom/ml/coordinator", domain: haquasar.Domain("custom.ml"), explicitDom: true, nodeID: "ml-1", addr: "10.0.8.1:7000", expectedAddr: "10.0.8.1:7000"},
+	}
+
+	seededKeys := make(map[string]bool)
+	listeners := make([]ListenerConfig, 0, len(cases))
+	for _, tc := range cases {
+		if !seededKeys[tc.leaseKey] {
+			auth, err := haquasar.NewAuthority(haquasar.AuthorityConfig{
+				Domain:  tc.domain,
+				Profile: topology.ProfileCFT3,
+				Voters:  signers,
+			})
+			require.NoError(t, err)
+
+			wl := lease.WriterLease{
+				Key:       tc.leaseKey,
+				Node:      tc.nodeID,
+				Addr:      tc.addr,
+				Epoch:     1,
+				TTLSec:    30,
+				UpdatedAt: now,
+				ExpiresAt: now.Add(30 * time.Second),
+			}
+			cert, err := auth.CertifyLease(ctx, wl.ToHaLease())
+			require.NoError(t, err)
+			wl.QuasarCert = cert
+
+			ok, _, err := store.Create(ctx, tc.leaseKey, wl)
+			require.NoError(t, err)
+			require.True(t, ok)
+			seededKeys[tc.leaseKey] = true
+		}
+
+		lc := ListenerConfig{
+			Name:       tc.name,
+			Protocol:   "tcp",
+			Mode:       "pinned_writer",
+			LeaseKey:   tc.leaseKey,
+			TargetPort: tc.targetPort,
+			Probe:      "none",
+		}
+		if tc.explicitDom {
+			lc.Domain = string(tc.domain)
+		}
+		listeners = append(listeners, lc)
+	}
+
+	prv := &Provider{
+		QuorumProfile: "cft-3-2of3",
+		Voters:        voterCfgs,
+		Listeners:     listeners,
+	}
+	prv.SetStore(store)
+	prv.SetClock(func() time.Time { return now })
+	require.NoError(t, prv.Init())
+
+	snap := prv.Dynamic().Reconcile(ctx)
+	cfg := prv.BuildDynamicConfiguration(snap)
+
+	for _, tc := range cases {
+		require.Contains(t, cfg.TCP.Services, tc.name, "missing service for domain %s", tc.domain)
+		require.Len(t, cfg.TCP.Services[tc.name].LoadBalancer.Servers, 1, "route %s must admit certified writer", tc.name)
+		assert.Equal(t, tc.expectedAddr, cfg.TCP.Services[tc.name].LoadBalancer.Servers[0].Address, "route %s target mismatch", tc.name)
+		assert.False(t, cfg.TCP.Middlewares[tc.name+"-fence"].EpochFence.FencedClosed, "route %s must not be fenced closed", tc.name)
+		ep, open := prv.ActiveEpoch(tc.name)
+		assert.True(t, open, "route %s must report active epoch", tc.name)
+		assert.Equal(t, uint64(1), ep)
+	}
+}
+
+type mockKineKVClient struct {
+	endpoint string
+	getFn    func(ctx context.Context, ep, key string) (*clientv3.GetResponse, error)
+}
+
+func (m *mockKineKVClient) Get(ctx context.Context, key string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	return m.getFn(ctx, m.endpoint, key)
+}
+
+func (m *mockKineKVClient) Txn(_ context.Context) clientv3.Txn { return nil }
+func (m *mockKineKVClient) Close() error                       { return nil }
+
+func TestProvider_KineEndpointRotationAndTransientRPCErrorHoldsUnexpiredLease(t *testing.T) {
+	ctx := context.Background()
+	sqlSigner, voters := newTestAuthority(t, haquasar.DomainDataSQL)
+
+	voterCfgs := make([]VoterConfig, len(voters))
+	for i, v := range voters {
+		voterCfgs[i] = VoterConfig{
+			NodeID:      v.NodeID(),
+			FaultDomain: v.FaultDomain(),
+			PublicKey:   base64.StdEncoding.EncodeToString(v.PublicKey()),
+			Weight:      v.Weight(),
+			KeyVersion:  v.KeyVersion(),
+		}
+	}
+
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	wl := lease.WriterLease{
+		Key:       CanonicalPGWriterLeaseKey,
+		Node:      "pg-1",
+		Addr:      "10.0.0.11:5432",
+		Epoch:     1,
+		TTLSec:    15,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(15 * time.Second),
+	}
+	cert, err := sqlSigner.CertifyLease(ctx, wl.ToHaLease())
+	require.NoError(t, err)
+	wl.QuasarCert = cert
+	payload, err := json.Marshal(wl)
+	require.NoError(t, err)
+
+	var allFail atomic.Bool
+	var ep0Calls, ep1Calls atomic.Int32
+	kineStore := hakine.NewStore(hakine.Config{
+		Endpoints: []string{"stalled-kine:2379", "healthy-kine:2379"},
+		Dial: func(endpoints []string, _ time.Duration) (hakine.KVClient, error) {
+			return &mockKineKVClient{
+				endpoint: endpoints[0],
+				getFn: func(_ context.Context, ep, key string) (*clientv3.GetResponse, error) {
+					if allFail.Load() {
+						return nil, context.DeadlineExceeded
+					}
+					if ep == "stalled-kine:2379" {
+						ep0Calls.Add(1)
+						return nil, errors.New("rpc timeout on stalled local kine")
+					}
+					ep1Calls.Add(1)
+					return &clientv3.GetResponse{
+						Kvs: []*mvccpb.KeyValue{{
+							Key:         []byte(key),
+							Value:       payload,
+							ModRevision: 7,
+						}},
+					}, nil
+				},
+			}, nil
+		},
+	})
+
+	prv := &Provider{
+		QuorumProfile: "cft-3-2of3",
+		Voters:        voterCfgs,
+		Listeners: []ListenerConfig{
+			{
+				Name:     "pg-rw",
+				Protocol: "tcp",
+				Mode:     "pinned_writer",
+				LeaseKey: CanonicalPGWriterLeaseKey,
+				Domain:   string(haquasar.DomainDataSQL),
+				Probe:    "none",
+			},
+		},
+	}
+	prv.SetStore(kineStore)
+	prv.SetClock(func() time.Time { return now })
+	require.NoError(t, prv.Init())
+
+	// 1. Stalled endpoint 0 must rotate within the same Get call to healthy endpoint 1.
+	cfg1 := prv.BuildDynamicConfiguration(prv.Dynamic().Reconcile(ctx))
+	require.Len(t, cfg1.TCP.Services["pg-rw"].LoadBalancer.Servers, 1)
+	assert.Equal(t, "10.0.0.11:5432", cfg1.TCP.Services["pg-rw"].LoadBalancer.Servers[0].Address)
+	assert.Equal(t, int32(1), ep0Calls.Load())
+	assert.Equal(t, int32(1), ep1Calls.Load())
+	assert.False(t, prv.Tracker().IsFenced("pg-rw"))
+
+	// 2. Transient RPC timeout on all endpoints while lease is strictly unexpired (now < ExpiresAt):
+	//    must hold verified unexpired lease without fencing closed or draining.
+	allFail.Store(true)
+	now = now.Add(5 * time.Second)
+	cfgHeld := prv.BuildDynamicConfiguration(prv.Dynamic().Reconcile(ctx))
+	require.Len(t, cfgHeld.TCP.Services["pg-rw"].LoadBalancer.Servers, 1, "unexpired verified lease must be held across transient RPC error")
+	assert.Equal(t, "10.0.0.11:5432", cfgHeld.TCP.Services["pg-rw"].LoadBalancer.Servers[0].Address)
+	assert.False(t, cfgHeld.TCP.Middlewares["pg-rw-fence"].EpochFence.FencedClosed)
+	assert.False(t, prv.Tracker().IsFenced("pg-rw"))
+
+	// 3. Once clock reaches ExpiresAt during ongoing RPC error: MUST fail closed and fence immediately.
+	now = now.Add(10 * time.Second)
+	cfgExpired := prv.BuildDynamicConfiguration(prv.Dynamic().Reconcile(ctx))
+	assert.Empty(t, cfgExpired.TCP.Services["pg-rw"].LoadBalancer.Servers, "expired lease during RPC error must fail closed")
+	assert.True(t, cfgExpired.TCP.Middlewares["pg-rw-fence"].EpochFence.FencedClosed)
+	assert.True(t, prv.Tracker().IsFenced("pg-rw"))
 }

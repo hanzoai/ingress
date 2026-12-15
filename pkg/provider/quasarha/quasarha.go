@@ -10,12 +10,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hanzoai/ha"
-	haingress "github.com/hanzoai/ha/ingress"
-	hakine "github.com/hanzoai/ha/kine"
-	"github.com/hanzoai/ha/lease"
-	haquasar "github.com/hanzoai/ha/quasarha"
-	"github.com/hanzoai/ha/topology"
+	"hanzo.ai/ha"
+	haingress "hanzo.ai/ha/ingress"
+	hakine "hanzo.ai/ha/kine"
+	"hanzo.ai/ha/lease"
+	haquasar "hanzo.ai/ha/quasarha"
+	"hanzo.ai/ha/topology"
 	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/dynamic"
@@ -29,10 +29,58 @@ const (
 
 	defaultPollInterval = 2 * time.Second
 
-	// Canonical lease keys shared with hanzoai/ha adapters (SQLCoordinator / KVCoordinator).
-	CanonicalPGWriterLeaseKey = "/hanzo/ha/pg/writer"
-	CanonicalKVMasterLeaseKey = "/hanzo/ha/kv/master"
+	// Canonical lease keys shared with hanzo.ai/ha adapters across all Quasar HA domains.
+	CanonicalPGWriterLeaseKey    = "/hanzo/ha/pg/writer"
+	CanonicalKVMasterLeaseKey    = "/hanzo/ha/kv/master"
+	CanonicalS3FilerLeaseKey     = "/hanzo/ha/s3/filer"
+	CanonicalDatastoreLeaseKey   = "/hanzo/ha/datastore/writer"
+	CanonicalBaseWriterLeaseKey  = "/hanzo/ha/base/writer"
+	CanonicalCloudLeaderLeaseKey = "/hanzo/ha/cloud/leader"
+	CanonicalChainLeaderLeaseKey = "/hanzo/ha/chain/leader"
 )
+
+// CanonicalDomains returns all canonical Quasar consensus domains defined by
+// hanzo.ai/ha/quasarha. Custom domains are also supported dynamically without
+// restriction.
+func CanonicalDomains() []haquasar.Domain {
+	return []haquasar.Domain{
+		haquasar.DomainCloud,
+		haquasar.DomainIngress,
+		haquasar.DomainDataSQL,
+		haquasar.DomainDataKV,
+		haquasar.DomainDataS3,
+		haquasar.DomainDataDatastore,
+		haquasar.DomainDataBase,
+		haquasar.DomainChain,
+	}
+}
+
+// DomainForLeaseKey infers the canonical Quasar domain for well-known
+// /hanzo/ha/<domain>/... lease keys when ListenerConfig.Domain is omitted.
+// Returns "" for custom/unrecognized lease keys so callers remain unrestricted.
+func DomainForLeaseKey(leaseKey string) haquasar.Domain {
+	k := strings.ToLower(strings.TrimSpace(leaseKey))
+	switch {
+	case strings.HasPrefix(k, "/hanzo/ha/pg/"), strings.HasPrefix(k, "/hanzo/ha/sql/"):
+		return haquasar.DomainDataSQL
+	case strings.HasPrefix(k, "/hanzo/ha/kv/"):
+		return haquasar.DomainDataKV
+	case strings.HasPrefix(k, "/hanzo/ha/s3/"):
+		return haquasar.DomainDataS3
+	case strings.HasPrefix(k, "/hanzo/ha/datastore/"), strings.HasPrefix(k, "/hanzo/ha/ds/"):
+		return haquasar.DomainDataDatastore
+	case strings.HasPrefix(k, "/hanzo/ha/base/"):
+		return haquasar.DomainDataBase
+	case strings.HasPrefix(k, "/hanzo/ha/cloud/"):
+		return haquasar.DomainCloud
+	case strings.HasPrefix(k, "/hanzo/ha/chain/"):
+		return haquasar.DomainChain
+	case strings.HasPrefix(k, "/hanzo/ha/ingress/"):
+		return haquasar.DomainIngress
+	default:
+		return ""
+	}
+}
 
 // ListenerSpec describes one canonical HA Proxy listener absorbed natively by
 // Hanzo Ingress (replacing standalone hanzo-ha-proxy).
@@ -161,7 +209,7 @@ type ListenerConfig struct {
 	Mode        string         `description:"Routing mode: pinned_writer or healthy_pool." json:"mode,omitempty" toml:"mode,omitempty" yaml:"mode,omitempty" export:"true"`
 	LeaseKey    string         `description:"Authoritative lease key in Kine/Quasar store (for pinned_writer)." json:"leaseKey,omitempty" toml:"leaseKey,omitempty" yaml:"leaseKey,omitempty" export:"true"`
 	TargetPort  int            `description:"Optional backend port override applied to resolved writer host (e.g. 9652 for pg-zap sharing /hanzo/ha/pg/writer)." json:"targetPort,omitempty" toml:"targetPort,omitempty" yaml:"targetPort,omitempty" export:"true"`
-	Domain      string         `description:"Expected Quasar certificate domain (e.g. data.sql, data.kv, ingress)." json:"domain,omitempty" toml:"domain,omitempty" yaml:"domain,omitempty" export:"true"`
+	Domain      string         `description:"Expected Quasar certificate domain (e.g. data.sql, data.kv, data.s3, data.datastore, data.base, cloud, chain, ingress)." json:"domain,omitempty" toml:"domain,omitempty" yaml:"domain,omitempty" export:"true"`
 	Probe       string         `description:"Health probe type: pg, kv, http, tcp, or none." json:"probe,omitempty" toml:"probe,omitempty" yaml:"probe,omitempty" export:"true"`
 	LocalMember *MemberConfig  `description:"Optional local-first backend member (weight 10 vs 1)." json:"localMember,omitempty" toml:"localMember,omitempty" yaml:"localMember,omitempty" export:"true"`
 	Members     []MemberConfig `description:"Backend pool members (for healthy_pool)." json:"members,omitempty" toml:"members,omitempty" yaml:"members,omitempty" export:"true"`
@@ -176,7 +224,7 @@ type routeState struct {
 	fenced    bool
 }
 
-// Provider integrates github.com/hanzoai/ha/ingress.DynamicProvider into Hanzo
+// Provider integrates hanzo.ai/ha/ingress.DynamicProvider into Hanzo
 // Ingress as a native dynamic configuration provider with Quasar-backed writer
 // pinning, per-domain ML-DSA-65 verification, monotonic epoch fencing, and
 // active stale-connection draining.
@@ -205,20 +253,12 @@ type Provider struct {
 }
 
 // New constructs a QuasarHA provider backed by dp and optional default Quasar
-// authority. Additional per-domain verifiers (e.g. DomainDataSQL, DomainDataKV)
+// authority. Additional per-domain verifiers (e.g. DomainDataSQL, DomainDataKV,
+// DomainDataS3, DomainDataDatastore, DomainDataBase, DomainCloud, DomainChain)
 // can be installed via SetDomainAuthority.
 func New(dp *haingress.DynamicProvider, authority *haquasar.Authority) *Provider {
-	var tracker *haingress.EpochConnectionTracker
-	if dp == nil {
-		tracker = haingress.NewEpochConnectionTracker()
-		dp = haingress.NewDynamicProvider(tracker, nil)
-	} else {
-		tracker = dp.Tracker()
-	}
 	p := &Provider{
 		PollInterval: ptypes.Duration(defaultPollInterval),
-		dynamic:      dp,
-		tracker:      tracker,
 		authority:    authority,
 		authorities:  make(map[haquasar.Domain]*haquasar.Authority),
 		routeDomain:  make(map[string]haquasar.Domain),
@@ -227,10 +267,27 @@ func New(dp *haingress.DynamicProvider, authority *haquasar.Authority) *Provider
 		now:          time.Now,
 		states:       make(map[string]routeState),
 	}
+	if dp == nil {
+		p.tracker = haingress.NewEpochConnectionTracker()
+		p.dynamic = haingress.NewDynamicProvider(p.tracker, p.currentTime)
+	} else {
+		p.dynamic = dp
+		p.tracker = dp.Tracker()
+	}
 	if authority != nil {
 		p.authorities[authority.Domain()] = authority
 	}
 	return p
+}
+
+func (p *Provider) currentTime() time.Time {
+	p.mu.RLock()
+	fn := p.now
+	p.mu.RUnlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
 }
 
 // SetDefaults sets the default provider values.
@@ -374,7 +431,7 @@ func (p *Provider) Init() error {
 		}
 	}
 	if p.dynamic == nil {
-		p.dynamic = haingress.NewDynamicProvider(p.tracker, p.now)
+		p.dynamic = haingress.NewDynamicProvider(p.tracker, p.currentTime)
 	}
 	if p.fence == nil {
 		p.fence = ha.NewEpochFence()
@@ -419,8 +476,10 @@ func (p *Provider) Init() error {
 		} else if ok {
 			verifierOpts = append(verifierOpts, haquasar.WithProfile(prof))
 		}
-		// Pre-build canonical verifiers for SQL, KV, and Ingress domains.
-		for _, dom := range []haquasar.Domain{haquasar.DomainDataSQL, haquasar.DomainDataKV, haquasar.DomainIngress} {
+		// Pre-build verify-only authorities for all canonical Quasar HA domains
+		// (cloud, ingress, data.sql, data.kv, data.s3, data.datastore, data.base, chain).
+		// Custom listener domains are built dynamically below without restriction.
+		for _, dom := range CanonicalDomains() {
 			if _, exists := p.authorities[dom]; exists {
 				continue
 			}
@@ -469,10 +528,16 @@ func (p *Provider) Init() error {
 				if p.store == nil {
 					return fmt.Errorf("quasarha: pinned writer listener %q requires kineEndpoints or injected store", name)
 				}
-				if strings.TrimSpace(lc.LeaseKey) == "" {
+				leaseKey := strings.TrimSpace(lc.LeaseKey)
+				if leaseKey == "" {
 					return fmt.Errorf("quasarha: pinned writer listener %q requires leaseKey", name)
 				}
 				dom := haquasar.Domain(strings.TrimSpace(lc.Domain))
+				if dom == "" {
+					if inferred := DomainForLeaseKey(leaseKey); inferred != "" && (len(pubVoters) > 0 || p.authorities[inferred] != nil) {
+						dom = inferred
+					}
+				}
 				var auth *haquasar.Authority
 				if dom != "" {
 					p.routeDomain[name] = dom
@@ -497,7 +562,7 @@ func (p *Provider) Init() error {
 					Protocol:   proto,
 					EntryPoint: ep,
 					Store:      p.store,
-					LeaseKey:   strings.TrimSpace(lc.LeaseKey),
+					LeaseKey:   leaseKey,
 					TargetPort: lc.TargetPort,
 					Authority:  auth,
 					Probe:      probe,
