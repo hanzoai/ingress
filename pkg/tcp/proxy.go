@@ -42,6 +42,7 @@ func (p *Proxy) ServeTCP(conn WriteCloser) {
 
 	// maybe not needed, but just in case
 	defer connBackend.Close()
+	defer trackBackend(p.address, conn, connBackend)()
 	errChan := make(chan error)
 
 	go p.connCopy(conn, connBackend, errChan)

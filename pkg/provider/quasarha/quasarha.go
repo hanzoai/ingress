@@ -307,6 +307,9 @@ type Provider struct {
 	states   map[string]routeState
 	expiries map[string]*atomic.Int64
 	verified map[string]verifiedCertEntry
+	// pools holds the backends each healthy-pool route last admitted, so a
+	// member that leaves can have its live connections cut.
+	pools map[string]map[string]struct{}
 }
 
 // New constructs a QuasarHA provider backed by dp and optional default Quasar
@@ -518,6 +521,8 @@ func probeFuncForName(name string) haingress.ProbeFunc {
 		return ProbeDatastore
 	case "s3", "s3-master", "s3_master":
 		return ProbeS3Master
+	case "etcd", "kine":
+		return etcdProbe()
 	case "http", "https":
 		return haingress.ProbeHTTP
 	case "tcp":
@@ -870,6 +875,10 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 				EntryPoints: []string{ep},
 				Rule:        "HostSNI(`*`)",
 				Service:     route.Name,
+			}
+
+			if route.Mode == haingress.ModeHealthyPool {
+				p.drainDepartedMembers(route.Name, admittedBackends)
 			}
 
 			if route.Mode == haingress.ModePinnedWriter {
@@ -1239,3 +1248,30 @@ func (p *Provider) RegisterAllListeners(writers map[string]haingress.PinnedWrite
 
 // ErrStaleEpoch wraps ha.ErrStaleRound for callers checking fence rejections.
 var ErrStaleEpoch = errors.New("quasarha: stale writer epoch")
+
+// drainDepartedMembers closes the live connections of every member that the
+// pool admitted last time and no longer admits. A hung member keeps its sockets
+// open, so removing it from the service alone would leave clients pinned to it.
+func (p *Provider) drainDepartedMembers(route string, admitted []haingress.Backend) {
+	now := make(map[string]struct{}, len(admitted))
+	for _, b := range admitted {
+		now[b.Address] = struct{}{}
+	}
+	p.mu.Lock()
+	if p.pools == nil {
+		p.pools = make(map[string]map[string]struct{})
+	}
+	prev := p.pools[route]
+	p.pools[route] = now
+	p.mu.Unlock()
+
+	for addr := range prev {
+		if _, ok := now[addr]; ok {
+			continue
+		}
+		if n := tcp.DrainBackend(addr); n > 0 {
+			log.Warn().Str("route", route).Str("backend", addr).Int("closed", n).
+				Msg("Pool member left; closed its live connections")
+		}
+	}
+}
