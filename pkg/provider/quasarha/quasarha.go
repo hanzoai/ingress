@@ -258,6 +258,9 @@ type ListenerConfig struct {
 	LeaseKey    string         `description:"Authoritative lease key in Kine/Quasar store (for pinned_writer)." json:"leaseKey,omitempty" toml:"leaseKey,omitempty" yaml:"leaseKey,omitempty" export:"true"`
 	TargetPort  int            `description:"Optional backend port override applied to resolved writer host (e.g. 9652 for pg-zap sharing /hanzo/ha/pg/writer)." json:"targetPort,omitempty" toml:"targetPort,omitempty" yaml:"targetPort,omitempty" export:"true"`
 	Domain      string         `description:"Expected Quasar certificate domain (e.g. data.sql, data.kv, data.s3, data.datastore, data.base, cloud, chain, ingress)." json:"domain,omitempty" toml:"domain,omitempty" yaml:"domain,omitempty" export:"true"`
+	TLSCAFile   string         `description:"CA that signed the backends (probe etcd over mutual TLS)." json:"tlsCAFile,omitempty" toml:"tlsCAFile,omitempty" yaml:"tlsCAFile,omitempty" export:"true"`
+	TLSCertFile string         `description:"Client certificate the etcd probe presents (read-only role)." json:"tlsCertFile,omitempty" toml:"tlsCertFile,omitempty" yaml:"tlsCertFile,omitempty" export:"true"`
+	TLSKeyFile  string         `description:"Private key for tlsCertFile." json:"tlsKeyFile,omitempty" toml:"tlsKeyFile,omitempty" yaml:"tlsKeyFile,omitempty" export:"true"`
 	Probe       string         `description:"Health probe type: pg, kv, http, tcp, or none." json:"probe,omitempty" toml:"probe,omitempty" yaml:"probe,omitempty" export:"true"`
 	LocalMember *MemberConfig  `description:"Optional local-first backend member (weight 10 vs 1)." json:"localMember,omitempty" toml:"localMember,omitempty" yaml:"localMember,omitempty" export:"true"`
 	Members     []MemberConfig `description:"Backend pool members (for healthy_pool)." json:"members,omitempty" toml:"members,omitempty" yaml:"members,omitempty" export:"true"`
@@ -307,6 +310,9 @@ type Provider struct {
 	states   map[string]routeState
 	expiries map[string]*atomic.Int64
 	verified map[string]verifiedCertEntry
+	// pools holds the backends each healthy-pool route last admitted, so a
+	// member that leaves can have its live connections cut.
+	pools map[string]map[string]struct{}
 }
 
 // New constructs a QuasarHA provider backed by dp and optional default Quasar
@@ -518,6 +524,8 @@ func probeFuncForName(name string) haingress.ProbeFunc {
 		return ProbeDatastore
 	case "s3", "s3-master", "s3_master":
 		return ProbeS3Master
+	case "etcd", "kine":
+		return etcdProbe(plainEtcd, "http")
 	case "http", "https":
 		return haingress.ProbeHTTP
 	case "tcp":
@@ -654,6 +662,16 @@ func (p *Provider) Init() error {
 				proto = haingress.ProtocolHTTP
 			}
 			probe := probeFuncForName(lc.Probe)
+			if lc.TLSCAFile != "" || lc.TLSCertFile != "" || lc.TLSKeyFile != "" {
+				if !strings.EqualFold(lc.Probe, "etcd") {
+					return fmt.Errorf("quasarha: listener %q sets tls files but probe is %q, not etcd", name, lc.Probe)
+				}
+				client, err := EtcdTLS(lc.TLSCAFile, lc.TLSCertFile, lc.TLSKeyFile)
+				if err != nil {
+					return fmt.Errorf("quasarha: listener %q etcd probe tls: %w", name, err)
+				}
+				probe = etcdProbe(client, "https")
+			}
 			mode := strings.ToLower(strings.TrimSpace(lc.Mode))
 			if mode == "" {
 				if lc.LeaseKey != "" {
@@ -870,6 +888,10 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 				EntryPoints: []string{ep},
 				Rule:        "HostSNI(`*`)",
 				Service:     route.Name,
+			}
+
+			if route.Mode == haingress.ModeHealthyPool {
+				p.drainDepartedMembers(route.Name, admittedBackends)
 			}
 
 			if route.Mode == haingress.ModePinnedWriter {
@@ -1239,3 +1261,30 @@ func (p *Provider) RegisterAllListeners(writers map[string]haingress.PinnedWrite
 
 // ErrStaleEpoch wraps ha.ErrStaleRound for callers checking fence rejections.
 var ErrStaleEpoch = errors.New("quasarha: stale writer epoch")
+
+// drainDepartedMembers closes the live connections of every member that the
+// pool admitted last time and no longer admits. A hung member keeps its sockets
+// open, so removing it from the service alone would leave clients pinned to it.
+func (p *Provider) drainDepartedMembers(route string, admitted []haingress.Backend) {
+	now := make(map[string]struct{}, len(admitted))
+	for _, b := range admitted {
+		now[b.Address] = struct{}{}
+	}
+	p.mu.Lock()
+	if p.pools == nil {
+		p.pools = make(map[string]map[string]struct{})
+	}
+	prev := p.pools[route]
+	p.pools[route] = now
+	p.mu.Unlock()
+
+	for addr := range prev {
+		if _, ok := now[addr]; ok {
+			continue
+		}
+		if n := tcp.DrainBackend(route, addr); n > 0 {
+			log.Warn().Str("route", route).Str("backend", addr).Int("closed", n).
+				Msg("Pool member left; closed its live connections")
+		}
+	}
+}
