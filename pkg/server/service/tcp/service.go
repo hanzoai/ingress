@@ -93,6 +93,7 @@ func (m *Manager) BuildTCP(rootCtx context.Context, serviceName string) (tcp.Han
 				continue
 			}
 
+			handler.ForRoute(serviceQualifiedName)
 			loadBalancer.Add(server.Address, handler, nil)
 
 			// Servers are considered UP by default.

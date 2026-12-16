@@ -14,6 +14,14 @@ import (
 type Proxy struct {
 	address string
 	dialer  Dialer
+	route   string
+}
+
+// ForRoute names the route this proxy serves, so DrainBackend can cut its
+// connections without touching other routes that share the backend address.
+func (p *Proxy) ForRoute(service string) *Proxy {
+	p.route = RouteOf(service)
+	return p
 }
 
 // NewProxy creates a new Proxy.
@@ -42,6 +50,7 @@ func (p *Proxy) ServeTCP(conn WriteCloser) {
 
 	// maybe not needed, but just in case
 	defer connBackend.Close()
+	defer trackBackend(p.route, p.address, conn, connBackend)()
 	errChan := make(chan error)
 
 	go p.connCopy(conn, connBackend, errChan)
