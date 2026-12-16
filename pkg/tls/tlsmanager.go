@@ -34,8 +34,16 @@ var DefaultTLSOptions = Options{
 	ALPNProtocols: []string{"h2", "http/1.1", tlsalpn01.ACMETLS1Protocol},
 	MinVersion:    "VersionTLS13",
 	CipherSuites:  getCipherSuites(),
-	// Post-quantum hybrid key exchange first, then classical fallbacks
-	CurvePreferences: []string{"X25519MLKEM768", "X25519", "CurveP256", "CurveP384"},
+	// Post-quantum hybrid key exchange first, then classical fallbacks (zero P-256).
+	CurvePreferences: []string{"X25519MLKEM768", "SecP384r1MLKEM1024", "X25519", "CurveP384"},
+}
+
+// StrictPQTLSOptions configures strict post-quantum-only TLS 1.3 for internal mTLS.
+var StrictPQTLSOptions = Options{
+	ALPNProtocols:    []string{"h2", "http/1.1"},
+	MinVersion:       "VersionTLS13",
+	CipherSuites:     getCipherSuites(),
+	CurvePreferences: []string{"X25519MLKEM768", "SecP384r1MLKEM1024"},
 }
 
 func getCipherSuites() []string {
