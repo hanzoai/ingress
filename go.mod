@@ -91,7 +91,7 @@ require (
 	google.golang.org/grpc v1.80.0
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 	gopkg.in/yaml.v3 v3.0.1
-	hanzo.ai/ha v1.1.2
+	hanzo.ai/ha v1.1.3
 	hanzo.ai/ingress/dynamic/ext v0.0.0-00010101000000-000000000000
 	k8s.io/api v0.35.0
 	k8s.io/apiextensions-apiserver v0.34.3
@@ -105,7 +105,7 @@ require (
 	sigs.k8s.io/gateway-api v1.4.0
 	sigs.k8s.io/structured-merge-diff/v6 v6.3.1
 	sigs.k8s.io/yaml v1.6.0
-	zap-proto.io/go v1.9.6
+	zap-proto.io/go v1.9.7
 	zap-proto.io/http v0.3.13
 	zap-proto.io/zip v1.37.50
 )

@@ -144,8 +144,10 @@ func TestEtcdTLS_PinsPQAndRejectsClassicalOnlyServer(t *testing.T) {
 	if h2t.TLSClientConfig.MinVersion != tls.VersionTLS13 {
 		t.Fatalf("EtcdTLS MinVersion = 0x%x, want TLS 1.3", h2t.TLSClientConfig.MinVersion)
 	}
-	if len(h2t.TLSClientConfig.CurvePreferences) != 1 || h2t.TLSClientConfig.CurvePreferences[0] != tls.X25519MLKEM768 {
-		t.Fatalf("EtcdTLS CurvePreferences = %v, want [X25519MLKEM768]", h2t.TLSClientConfig.CurvePreferences)
+	if len(h2t.TLSClientConfig.CurvePreferences) != 2 ||
+		h2t.TLSClientConfig.CurvePreferences[0] != tls.MLKEM1024 ||
+		h2t.TLSClientConfig.CurvePreferences[1] != tls.X25519MLKEM768 {
+		t.Fatalf("EtcdTLS CurvePreferences = %v, want [MLKEM1024 X25519MLKEM768]", h2t.TLSClientConfig.CurvePreferences)
 	}
 	if h2t.TLSClientConfig.VerifyConnection == nil {
 		t.Fatal("EtcdTLS must install VerifyConnection hook for post-handshake curve enforcement")

@@ -209,7 +209,8 @@ type TLSClientConfig struct {
 	Certificates       ingresstls.Certificates `description:"Defines a list of client certificates for mTLS." json:"certificates,omitempty" toml:"certificates,omitempty" yaml:"certificates,omitempty" export:"true"`
 	PeerCertURI        string                  `description:"Defines the URI used to match against SAN URI during the peer certificate verification." json:"peerCertURI,omitempty" toml:"peerCertURI,omitempty" yaml:"peerCertURI,omitempty" export:"true"`
 	Spiffe             *Spiffe                 `description:"Defines the SPIFFE TLS configuration." json:"spiffe,omitempty" toml:"spiffe,omitempty" yaml:"spiffe,omitempty" label:"allowEmpty" file:"allowEmpty" export:"true"`
-	RequirePQ          bool                    `description:"Enforces strict Post-Quantum TLS 1.3 (X25519MLKEM768) with post-handshake curve verification." json:"requirePQ,omitempty" toml:"requirePQ,omitempty" yaml:"requirePQ,omitempty" export:"true"`
+	RequirePQ          bool                    `description:"Enforces strict Post-Quantum TLS 1.3 (MLKEM1024 / X25519MLKEM768) with post-handshake curve verification." json:"requirePQ,omitempty" toml:"requirePQ,omitempty" yaml:"requirePQ,omitempty" export:"true"`
+	PurePQ             bool                    `description:"Enforces 100% Pure Post-Quantum TLS 1.3 (MLKEM1024 + FIPS 204 ML-DSA certificates; zero hybrid or classical crypto)." json:"purePQ,omitempty" toml:"purePQ,omitempty" yaml:"purePQ,omitempty" export:"true"`
 }
 
 // +k8s:deepcopy-gen=true

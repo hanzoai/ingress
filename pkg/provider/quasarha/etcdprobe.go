@@ -47,9 +47,19 @@ func ProbeEtcd(addr string, timeout time.Duration) bool {
 
 // EtcdTLS builds the client side of the probe for a quorum port that requires
 // mutual TLS. The certificate it presents should carry the read-only role.
-// TLS is strictly pinned to TLS 1.3 + X25519MLKEM768 with post-handshake curve
-// verification.
+// TLS is strictly pinned to TLS 1.3 + MLKEM1024 / X25519MLKEM768 with
+// post-handshake curve verification.
 func EtcdTLS(caFile, certFile, keyFile string) (*http.Client, error) {
+	return etcdTLSWith(caFile, certFile, keyFile, false)
+}
+
+// EtcdPurePQTLS builds the client side of the probe enforcing 100% Pure-PQ
+// TLS 1.3 (MLKEM1024 + FIPS 204 ML-DSA certificates only).
+func EtcdPurePQTLS(caFile, certFile, keyFile string) (*http.Client, error) {
+	return etcdTLSWith(caFile, certFile, keyFile, true)
+}
+
+func etcdTLSWith(caFile, certFile, keyFile string, purePQ bool) (*http.Client, error) {
 	ca, err := os.ReadFile(caFile)
 	if err != nil {
 		return nil, err
@@ -62,10 +72,17 @@ func EtcdTLS(caFile, certFile, keyFile string) (*http.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &http.Client{Transport: &http2.Transport{TLSClientConfig: zaptransport.PQTLSConfig(&tls.Config{
+	base := &tls.Config{
 		RootCAs:      roots,
 		Certificates: []tls.Certificate{pair},
-	})}}, nil
+	}
+	if purePQ {
+		if err := validatePurePQTLSConfigCerts(base); err != nil {
+			return nil, err
+		}
+		return &http.Client{Transport: &http2.Transport{TLSClientConfig: zaptransport.PurePQTLSConfig(base)}}, nil
+	}
+	return &http.Client{Transport: &http2.Transport{TLSClientConfig: zaptransport.PQTLSConfig(base)}}, nil
 }
 
 func probeEtcd(client *http.Client, scheme, addr string, timeout time.Duration) bool {

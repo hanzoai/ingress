@@ -78,6 +78,7 @@ type tcpTLSDialer struct {
 
 	tlsConfig *tls.Config
 	requirePQ bool
+	purePQ    bool
 }
 
 // Dial dials a network connection with the wrapped tcpDialer and performs a TLS handshake.
@@ -93,9 +94,13 @@ func (d tcpTLSDialer) DialContext(ctx context.Context, network, addr string, cli
 	}
 
 	cfg := d.tlsConfig
-	if d.requirePQ {
+	if d.purePQ || d.requirePQ {
 		if cfg == nil {
-			cfg = zaptransport.PQTLSConfig(nil)
+			if d.purePQ {
+				cfg = zaptransport.PurePQTLSConfig(nil)
+			} else {
+				cfg = zaptransport.PQTLSConfig(nil)
+			}
 		}
 		if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
 			if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
@@ -112,7 +117,13 @@ func (d tcpTLSDialer) DialContext(ctx context.Context, network, addr string, cli
 		_ = conn.Close()
 		return nil, fmt.Errorf("TLS handshake failed: %w", err)
 	}
-	if d.requirePQ {
+	if d.purePQ {
+		st := tlsConn.ConnectionState()
+		if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
+			_ = tlsConn.Close()
+			return nil, fmt.Errorf("Pure-PQ TLS verification failed: %w", err)
+		}
+	} else if d.requirePQ {
 		st := tlsConn.ConnectionState()
 		if err := zaptransport.VerifyPQTLSState(&st); err != nil {
 			_ = tlsConn.Close()
@@ -184,9 +195,10 @@ func (d *DialerManager) Build(config *dynamic.TCPServersLoadBalancer, isTLS bool
 	}
 
 	var tlsConfig *tls.Config
-	var requirePQ bool
+	var requirePQ, purePQ bool
 	if st.TLS != nil {
-		requirePQ = st.TLS.RequirePQ
+		purePQ = st.TLS.PurePQ
+		requirePQ = st.TLS.RequirePQ || purePQ
 		if st.TLS.Spiffe != nil {
 			if d.spiffeX509Source == nil {
 				return nil, errors.New("SPIFFE is enabled for this transport, but not configured")
@@ -219,7 +231,9 @@ func (d *DialerManager) Build(config *dynamic.TCPServersLoadBalancer, isTLS bool
 			}
 		}
 
-		if requirePQ {
+		if purePQ {
+			tlsConfig = zaptransport.PurePQTLSConfig(tlsConfig)
+		} else if requirePQ {
 			tlsConfig = zaptransport.PQTLSConfig(tlsConfig)
 		}
 	}
@@ -236,7 +250,7 @@ func (d *DialerManager) Build(config *dynamic.TCPServersLoadBalancer, isTLS bool
 	if !isTLS {
 		return dialer, nil
 	}
-	return tcpTLSDialer{tcpDialer: dialer, tlsConfig: tlsConfig, requirePQ: requirePQ}, nil
+	return tcpTLSDialer{tcpDialer: dialer, tlsConfig: tlsConfig, requirePQ: requirePQ, purePQ: purePQ}, nil
 }
 
 func createRootCACertPool(rootCAs []types.FileOrContent) *x509.CertPool {
