@@ -5,20 +5,21 @@
 // RawQuery fast path. Go toolchain discovery requests (?go-get=1) are answered
 // directly from the edge with escaped <meta name="go-import"> and
 // <meta name="go-source"> tags backed by a pre-parsed domain table, a pooled
-// render buffer, and a bounded in-memory response cache.
+// render buffer, and a lock-free sharded copy-on-write response cache.
 package govanity
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"html"
+	"maps"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
@@ -30,12 +31,53 @@ const (
 	defaultVCS          = "git"
 	defaultCacheControl = "public, max-age=300"
 	defaultCacheSize    = 1024
+
+	htmlPrefix = "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"go-import\" content=\""
+	htmlSuffix = "\">move along</a>.\n</body>\n</html>\n"
+)
+
+const (
+	charLowerAlphaNum uint8 = 1 << iota
+	charAlphaNum
+	charRepoSlug
 )
 
 var (
 	headerContentTypeHTML = []string{"text/html; charset=utf-8"}[:1:1]
 	headerNoSniff         = []string{"nosniff"}[:1:1]
+
+	// contentLengthTable preallocates immutable single-element header slices for
+	// typical vanity HTML lengths so uncached pooled responses allocate 0 bytes.
+	contentLengthTable [4096][]string
+
+	// charClass maps ASCII bytes to validation bitmasks for branch-light loops.
+	charClass [256]uint8
 )
+
+func init() {
+	for i := range contentLengthTable {
+		contentLengthTable[i] = []string{strconv.Itoa(i)}[:1:1]
+	}
+	for c := '0'; c <= '9'; c++ {
+		charClass[c] = charLowerAlphaNum | charAlphaNum | charRepoSlug
+	}
+	for c := 'a'; c <= 'z'; c++ {
+		charClass[c] = charLowerAlphaNum | charAlphaNum | charRepoSlug
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		charClass[c] = charAlphaNum | charRepoSlug
+	}
+	charClass['.'] = charRepoSlug
+	charClass['_'] = charRepoSlug
+	charClass['-'] = charRepoSlug
+}
+
+func contentLengthHeader(n int) []string {
+	if n >= 0 && n < len(contentLengthTable) {
+		return contentLengthTable[n]
+	}
+	return []string{strconv.Itoa(n)}[:1:1]
+}
 
 type resolvedOrg struct {
 	org           string
@@ -45,6 +87,44 @@ type resolvedOrg struct {
 	vcs           string
 	cacheControl  []string
 	repoOverrides map[string]string
+
+	// Pre-escaped static template fragments derived once at New() time.
+	goImportMid string
+	goImportEnd string
+	goSourceMid string
+	goSourceDir string
+	goSourceEnd string
+	bodyMid     string
+}
+
+func newResolvedOrg(org, gitHost, sourceHost, branch, vcs, cacheControl string, overrides map[string]string) *resolvedOrg {
+	escGitHost := html.EscapeString(gitHost)
+	escSourceHost := html.EscapeString(sourceHost)
+	escOrg := html.EscapeString(org)
+	escBranch := html.EscapeString(branch)
+	escVCS := html.EscapeString(vcs)
+
+	gitSuffix := "\">\n<meta name=\"go-source\" content=\""
+	if vcs == "git" {
+		gitSuffix = ".git\">\n<meta name=\"go-source\" content=\""
+	}
+	sourcePrefix := "https://" + escSourceHost + "/" + escOrg + "/"
+
+	return &resolvedOrg{
+		org:           org,
+		gitHost:       gitHost,
+		sourceHost:    sourceHost,
+		branch:        branch,
+		vcs:           vcs,
+		cacheControl:  []string{cacheControl}[:1:1],
+		repoOverrides: overrides,
+		goImportMid:   " " + escVCS + " https://" + escGitHost + "/" + escOrg + "/",
+		goImportEnd:   gitSuffix,
+		goSourceMid:   " " + sourcePrefix,
+		goSourceDir:   "/src/branch/" + escBranch + "{/dir} " + sourcePrefix,
+		goSourceEnd:   "/src/branch/" + escBranch + "{/dir}/{file}#L{line}\">\n<meta http-equiv=\"refresh\" content=\"0; url=" + sourcePrefix,
+		bodyMid:       "\">\n</head>\n<body>\nNothing to see here; <a href=\"" + sourcePrefix,
+	}
 }
 
 type cacheKey struct {
@@ -58,47 +138,103 @@ type cachedResponse struct {
 	cacheControl  []string
 }
 
-type responseCache struct {
-	mu      sync.RWMutex
+// cacheShard stores a bounded FIFO subset of cached responses. Reads are
+// completely lock-free via an immutable map snapshot published through an
+// atomic pointer; rare misses serialize under mu and publish a cloned shard
+// snapshot. Sharding bounds clone cost per miss (at most cap/shards entries)
+// and eliminates multi-core RWMutex cache-line bouncing on hot hits.
+type cacheShard struct {
+	snap    atomic.Pointer[map[cacheKey]*cachedResponse]
+	mu      sync.Mutex
 	entries map[cacheKey]*cachedResponse
 	ring    []cacheKey
 	head    int
 	cap     int
+	_       [64]byte // isolate shard cache lines under concurrent writers
+}
+
+type responseCache struct {
+	shards []cacheShard
+	mask   uint64
 }
 
 func newResponseCache(capacity int) *responseCache {
+	numShards := 1
+	switch {
+	case capacity >= 512:
+		numShards = 64
+	case capacity >= 64:
+		numShards = 16
+	}
+	shardCap := (capacity + numShards - 1) / numShards
+	if shardCap < 1 {
+		shardCap = 1
+	}
+
+	shards := make([]cacheShard, numShards)
+	for i := range shards {
+		empty := make(map[cacheKey]*cachedResponse)
+		shards[i].snap.Store(&empty)
+		shards[i].entries = make(map[cacheKey]*cachedResponse, shardCap)
+		shards[i].ring = make([]cacheKey, shardCap)
+		shards[i].cap = shardCap
+	}
 	return &responseCache{
-		entries: make(map[cacheKey]*cachedResponse, capacity),
-		ring:    make([]cacheKey, capacity),
-		cap:     capacity,
+		shards: shards,
+		mask:   uint64(numShards - 1),
 	}
 }
 
+func (c *responseCache) shardFor(host, repo string) *cacheShard {
+	if c.mask == 0 {
+		return &c.shards[0]
+	}
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(repo); i++ {
+		h ^= uint64(repo[i])
+		h *= prime64
+	}
+	h ^= 0xff
+	h *= prime64
+	for i := 0; i < len(host); i++ {
+		h ^= uint64(host[i])
+		h *= prime64
+	}
+	return &c.shards[h&c.mask]
+}
+
 func (c *responseCache) get(host, repo string) (*cachedResponse, bool) {
-	c.mu.RLock()
-	resp, ok := c.entries[cacheKey{host: host, repo: repo}]
-	c.mu.RUnlock()
+	m := c.shardFor(host, repo).snap.Load()
+	resp, ok := (*m)[cacheKey{host: host, repo: repo}]
 	return resp, ok
 }
 
 func (c *responseCache) put(host, repo string, resp *cachedResponse) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	s := c.shardFor(host, repo)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	if _, exists := c.entries[cacheKey{host: host, repo: repo}]; exists {
+	if _, exists := s.entries[cacheKey{host: host, repo: repo}]; exists {
 		return
 	}
-	if len(c.entries) >= c.cap {
-		delete(c.entries, c.ring[c.head])
+	if len(s.entries) >= s.cap {
+		delete(s.entries, s.ring[s.head])
 	}
 	// Clone slices of request strings so cached keys never pin request buffers.
 	k := cacheKey{
 		host: strings.Clone(host),
 		repo: strings.Clone(repo),
 	}
-	c.ring[c.head] = k
-	c.head = (c.head + 1) % c.cap
-	c.entries[k] = resp
+	s.ring[s.head] = k
+	s.head = (s.head + 1) % s.cap
+	s.entries[k] = resp
+
+	snap := maps.Clone(s.entries)
+	s.snap.Store(&snap)
 }
 
 type goVanity struct {
@@ -162,15 +298,7 @@ func New(ctx context.Context, next http.Handler, config dynamic.GoVanity, name s
 		if baseGitHost == "" {
 			return nil, fmt.Errorf("govanity: gitHost is required for domain %q", domain)
 		}
-		hosts[domain] = &resolvedOrg{
-			org:           org,
-			gitHost:       baseGitHost,
-			sourceHost:    baseSourceHost,
-			branch:        baseBranch,
-			vcs:           baseVCS,
-			cacheControl:  []string{baseCacheControl}[:1:1],
-			repoOverrides: baseOverrides,
-		}
+		hosts[domain] = newResolvedOrg(org, baseGitHost, baseSourceHost, baseBranch, baseVCS, baseCacheControl, baseOverrides)
 	}
 
 	for rawDomain, orgCfg := range config.Orgs {
@@ -233,15 +361,7 @@ func New(ctx context.Context, next http.Handler, config dynamic.GoVanity, name s
 		}
 		mergedOverrides := mergeOverrides(baseOverrides, orgOverrides)
 
-		hosts[domain] = &resolvedOrg{
-			org:           org,
-			gitHost:       gitHost,
-			sourceHost:    sourceHost,
-			branch:        branch,
-			vcs:           vcs,
-			cacheControl:  []string{cacheControl}[:1:1],
-			repoOverrides: mergedOverrides,
-		}
+		hosts[domain] = newResolvedOrg(org, gitHost, sourceHost, branch, vcs, cacheControl, mergedOverrides)
 	}
 
 	var defOrg *resolvedOrg
@@ -249,15 +369,7 @@ func New(ctx context.Context, next http.Handler, config dynamic.GoVanity, name s
 		if baseGitHost == "" {
 			return nil, errors.New("govanity: gitHost is required")
 		}
-		defOrg = &resolvedOrg{
-			org:           baseOrg,
-			gitHost:       baseGitHost,
-			sourceHost:    baseSourceHost,
-			branch:        baseBranch,
-			vcs:           baseVCS,
-			cacheControl:  []string{baseCacheControl}[:1:1],
-			repoOverrides: baseOverrides,
-		}
+		defOrg = newResolvedOrg(baseOrg, baseGitHost, baseSourceHost, baseBranch, baseVCS, baseCacheControl, baseOverrides)
 	}
 
 	if len(hosts) == 0 && defOrg == nil {
@@ -280,7 +392,8 @@ func New(ctx context.Context, next http.Handler, config dynamic.GoVanity, name s
 		cache:      cache,
 		bufPool: sync.Pool{
 			New: func() any {
-				return bytes.NewBuffer(make([]byte, 0, 512))
+				b := make([]byte, 0, 768)
+				return &b
 			},
 		},
 	}, nil
@@ -301,26 +414,45 @@ func (g *goVanity) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	host := canonicalHost(r.Host)
-	entry := g.hosts[host]
-	if entry == nil {
-		if g.defaultOrg == nil || !validHost(host) {
-			g.next.ServeHTTP(rw, r)
+	repo, repoOK := extractRepo(r.URL.Path)
+
+	// Lock-free single-lookup fast path: entries are only inserted into g.cache
+	// after canonicalizing and authorizing the host, so a hit on r.Host proves
+	// both host authorization and canonical form without a second map lookup.
+	if g.cache != nil && repoOK {
+		if resp, hit := g.cache.get(r.Host, repo); hit {
+			writeVanityResponse(rw, r.Method, resp)
 			return
 		}
-		entry = g.defaultOrg
 	}
 
-	repo, ok := extractRepo(r.URL.Path)
-	if !ok {
+	// Fast-path host lookup: every key in g.hosts is already canonical, so a
+	// direct hit avoids scanning/normalizing r.Host.
+	host := r.Host
+	entry := g.hosts[host]
+	if entry == nil {
+		host = canonicalHost(r.Host)
+		entry = g.hosts[host]
+		if entry == nil {
+			if g.defaultOrg == nil || !validHost(host) {
+				g.next.ServeHTTP(rw, r)
+				return
+			}
+			entry = g.defaultOrg
+		}
+	}
+
+	if !repoOK {
 		http.NotFound(rw, r)
 		return
 	}
 
 	if g.cache != nil {
-		if resp, hit := g.cache.get(host, repo); hit {
-			writeVanityResponse(rw, r.Method, resp)
-			return
+		if host != r.Host {
+			if resp, hit := g.cache.get(host, repo); hit {
+				writeVanityResponse(rw, r.Method, resp)
+				return
+			}
 		}
 		resp := g.buildCachedResponse(host, repo, entry)
 		g.cache.put(host, repo, resp)
@@ -328,38 +460,38 @@ func (g *goVanity) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	buf := g.bufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	renderHTML(buf, host, repo, entry)
+	bp := g.bufPool.Get().(*[]byte)
+	buf := renderHTML((*bp)[:0], host, repo, entry)
 
 	h := rw.Header()
 	h["Content-Type"] = headerContentTypeHTML
 	h["Cache-Control"] = entry.cacheControl
 	h["X-Content-Type-Options"] = headerNoSniff
-	h.Set("Content-Length", strconv.Itoa(buf.Len()))
+	h["Content-Length"] = contentLengthHeader(len(buf))
 	rw.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
-		_, _ = rw.Write(buf.Bytes())
+		_, _ = rw.Write(buf)
 	}
-	if buf.Cap() <= 4096 {
-		g.bufPool.Put(buf)
+	if cap(buf) <= 4096 {
+		*bp = buf
+		g.bufPool.Put(bp)
 	}
 }
 
 func (g *goVanity) buildCachedResponse(host, repo string, entry *resolvedOrg) *cachedResponse {
-	buf := g.bufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	renderHTML(buf, host, repo, entry)
+	bp := g.bufPool.Get().(*[]byte)
+	buf := renderHTML((*bp)[:0], host, repo, entry)
 
-	body := make([]byte, buf.Len())
-	copy(body, buf.Bytes())
-	if buf.Cap() <= 4096 {
-		g.bufPool.Put(buf)
+	body := make([]byte, len(buf))
+	copy(body, buf)
+	if cap(buf) <= 4096 {
+		*bp = buf
+		g.bufPool.Put(bp)
 	}
 
 	return &cachedResponse{
 		body:          body,
-		contentLength: []string{strconv.Itoa(len(body))}[:1:1],
+		contentLength: contentLengthHeader(len(body)),
 		cacheControl:  entry.cacheControl,
 	}
 }
@@ -376,7 +508,11 @@ func writeVanityResponse(rw http.ResponseWriter, method string, resp *cachedResp
 	}
 }
 
-func renderHTML(buf *bytes.Buffer, domain, importSlug string, entry *resolvedOrg) {
+// renderHTML appends the go-import / go-source HTML document to dst.
+// Callers guarantee domain satisfies validHost ([a-z0-9.-]) and importSlug /
+// targetRepo satisfy validRepoSlug ([a-zA-Z0-9._-]), which contain no HTML
+// metacharacters; all static org fields are pre-escaped in newResolvedOrg.
+func renderHTML(dst []byte, domain, importSlug string, entry *resolvedOrg) []byte {
 	targetRepo := importSlug
 	if entry.repoOverrides != nil {
 		if mapped, ok := entry.repoOverrides[importSlug]; ok {
@@ -384,75 +520,34 @@ func renderHTML(buf *bytes.Buffer, domain, importSlug string, entry *resolvedOrg
 		}
 	}
 
-	escDomain := html.EscapeString(domain)
-	escImport := html.EscapeString(importSlug)
-	escGitHost := html.EscapeString(entry.gitHost)
-	escSourceHost := html.EscapeString(entry.sourceHost)
-	escOrg := html.EscapeString(entry.org)
-	escRepo := html.EscapeString(targetRepo)
-	escBranch := html.EscapeString(entry.branch)
-	escVCS := html.EscapeString(entry.vcs)
-
-	buf.WriteString("<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"go-import\" content=\"")
-	buf.WriteString(escDomain)
-	buf.WriteByte('/')
-	buf.WriteString(escImport)
-	buf.WriteByte(' ')
-	buf.WriteString(escVCS)
-	buf.WriteString(" https://")
-	buf.WriteString(escGitHost)
-	buf.WriteByte('/')
-	buf.WriteString(escOrg)
-	buf.WriteByte('/')
-	buf.WriteString(escRepo)
-	if entry.vcs == "git" {
-		buf.WriteString(".git")
-	}
-	buf.WriteString("\">\n<meta name=\"go-source\" content=\"")
-	buf.WriteString(escDomain)
-	buf.WriteByte('/')
-	buf.WriteString(escImport)
-	buf.WriteString(" https://")
-	buf.WriteString(escSourceHost)
-	buf.WriteByte('/')
-	buf.WriteString(escOrg)
-	buf.WriteByte('/')
-	buf.WriteString(escRepo)
-	buf.WriteString(" https://")
-	buf.WriteString(escSourceHost)
-	buf.WriteByte('/')
-	buf.WriteString(escOrg)
-	buf.WriteByte('/')
-	buf.WriteString(escRepo)
-	buf.WriteString("/src/branch/")
-	buf.WriteString(escBranch)
-	buf.WriteString("{/dir} https://")
-	buf.WriteString(escSourceHost)
-	buf.WriteByte('/')
-	buf.WriteString(escOrg)
-	buf.WriteByte('/')
-	buf.WriteString(escRepo)
-	buf.WriteString("/src/branch/")
-	buf.WriteString(escBranch)
-	buf.WriteString("{/dir}/{file}#L{line}\">\n<meta http-equiv=\"refresh\" content=\"0; url=https://")
-	buf.WriteString(escSourceHost)
-	buf.WriteByte('/')
-	buf.WriteString(escOrg)
-	buf.WriteByte('/')
-	buf.WriteString(escRepo)
-	buf.WriteString("\">\n</head>\n<body>\nNothing to see here; <a href=\"https://")
-	buf.WriteString(escSourceHost)
-	buf.WriteByte('/')
-	buf.WriteString(escOrg)
-	buf.WriteByte('/')
-	buf.WriteString(escRepo)
-	buf.WriteString("\">move along</a>.\n</body>\n</html>\n")
+	dst = append(dst, htmlPrefix...)
+	dst = append(dst, domain...)
+	dst = append(dst, '/')
+	dst = append(dst, importSlug...)
+	dst = append(dst, entry.goImportMid...)
+	dst = append(dst, targetRepo...)
+	dst = append(dst, entry.goImportEnd...)
+	dst = append(dst, domain...)
+	dst = append(dst, '/')
+	dst = append(dst, importSlug...)
+	dst = append(dst, entry.goSourceMid...)
+	dst = append(dst, targetRepo...)
+	dst = append(dst, entry.goSourceMid...)
+	dst = append(dst, targetRepo...)
+	dst = append(dst, entry.goSourceDir...)
+	dst = append(dst, targetRepo...)
+	dst = append(dst, entry.goSourceEnd...)
+	dst = append(dst, targetRepo...)
+	dst = append(dst, entry.bodyMid...)
+	dst = append(dst, targetRepo...)
+	dst = append(dst, htmlSuffix...)
+	return dst
 }
 
 // isGoGet checks whether the query string has go-get=1 without allocating a
 // url.Values map. Matches url.Values.Get("go-get") == "1" semantics.
 func isGoGet(rawQuery string) bool {
-	if rawQuery == "" {
+	if len(rawQuery) < len("go-get=1") {
 		return false
 	}
 	if rawQuery == "go-get=1" {
@@ -495,7 +590,9 @@ func canonicalHost(raw string) string {
 	if hasUpperASCII(h) {
 		h = strings.ToLower(h)
 	}
-	h = strings.TrimPrefix(h, "www.")
+	for strings.HasPrefix(h, "www.") {
+		h = h[4:]
+	}
 	return h
 }
 
@@ -511,19 +608,27 @@ func hasUpperASCII(s string) bool {
 // extractRepo returns the first path segment validated against
 // ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$ and rejects any ".." traversal segments.
 func extractRepo(path string) (string, bool) {
-	trimmed := strings.TrimPrefix(path, "/")
-	if trimmed == "" {
+	if len(path) == 0 {
 		return "", false
+	}
+	trimmed := path
+	if trimmed[0] == '/' {
+		trimmed = trimmed[1:]
+		if len(trimmed) == 0 {
+			return "", false
+		}
 	}
 	repo, rest, hasRest := strings.Cut(trimmed, "/")
 	if !validRepoSlug(repo) {
 		return "", false
 	}
-	for hasRest {
-		var seg string
-		seg, rest, hasRest = strings.Cut(rest, "/")
-		if seg == ".." {
-			return "", false
+	if hasRest && strings.IndexByte(rest, '.') >= 0 {
+		for hasRest {
+			var seg string
+			seg, rest, hasRest = strings.Cut(rest, "/")
+			if seg == ".." {
+				return "", false
+			}
 		}
 	}
 	return repo, true
@@ -535,12 +640,11 @@ func validRepoSlug(s string) bool {
 	if n == 0 || n > 128 {
 		return false
 	}
-	if !isAlphaNum(s[0]) {
+	if charClass[s[0]]&charAlphaNum == 0 {
 		return false
 	}
 	for i := 1; i < n; i++ {
-		c := s[i]
-		if !isAlphaNum(c) && c != '.' && c != '_' && c != '-' {
+		if charClass[s[i]]&charRepoSlug == 0 {
 			return false
 		}
 	}
@@ -576,12 +680,12 @@ func validHost(h string) bool {
 		if len(label) == 0 || len(label) > 63 {
 			return false
 		}
-		if !isLowerAlphaNum(label[0]) || !isLowerAlphaNum(label[len(label)-1]) {
+		if charClass[label[0]]&charLowerAlphaNum == 0 || charClass[label[len(label)-1]]&charLowerAlphaNum == 0 {
 			return false
 		}
 		for i := 1; i < len(label)-1; i++ {
 			c := label[i]
-			if !isLowerAlphaNum(c) && c != '-' {
+			if charClass[c]&charLowerAlphaNum == 0 && c != '-' {
 				return false
 			}
 		}
@@ -640,7 +744,7 @@ func normalizeVCS(raw, fallback string) (string, error) {
 		return fallback, nil
 	}
 	for i := 0; i < len(v); i++ {
-		if !isLowerAlphaNum(v[i]) {
+		if charClass[v[i]]&charLowerAlphaNum == 0 {
 			return "", fmt.Errorf("invalid vcs %q", raw)
 		}
 	}
@@ -688,12 +792,4 @@ func mergeOverrides(base, extra map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
-}
-
-func isAlphaNum(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-}
-
-func isLowerAlphaNum(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }

@@ -439,3 +439,39 @@ func BenchmarkGoVanity_Serve(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkGoVanity_Serve_Parallel(b *testing.B) {
+	h, err := New(context.Background(), http.NotFoundHandler(), fleetConfig(), "bench-par")
+	require.NoError(b, err)
+
+	req := httptest.NewRequest(http.MethodGet, "https://hanzo.ai/ha/subpkg?go-get=1", nil)
+	primeRW := &discardResponseWriter{hdr: make(http.Header, 8)}
+	h.ServeHTTP(primeRW, req)
+
+	b.Run("CachedHit", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			rw := &discardResponseWriter{hdr: make(http.Header, 8)}
+			for pb.Next() {
+				h.ServeHTTP(rw, req)
+			}
+		})
+	})
+
+	uncachedCfg := fleetConfig()
+	uncachedCfg.CacheSize = -1
+	hUncached, err := New(context.Background(), http.NotFoundHandler(), uncachedCfg, "bench-par-uncached")
+	require.NoError(b, err)
+
+	b.Run("UncachedPooled", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			rw := &discardResponseWriter{hdr: make(http.Header, 8)}
+			for pb.Next() {
+				hUncached.ServeHTTP(rw, req)
+			}
+		})
+	})
+}
