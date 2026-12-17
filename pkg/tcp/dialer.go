@@ -10,16 +10,17 @@ import (
 	"sync"
 	"time"
 
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/pires/go-proxyproto"
 	"github.com/rs/zerolog/log"
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"github.com/spiffe/go-spiffe/v2/svid/x509svid"
-	ptypes "github.com/hanzoai/ingress-parser/types"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	ingresstls "hanzo.ai/ingress/pkg/tls"
 	"hanzo.ai/ingress/pkg/types"
+	zaptransport "zap-proto.io/go/transport"
 )
 
 // ClientConn is the interface that provides information about the client connection.
@@ -76,6 +77,7 @@ type tcpTLSDialer struct {
 	tcpDialer
 
 	tlsConfig *tls.Config
+	requirePQ bool
 }
 
 // Dial dials a network connection with the wrapped tcpDialer and performs a TLS handshake.
@@ -90,11 +92,32 @@ func (d tcpTLSDialer) DialContext(ctx context.Context, network, addr string, cli
 		return nil, err
 	}
 
+	cfg := d.tlsConfig
+	if d.requirePQ {
+		if cfg == nil {
+			cfg = zaptransport.PQTLSConfig(nil)
+		}
+		if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
+			if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
+				c := cfg.Clone()
+				c.ServerName = host
+				cfg = c
+			}
+		}
+	}
+
 	// Now perform TLS handshake on the connection
-	tlsConn := tls.Client(conn, d.tlsConfig)
-	if err := tlsConn.Handshake(); err != nil {
+	tlsConn := tls.Client(conn, cfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("TLS handshake failed: %w", err)
+	}
+	if d.requirePQ {
+		st := tlsConn.ConnectionState()
+		if err := zaptransport.VerifyPQTLSState(&st); err != nil {
+			_ = tlsConn.Close()
+			return nil, fmt.Errorf("PQ TLS verification failed: %w", err)
+		}
 	}
 
 	return tlsConn, nil
@@ -161,7 +184,9 @@ func (d *DialerManager) Build(config *dynamic.TCPServersLoadBalancer, isTLS bool
 	}
 
 	var tlsConfig *tls.Config
+	var requirePQ bool
 	if st.TLS != nil {
+		requirePQ = st.TLS.RequirePQ
 		if st.TLS.Spiffe != nil {
 			if d.spiffeX509Source == nil {
 				return nil, errors.New("SPIFFE is enabled for this transport, but not configured")
@@ -193,6 +218,10 @@ func (d *DialerManager) Build(config *dynamic.TCPServersLoadBalancer, isTLS bool
 				}
 			}
 		}
+
+		if requirePQ {
+			tlsConfig = zaptransport.PQTLSConfig(tlsConfig)
+		}
 	}
 
 	dialer := tcpDialer{
@@ -207,7 +236,7 @@ func (d *DialerManager) Build(config *dynamic.TCPServersLoadBalancer, isTLS bool
 	if !isTLS {
 		return dialer, nil
 	}
-	return tcpTLSDialer{dialer, tlsConfig}, nil
+	return tcpTLSDialer{tcpDialer: dialer, tlsConfig: tlsConfig, requirePQ: requirePQ}, nil
 }
 
 func createRootCACertPool(rootCAs []types.FileOrContent) *x509.CertPool {

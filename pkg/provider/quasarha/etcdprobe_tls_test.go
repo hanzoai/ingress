@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/net/http2"
 )
 
 type pki struct {
@@ -112,5 +114,92 @@ func TestProbeEtcdOverMutualTLS(t *testing.T) {
 	}
 	if _, err := EtcdTLS(otherCA, "/nonexistent", "/nonexistent"); err == nil {
 		t.Fatal("missing certificate files must be an error")
+	}
+}
+
+func TestEtcdTLS_PinsPQAndRejectsClassicalOnlyServer(t *testing.T) {
+	dir := t.TempDir()
+	ca := newCA(t)
+	srvCert, srvKey := ca.leaf(t, dir, "server")
+	pair, err := tls.LoadX509KeyPair(srvCert, srvKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.cert)
+
+	caFile := filepath.Join(dir, "ca.pem")
+	os.WriteFile(caFile, ca.pem, 0o600)
+	clientCert, clientKey := ca.leaf(t, dir, "client")
+
+	client, err := EtcdTLS(caFile, clientCert, clientKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Verify TLS 1.3 + X25519MLKEM768 pinning + VerifyConnection hook on client config.
+	h2t, ok := client.Transport.(*http2.Transport)
+	if !ok || h2t.TLSClientConfig == nil {
+		t.Fatal("EtcdTLS must configure *http2.Transport with TLSClientConfig")
+	}
+	if h2t.TLSClientConfig.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("EtcdTLS MinVersion = 0x%x, want TLS 1.3", h2t.TLSClientConfig.MinVersion)
+	}
+	if len(h2t.TLSClientConfig.CurvePreferences) != 1 || h2t.TLSClientConfig.CurvePreferences[0] != tls.X25519MLKEM768 {
+		t.Fatalf("EtcdTLS CurvePreferences = %v, want [X25519MLKEM768]", h2t.TLSClientConfig.CurvePreferences)
+	}
+	if h2t.TLSClientConfig.VerifyConnection == nil {
+		t.Fatal("EtcdTLS must install VerifyConnection hook for post-handshake curve enforcement")
+	}
+	// Classical-only TLS 1.3 server (X25519 only, no ML-KEM-768) MUST be rejected.
+	classicalSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		w.WriteHeader(200)
+		w.Header().Set("Grpc-Status", "0")
+	}))
+	classicalSrv.EnableHTTP2 = true
+	classicalSrv.TLS = &tls.Config{
+		Certificates:     []tls.Certificate{pair},
+		ClientCAs:        pool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519},
+	}
+	classicalSrv.StartTLS()
+	defer classicalSrv.Close()
+
+	classicalAddr := strings.TrimPrefix(classicalSrv.URL, "https://")
+	if probeEtcd(client, "https", classicalAddr, 2*time.Second) {
+		t.Fatal("EtcdTLS probe MUST fail closed against classical-only X25519 server")
+	}
+
+	// PQ TLS 1.3 server (X25519MLKEM768) MUST succeed and negotiate X25519MLKEM768.
+	var negotiatedCurve tls.CurveID
+	pqSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			negotiatedCurve = r.TLS.CurveID
+		}
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status")
+		w.WriteHeader(200)
+		w.Header().Set("Grpc-Status", "0")
+	}))
+	pqSrv.EnableHTTP2 = true
+	pqSrv.TLS = &tls.Config{
+		Certificates:     []tls.Certificate{pair},
+		ClientCAs:        pool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	}
+	pqSrv.StartTLS()
+	defer pqSrv.Close()
+
+	pqAddr := strings.TrimPrefix(pqSrv.URL, "https://")
+	if !probeEtcd(client, "https", pqAddr, 2*time.Second) {
+		t.Fatal("EtcdTLS probe MUST succeed against PQ X25519MLKEM768 server")
+	}
+	if negotiatedCurve != tls.X25519MLKEM768 {
+		t.Fatalf("negotiated curve = %v, want X25519MLKEM768", negotiatedCurve)
 	}
 }

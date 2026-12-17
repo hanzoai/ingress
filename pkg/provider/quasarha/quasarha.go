@@ -2,6 +2,7 @@ package quasarha
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,17 +16,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	ptypes "github.com/hanzoai/ingress-parser/types"
+	"github.com/rs/zerolog/log"
 	"hanzo.ai/ha"
 	haingress "hanzo.ai/ha/ingress"
 	hakine "hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 	haquasar "hanzo.ai/ha/quasarha"
 	"hanzo.ai/ha/topology"
-	ptypes "github.com/hanzoai/ingress-parser/types"
-	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/safe"
 	"hanzo.ai/ingress/pkg/tcp"
+	ingresstls "hanzo.ai/ingress/pkg/tls"
+	"hanzo.ai/ingress/pkg/types"
+	zaptransport "zap-proto.io/go/transport"
 )
 
 const (
@@ -99,22 +103,26 @@ type ListenerSpec struct {
 	TargetPort int
 	Domain     haquasar.Domain
 	Probe      string
+	BackendPQ  bool
 }
 
 // DefaultHAListeners returns the canonical HA Proxy listener table
 // absorbed by Hanzo Ingress:
-//   - :5435 PG RW            (pinned writer, /hanzo/ha/pg/writer, DomainDataSQL)
-//   - :9655 PG ZAP           (pinned writer, shares /hanzo/ha/pg/writer with ZAP port mapping, DomainDataSQL)
-//   - :5436 PG RO            (healthy pool, local-first 10:1)
-//   - :6381 KV               (pinned writer, /hanzo/ha/kv/master, DomainDataKV)
-//   - :8125 Datastore HTTP   (pinned writer, /hanzo/ha/datastore/writer, DomainDataDatastore)
-//   - :9015 Datastore Native (pinned writer, /hanzo/ha/datastore/writer, targetPort 9010, DomainDataDatastore)
-//   - :8126 Datastore RO     (healthy pool, HTTP /ping)
-//   - :8097 Base             (pinned writer, /hanzo/ha/base/writer, DomainDataBase; :8095/:8096 reserved for hanzo-status)
-//   - :9005 S3               (healthy pool, S3 master quorum probe on :9333/cluster/status)
-//   - :8085 AI Enso          (healthy pool, HTTP)
-//   - :8086 AI Zen           (healthy pool, HTTP)
-//   - :8087 AI Kai           (healthy pool, HTTP)
+//   - :5435  PG RW            (pinned writer, /hanzo/ha/pg/writer, DomainDataSQL)
+//   - :9655  PG ZAP           (pinned writer, /hanzo/ha/pg/writer -> :9651, PQ TLS 1.3, DomainDataSQL)
+//   - :5436  PG RO            (healthy pool, local-first 10:1)
+//   - :6381  KV               (pinned writer, /hanzo/ha/kv/master, DomainDataKV)
+//   - :9656  KV ZAP           (pinned writer, /hanzo/ha/kv/master -> :9653, PQ TLS 1.3, DomainDataKV)
+//   - :8125  Datastore HTTP   (pinned writer, /hanzo/ha/datastore/writer, DomainDataDatastore)
+//   - :9015  Datastore Native (pinned writer, /hanzo/ha/datastore/writer, targetPort 9010, DomainDataDatastore)
+//   - :9997  Datastore ZAP    (pinned writer, /hanzo/ha/datastore/writer -> :9996, PQ TLS 1.3, DomainDataDatastore)
+//   - :8126  Datastore RO     (healthy pool, HTTP /ping)
+//   - :8097  Base             (pinned writer, /hanzo/ha/base/writer, DomainDataBase; :8095/:8096 reserved for hanzo-status)
+//   - :9005  S3               (healthy pool, S3 master quorum probe on :9333/cluster/status)
+//   - :18902 S3 ZAP           (pinned writer, /hanzo/ha/s3/filer -> :18901, PQ TLS 1.3, DomainDataS3)
+//   - :8085  AI Enso          (healthy pool, HTTP)
+//   - :8086  AI Zen           (healthy pool, HTTP)
+//   - :8087  AI Kai           (healthy pool, HTTP)
 func DefaultHAListeners() []ListenerSpec {
 	return []ListenerSpec{
 		{
@@ -134,9 +142,10 @@ func DefaultHAListeners() []ListenerSpec {
 			Protocol:   haingress.ProtocolTCP,
 			Mode:       haingress.ModePinnedWriter,
 			LeaseKey:   CanonicalPGWriterLeaseKey,
-			TargetPort: 9652,
+			TargetPort: 9651,
 			Domain:     haquasar.DomainDataSQL,
 			Probe:      "tcp",
+			BackendPQ:  true,
 		},
 		{
 			Name:       "pg-ro",
@@ -155,6 +164,18 @@ func DefaultHAListeners() []ListenerSpec {
 			LeaseKey:   CanonicalKVMasterLeaseKey,
 			Domain:     haquasar.DomainDataKV,
 			Probe:      "kv",
+		},
+		{
+			Name:       "kv-zap",
+			EntryPoint: "kv-zap",
+			Address:    ":9656",
+			Protocol:   haingress.ProtocolTCP,
+			Mode:       haingress.ModePinnedWriter,
+			LeaseKey:   CanonicalKVMasterLeaseKey,
+			TargetPort: 9653,
+			Domain:     haquasar.DomainDataKV,
+			Probe:      "tcp",
+			BackendPQ:  true,
 		},
 		{
 			Name:       "datastore-http",
@@ -176,6 +197,18 @@ func DefaultHAListeners() []ListenerSpec {
 			TargetPort: 9010,
 			Domain:     haquasar.DomainDataDatastore,
 			Probe:      "tcp",
+		},
+		{
+			Name:       "datastore-zap",
+			EntryPoint: "datastore-zap",
+			Address:    ":9997",
+			Protocol:   haingress.ProtocolTCP,
+			Mode:       haingress.ModePinnedWriter,
+			LeaseKey:   CanonicalDatastoreLeaseKey,
+			TargetPort: 9996,
+			Domain:     haquasar.DomainDataDatastore,
+			Probe:      "tcp",
+			BackendPQ:  true,
 		},
 		{
 			Name:       "datastore-ro",
@@ -202,6 +235,18 @@ func DefaultHAListeners() []ListenerSpec {
 			Protocol:   haingress.ProtocolHTTP,
 			Mode:       haingress.ModeHealthyPool,
 			Probe:      "s3-master",
+		},
+		{
+			Name:       "s3-zap",
+			EntryPoint: "s3-zap",
+			Address:    ":18902",
+			Protocol:   haingress.ProtocolTCP,
+			Mode:       haingress.ModePinnedWriter,
+			LeaseKey:   CanonicalS3FilerLeaseKey,
+			TargetPort: 18901,
+			Domain:     haquasar.DomainDataS3,
+			Probe:      "tcp",
+			BackendPQ:  true,
 		},
 		{
 			Name:       "ai-8085",
@@ -247,23 +292,36 @@ type MemberConfig struct {
 	Addr string `description:"Reachable host:port address." json:"addr,omitempty" toml:"addr,omitempty" yaml:"addr,omitempty" export:"true"`
 }
 
+// BackendTLSConfig configures upstream TLS for a QuasarHA listener's backend
+// dials. Upstream TLS always enforces strict Post-Quantum TLS 1.3
+// (X25519MLKEM768) with post-handshake curve verification.
+type BackendTLSConfig struct {
+	CAFile             string `description:"CA certificate file (or PEM) validating backend server certificates." json:"caFile,omitempty" toml:"caFile,omitempty" yaml:"caFile,omitempty" export:"true"`
+	CertFile           string `description:"Client certificate file (or PEM) for upstream mTLS." json:"certFile,omitempty" toml:"certFile,omitempty" yaml:"certFile,omitempty" export:"true"`
+	KeyFile            string `description:"Client private key file (or PEM) for upstream mTLS." json:"keyFile,omitempty" toml:"keyFile,omitempty" yaml:"keyFile,omitempty" loggable:"false"`
+	ServerName         string `description:"SNI / certificate ServerName for backend TLS verification." json:"serverName,omitempty" toml:"serverName,omitempty" yaml:"serverName,omitempty" export:"true"`
+	InsecureSkipVerify bool   `description:"Disable server certificate verification while still enforcing PQ TLS 1.3 (X25519MLKEM768)." json:"insecureSkipVerify,omitempty" toml:"insecureSkipVerify,omitempty" yaml:"insecureSkipVerify,omitempty" export:"true"`
+}
+
 // ListenerConfig declares a pinned-writer or healthy-pool listener in static
 // Hanzo Ingress configuration (replacing hanzo-ha-proxy listeners).
 type ListenerConfig struct {
-	Name        string         `description:"Route and service name (e.g. pg-rw, pg-zap, pg-ro, kv, s3, ai-8085)." json:"name,omitempty" toml:"name,omitempty" yaml:"name,omitempty" export:"true"`
-	EntryPoint  string         `description:"Hanzo Ingress entrypoint name (defaults to name)." json:"entryPoint,omitempty" toml:"entryPoint,omitempty" yaml:"entryPoint,omitempty" export:"true"`
-	Address     string         `description:"Bind address when autoEntryPoints is enabled (e.g. :5435)." json:"address,omitempty" toml:"address,omitempty" yaml:"address,omitempty" export:"true"`
-	Protocol    string         `description:"Listener protocol: tcp or http." json:"protocol,omitempty" toml:"protocol,omitempty" yaml:"protocol,omitempty" export:"true"`
-	Mode        string         `description:"Routing mode: pinned_writer or healthy_pool." json:"mode,omitempty" toml:"mode,omitempty" yaml:"mode,omitempty" export:"true"`
-	LeaseKey    string         `description:"Authoritative lease key in Kine/Quasar store (for pinned_writer)." json:"leaseKey,omitempty" toml:"leaseKey,omitempty" yaml:"leaseKey,omitempty" export:"true"`
-	TargetPort  int            `description:"Optional backend port override applied to resolved writer host (e.g. 9652 for pg-zap sharing /hanzo/ha/pg/writer)." json:"targetPort,omitempty" toml:"targetPort,omitempty" yaml:"targetPort,omitempty" export:"true"`
-	Domain      string         `description:"Expected Quasar certificate domain (e.g. data.sql, data.kv, data.s3, data.datastore, data.base, cloud, chain, ingress)." json:"domain,omitempty" toml:"domain,omitempty" yaml:"domain,omitempty" export:"true"`
-	TLSCAFile   string         `description:"CA that signed the backends (probe etcd over mutual TLS)." json:"tlsCAFile,omitempty" toml:"tlsCAFile,omitempty" yaml:"tlsCAFile,omitempty" export:"true"`
-	TLSCertFile string         `description:"Client certificate the etcd probe presents (read-only role)." json:"tlsCertFile,omitempty" toml:"tlsCertFile,omitempty" yaml:"tlsCertFile,omitempty" export:"true"`
-	TLSKeyFile  string         `description:"Private key for tlsCertFile." json:"tlsKeyFile,omitempty" toml:"tlsKeyFile,omitempty" yaml:"tlsKeyFile,omitempty" export:"true"`
-	Probe       string         `description:"Health probe type: pg, kv, http, tcp, or none." json:"probe,omitempty" toml:"probe,omitempty" yaml:"probe,omitempty" export:"true"`
-	LocalMember *MemberConfig  `description:"Optional local-first backend member (weight 10 vs 1)." json:"localMember,omitempty" toml:"localMember,omitempty" yaml:"localMember,omitempty" export:"true"`
-	Members     []MemberConfig `description:"Backend pool members (for healthy_pool)." json:"members,omitempty" toml:"members,omitempty" yaml:"members,omitempty" export:"true"`
+	Name        string            `description:"Route and service name (e.g. pg-rw, pg-zap, kv-zap, s3-zap, datastore-zap, pg-ro, kv, s3, ai-8085)." json:"name,omitempty" toml:"name,omitempty" yaml:"name,omitempty" export:"true"`
+	EntryPoint  string            `description:"Hanzo Ingress entrypoint name (defaults to name)." json:"entryPoint,omitempty" toml:"entryPoint,omitempty" yaml:"entryPoint,omitempty" export:"true"`
+	Address     string            `description:"Bind address when autoEntryPoints is enabled (e.g. :5435)." json:"address,omitempty" toml:"address,omitempty" yaml:"address,omitempty" export:"true"`
+	Protocol    string            `description:"Listener protocol: tcp or http." json:"protocol,omitempty" toml:"protocol,omitempty" yaml:"protocol,omitempty" export:"true"`
+	Mode        string            `description:"Routing mode: pinned_writer or healthy_pool." json:"mode,omitempty" toml:"mode,omitempty" yaml:"mode,omitempty" export:"true"`
+	LeaseKey    string            `description:"Authoritative lease key in Kine/Quasar store (for pinned_writer)." json:"leaseKey,omitempty" toml:"leaseKey,omitempty" yaml:"leaseKey,omitempty" export:"true"`
+	TargetPort  int               `description:"Optional backend port override applied to resolved writer host (e.g. 9651 for pg-zap sharing /hanzo/ha/pg/writer)." json:"targetPort,omitempty" toml:"targetPort,omitempty" yaml:"targetPort,omitempty" export:"true"`
+	Domain      string            `description:"Expected Quasar certificate domain (e.g. data.sql, data.kv, data.s3, data.datastore, data.base, cloud, chain, ingress)." json:"domain,omitempty" toml:"domain,omitempty" yaml:"domain,omitempty" export:"true"`
+	TLSCAFile   string            `description:"CA that signed the backends (probe etcd over mutual TLS)." json:"tlsCAFile,omitempty" toml:"tlsCAFile,omitempty" yaml:"tlsCAFile,omitempty" export:"true"`
+	TLSCertFile string            `description:"Client certificate the etcd probe presents (read-only role)." json:"tlsCertFile,omitempty" toml:"tlsCertFile,omitempty" yaml:"tlsCertFile,omitempty" export:"true"`
+	TLSKeyFile  string            `description:"Private key for tlsCertFile." json:"tlsKeyFile,omitempty" toml:"tlsKeyFile,omitempty" yaml:"tlsKeyFile,omitempty" export:"true"`
+	BackendPQ   bool              `description:"Dial upstream TCP/ZAP backends over strict Post-Quantum TLS 1.3 (X25519MLKEM768) with post-handshake curve verification." json:"backendPQ,omitempty" toml:"backendPQ,omitempty" yaml:"backendPQ,omitempty" export:"true"`
+	BackendTLS  *BackendTLSConfig `description:"Optional upstream TLS configuration for backend dialing (always pinned to strict PQ TLS 1.3 X25519MLKEM768)." json:"backendTLS,omitempty" toml:"backendTLS,omitempty" yaml:"backendTLS,omitempty" export:"true"`
+	Probe       string            `description:"Health probe type: pg, kv, http, tcp, or none." json:"probe,omitempty" toml:"probe,omitempty" yaml:"probe,omitempty" export:"true"`
+	LocalMember *MemberConfig     `description:"Optional local-first backend member (weight 10 vs 1)." json:"localMember,omitempty" toml:"localMember,omitempty" yaml:"localMember,omitempty" export:"true"`
+	Members     []MemberConfig    `description:"Backend pool members (for healthy_pool)." json:"members,omitempty" toml:"members,omitempty" yaml:"members,omitempty" export:"true"`
 }
 
 type routeState struct {
@@ -289,22 +347,26 @@ type verifiedCertEntry struct {
 type Provider struct {
 	PollInterval    ptypes.Duration  `description:"Reconciliation interval for Quasar HA leases and pools." json:"pollInterval,omitempty" toml:"pollInterval,omitempty" yaml:"pollInterval,omitempty" export:"true"`
 	KineEndpoints   []string         `description:"Hanzo Kine / etcd v3 endpoints for read-only writer lease observation." json:"kineEndpoints,omitempty" toml:"kineEndpoints,omitempty" yaml:"kineEndpoints,omitempty" export:"true"`
+	KineTLS         *types.ClientTLS `description:"Optional TLS configuration for Kine / etcd v3 endpoints (always pinned to PQ TLS 1.3 X25519MLKEM768)." json:"kineTLS,omitempty" toml:"kineTLS,omitempty" yaml:"kineTLS,omitempty" export:"true"`
+	RequirePQ       bool             `description:"Fail closed if KineEndpoints or etcd probes lack PQ TLS 1.3 (X25519MLKEM768) configuration." json:"requirePQ,omitempty" toml:"requirePQ,omitempty" yaml:"requirePQ,omitempty" export:"true"`
 	LocalNodeID     string           `description:"Local node identifier for local-first healthy pool affinity." json:"localNodeID,omitempty" toml:"localNodeID,omitempty" yaml:"localNodeID,omitempty" export:"true"`
 	QuorumProfile   string           `description:"Quasar quorum profile (cft-3-2of3, cft-5-3of5, bft-4-3of4, bft-5-4of5, bft-7-5of7-hip0125)." json:"quorumProfile,omitempty" toml:"quorumProfile,omitempty" yaml:"quorumProfile,omitempty" export:"true"`
 	Voters          []VoterConfig    `description:"Committed public keys of Quasar consensus voters (verify-only; no private keys)." json:"voters,omitempty" toml:"voters,omitempty" yaml:"voters,omitempty" export:"true"`
 	AutoEntryPoints bool             `description:"Automatically register missing static EntryPoints for configured listeners (or DefaultHAListeners)." json:"autoEntryPoints,omitempty" toml:"autoEntryPoints,omitempty" yaml:"autoEntryPoints,omitempty" export:"true"`
 	Listeners       []ListenerConfig `description:"Declarative HA listener definitions (pinned writers and healthy pools)." json:"listeners,omitempty" toml:"listeners,omitempty" yaml:"listeners,omitempty" export:"true"`
 
-	dynamic      *haingress.DynamicProvider
-	tracker      *haingress.EpochConnectionTracker
-	authority    *haquasar.Authority
-	authorities  map[haquasar.Domain]*haquasar.Authority
-	routeDomain  map[string]haquasar.Domain
-	routePort    map[string]int
-	store        lease.Store
-	fence        *ha.EpochFence
-	now          func() time.Time
-	bootstrapped bool
+	dynamic         *haingress.DynamicProvider
+	tracker         *haingress.EpochConnectionTracker
+	authority       *haquasar.Authority
+	authorities     map[haquasar.Domain]*haquasar.Authority
+	routeDomain     map[string]haquasar.Domain
+	routePort       map[string]int
+	routeBackendTLS map[string]*BackendTLSConfig
+	kineTLS         *tls.Config
+	store           lease.Store
+	fence           *ha.EpochFence
+	now             func() time.Time
+	bootstrapped    bool
 
 	mu       sync.RWMutex
 	states   map[string]routeState
@@ -321,16 +383,17 @@ type Provider struct {
 // can be installed via SetDomainAuthority.
 func New(dp *haingress.DynamicProvider, authority *haquasar.Authority) *Provider {
 	p := &Provider{
-		PollInterval: ptypes.Duration(defaultPollInterval),
-		authority:    authority,
-		authorities:  make(map[haquasar.Domain]*haquasar.Authority),
-		routeDomain:  make(map[string]haquasar.Domain),
-		routePort:    make(map[string]int),
-		fence:       ha.NewEpochFence(),
-		now:         time.Now,
-		states:      make(map[string]routeState),
-		expiries:    make(map[string]*atomic.Int64),
-		verified:    make(map[string]verifiedCertEntry),
+		PollInterval:    ptypes.Duration(defaultPollInterval),
+		authority:       authority,
+		authorities:     make(map[haquasar.Domain]*haquasar.Authority),
+		routeDomain:     make(map[string]haquasar.Domain),
+		routePort:       make(map[string]int),
+		routeBackendTLS: make(map[string]*BackendTLSConfig),
+		fence:           ha.NewEpochFence(),
+		now:             time.Now,
+		states:          make(map[string]routeState),
+		expiries:        make(map[string]*atomic.Int64),
+		verified:        make(map[string]verifiedCertEntry),
 	}
 	if dp == nil {
 		p.tracker = haingress.NewEpochConnectionTracker()
@@ -375,6 +438,46 @@ func (p *Provider) SetClock(now func() time.Time) {
 func (p *Provider) SetStore(store lease.Store) {
 	p.mu.Lock()
 	p.store = store
+	p.mu.Unlock()
+}
+
+// SetKineTLSConfig programmatically installs a TLS configuration for
+// KineEndpoints. Whenever non-nil, it is strictly pinned to TLS 1.3 +
+// X25519MLKEM768 with post-handshake curve verification.
+func (p *Provider) SetKineTLSConfig(cfg *tls.Config) {
+	p.mu.Lock()
+	if cfg != nil {
+		p.kineTLS = zaptransport.PQTLSConfig(cfg)
+	} else {
+		p.kineTLS = nil
+	}
+	p.mu.Unlock()
+}
+
+// KineTLSConfig returns a clone of the active PQ-pinned TLS configuration used
+// for KineEndpoints, or nil if no Kine TLS is configured.
+func (p *Provider) KineTLSConfig() *tls.Config {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.kineTLS == nil {
+		return nil
+	}
+	return p.kineTLS.Clone()
+}
+
+// SetListenerBackendPQ enables strict Post-Quantum TLS 1.3 (X25519MLKEM768)
+// upstream dialing for routeName, optionally with custom CA/mTLS settings.
+func (p *Provider) SetListenerBackendPQ(routeName string, cfg *BackendTLSConfig) {
+	p.mu.Lock()
+	if p.routeBackendTLS == nil {
+		p.routeBackendTLS = make(map[string]*BackendTLSConfig)
+	}
+	if cfg != nil {
+		cp := *cfg
+		p.routeBackendTLS[routeName] = &cp
+	} else {
+		p.routeBackendTLS[routeName] = &BackendTLSConfig{}
+	}
 	p.mu.Unlock()
 }
 
@@ -596,6 +699,9 @@ func (p *Provider) Init() error {
 	if p.routePort == nil {
 		p.routePort = make(map[string]int)
 	}
+	if p.routeBackendTLS == nil {
+		p.routeBackendTLS = make(map[string]*BackendTLSConfig)
+	}
 	if p.authority != nil {
 		if _, exists := p.authorities[p.authority.Domain()]; !exists {
 			p.authorities[p.authority.Domain()] = p.authority
@@ -608,7 +714,6 @@ func (p *Provider) Init() error {
 	if p.bootstrapped {
 		return nil
 	}
-	p.bootstrapped = true
 
 	// Build verify-only per-domain Quasar authorities if public voters are configured.
 	var pubVoters []haquasar.PublicVoter
@@ -639,11 +744,33 @@ func (p *Provider) Init() error {
 		}
 	}
 
+	// Resolve Kine TLS config; whenever configured, ALWAYS pin strict PQ TLS 1.3
+	// (X25519MLKEM768) with post-handshake curve verification.
+	var kineTLS *tls.Config
+	if p.kineTLS != nil {
+		kineTLS = zaptransport.PQTLSConfig(p.kineTLS)
+	} else if p.KineTLS != nil {
+		base, err := p.KineTLS.CreateTLSConfig(context.Background())
+		if err != nil {
+			return fmt.Errorf("quasarha: kine tls config: %w", err)
+		}
+		kineTLS = zaptransport.PQTLSConfig(base)
+	}
+	p.kineTLS = kineTLS
+
 	// Build read-only Kine store if KineEndpoints are provided and no store was injected.
-	if p.store == nil && len(p.KineEndpoints) > 0 {
-		p.store = hakine.NewStore(hakine.Config{
-			Endpoints: p.KineEndpoints,
-		})
+	// When RequirePQ=true without a TLS config (and no injected store), fail closed.
+	if p.store == nil {
+		if p.RequirePQ && kineTLS == nil {
+			return fmt.Errorf("quasarha: %w", hakine.ErrPQConfigRequired)
+		}
+		if len(p.KineEndpoints) > 0 {
+			p.store = hakine.NewStore(hakine.Config{
+				Endpoints: p.KineEndpoints,
+				TLSConfig: kineTLS,
+				RequirePQ: p.RequirePQ,
+			})
+		}
 	}
 
 	// Bootstrap declarative Listeners (if configured).
@@ -671,6 +798,18 @@ func (p *Provider) Init() error {
 					return fmt.Errorf("quasarha: listener %q etcd probe tls: %w", name, err)
 				}
 				probe = etcdProbe(client, "https")
+			} else if p.RequirePQ && strings.EqualFold(strings.TrimSpace(lc.Probe), "etcd") {
+				return fmt.Errorf("quasarha: listener %q etcd probe requires TLS when requirePQ=true: %w", name, hakine.ErrPQConfigRequired)
+			}
+			if lc.BackendPQ || lc.BackendTLS != nil {
+				var bt BackendTLSConfig
+				if lc.BackendTLS != nil {
+					bt = *lc.BackendTLS
+					if (bt.CertFile != "") != (bt.KeyFile != "") {
+						return fmt.Errorf("quasarha: listener %q backendTLS requires both certFile and keyFile", name)
+					}
+				}
+				p.routeBackendTLS[name] = &bt
 			}
 			mode := strings.ToLower(strings.TrimSpace(lc.Mode))
 			if mode == "" {
@@ -763,6 +902,7 @@ func (p *Provider) Init() error {
 		}
 	}
 
+	p.bootstrapped = true
 	return nil
 }
 
@@ -923,6 +1063,18 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 			}
 			cfg.TCP.Routers[route.Name] = router
 
+			p.mu.RLock()
+			bt, hasPQ := p.routeBackendTLS[route.Name]
+			p.mu.RUnlock()
+			var serversTransport string
+			if hasPQ {
+				serversTransport = route.Name + "-pq"
+				if cfg.TCP.ServersTransports == nil {
+					cfg.TCP.ServersTransports = make(map[string]*dynamic.TCPServersTransport)
+				}
+				cfg.TCP.ServersTransports[serversTransport] = buildPQServersTransport(bt)
+			}
+
 			// Preserve local-first weighting (e.g. 10:1 on :5436 pg-ro) via
 			// TCPWeightedRoundRobin when a TCP healthy pool has non-uniform weights.
 			if route.Mode == haingress.ModeHealthyPool && hasNonUniformWeights(admittedBackends) {
@@ -931,7 +1083,8 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 					childName := fmt.Sprintf("%s-member-%d", route.Name, i)
 					cfg.TCP.Services[childName] = &dynamic.TCPService{
 						LoadBalancer: &dynamic.TCPServersLoadBalancer{
-							Servers: []dynamic.TCPServer{{Address: b.Address}},
+							Servers:          []dynamic.TCPServer{{Address: b.Address, TLS: hasPQ}},
+							ServersTransport: serversTransport,
 						},
 					}
 					w := b.Weight
@@ -953,11 +1106,13 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 				for _, b := range admittedBackends {
 					servers = append(servers, dynamic.TCPServer{
 						Address: b.Address,
+						TLS:     hasPQ,
 					})
 				}
 				cfg.TCP.Services[route.Name] = &dynamic.TCPService{
 					LoadBalancer: &dynamic.TCPServersLoadBalancer{
-						Servers: servers,
+						Servers:          servers,
+						ServersTransport: serversTransport,
 					},
 				}
 			}
@@ -965,6 +1120,30 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 	}
 
 	return cfg
+}
+
+func buildPQServersTransport(bt *BackendTLSConfig) *dynamic.TCPServersTransport {
+	tlsCfg := &dynamic.TLSClientConfig{
+		RequirePQ: true,
+	}
+	if bt != nil {
+		tlsCfg.ServerName = bt.ServerName
+		tlsCfg.InsecureSkipVerify = bt.InsecureSkipVerify
+		if bt.CAFile != "" {
+			tlsCfg.RootCAs = []types.FileOrContent{types.FileOrContent(bt.CAFile)}
+		}
+		if bt.CertFile != "" && bt.KeyFile != "" {
+			tlsCfg.Certificates = ingresstls.Certificates{{
+				CertFile: types.FileOrContent(bt.CertFile),
+				KeyFile:  types.FileOrContent(bt.KeyFile),
+			}}
+		}
+	}
+	st := &dynamic.TCPServersTransport{
+		TLS: tlsCfg,
+	}
+	st.SetDefaults()
+	return st
 }
 
 func hasNonUniformWeights(backends []haingress.Backend) bool {
