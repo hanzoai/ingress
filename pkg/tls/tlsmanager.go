@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,12 +39,12 @@ var DefaultTLSOptions = Options{
 	CurvePreferences: []string{"X25519MLKEM768", "SecP384r1MLKEM1024", "X25519", "CurveP384"},
 }
 
-// StrictPQTLSOptions configures strict post-quantum-only TLS 1.3 for internal mTLS.
+// StrictPQTLSOptions specifies the edge KEMs. Authentication is enforced by the pq-edge policy.
 var StrictPQTLSOptions = Options{
 	ALPNProtocols:    []string{"h2", "http/1.1"},
 	MinVersion:       "VersionTLS13",
 	CipherSuites:     getCipherSuites(),
-	CurvePreferences: []string{"X25519MLKEM768", "SecP384r1MLKEM1024"},
+	CurvePreferences: []string{"X25519MLKEM768", "MLKEM1024"},
 }
 
 func getCipherSuites() []string {
@@ -300,6 +301,13 @@ func (m *Manager) Get(storeName, configName string) (*tls.Config, error) {
 		return store.GetDefaultCertificate(), nil
 	}
 
+	// Apply the deployment policy after selecting the SNI callback so it
+	// also covers default stores, reloads and ACME challenge certificates.
+	if policy, enabled := os.LookupEnv("INGRESS_TLS_POLICY"); enabled {
+		if policyErr := applyEdgePolicy(tlsConfig, policy); policyErr != nil {
+			return nil, policyErr
+		}
+	}
 	return tlsConfig, err
 }
 
@@ -509,18 +517,20 @@ func buildTLSConfig(tlsOption Options) (*tls.Config, error) {
 		}
 	}
 
-	// Set the list of CurvePreferences/CurveIDs if set in the config
-	if tlsOption.CurvePreferences != nil {
-		conf.CurvePreferences = make([]tls.CurveID, 0)
-		// if our list of CurvePreferences/CurveIDs is defined in the config, we can re-initialize the list as empty
-		for _, curve := range tlsOption.CurvePreferences {
-			if curveID, exists := CurveIDs[curve]; exists {
-				conf.CurvePreferences = append(conf.CurvePreferences, curveID)
-			} else {
-				// CurveID listed in the toml does not exist in our listed
-				return nil, fmt.Errorf("invalid CurveID in curvePreferences: %s", curve)
-			}
+	// Empty lists must never restore Go's built-in P-256 group choices.
+	curves := tlsOption.CurvePreferences
+	if len(curves) == 0 {
+		curves = DefaultTLSOptions.CurvePreferences
+	}
+	if len(curves) == 0 {
+		return nil, errors.New("empty ingress TLS group policy")
+	}
+	for _, curve := range curves {
+		id, ok := CurveIDs[curve]
+		if !ok || id == tls.CurveP256 || id == tls.SecP256r1MLKEM768 {
+			return nil, fmt.Errorf("invalid CurveID in curvePreferences: %s", curve)
 		}
+		conf.CurvePreferences = append(conf.CurvePreferences, id)
 	}
 
 	return conf, nil
