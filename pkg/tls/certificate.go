@@ -33,16 +33,22 @@ var (
 	// Available CurveIDs defined at https://godoc.org/crypto/tls#CurveID,
 	// also allowing rfc names defined at https://tools.ietf.org/html/rfc8446#section-4.2.7
 	CurveIDs = map[string]tls.CurveID{
-		`secp256r1`:      tls.CurveP256,
-		`CurveP256`:      tls.CurveP256,
-		`secp384r1`:      tls.CurveP384,
-		`CurveP384`:      tls.CurveP384,
-		`secp521r1`:      tls.CurveP521,
-		`CurveP521`:      tls.CurveP521,
-		`x25519`:         tls.X25519,
-		`X25519`:         tls.X25519,
-		`x25519mlkem768`: tls.X25519MLKEM768,
-		`X25519MLKEM768`: tls.X25519MLKEM768,
+		`secp256r1`:          tls.CurveP256,
+		`CurveP256`:          tls.CurveP256,
+		`secp384r1`:          tls.CurveP384,
+		`CurveP384`:          tls.CurveP384,
+		`secp521r1`:          tls.CurveP521,
+		`CurveP521`:          tls.CurveP521,
+		`x25519`:             tls.X25519,
+		`X25519`:             tls.X25519,
+		`x25519mlkem768`:     tls.X25519MLKEM768,
+		`X25519MLKEM768`:     tls.X25519MLKEM768,
+		`secp256r1mlkem768`:  tls.SecP256r1MLKEM768,
+		`SecP256r1MLKEM768`:  tls.SecP256r1MLKEM768,
+		`secp384r1mlkem1024`: tls.SecP384r1MLKEM1024,
+		`SecP384r1MLKEM1024`: tls.SecP384r1MLKEM1024,
+		`mlkem1024`:          tls.MLKEM1024,
+		`MLKEM1024`:          tls.MLKEM1024,
 	}
 )
 

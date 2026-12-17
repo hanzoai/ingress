@@ -440,10 +440,11 @@ func TestManager_Get_DefaultValues(t *testing.T) {
 	assert.False(t, config.SessionTicketsDisabled)
 	assert.Equal(t, []tls.CurveID{
 		tls.X25519MLKEM768,
+		tls.SecP384r1MLKEM1024,
 		tls.X25519,
-		tls.CurveP256,
 		tls.CurveP384,
 	}, config.CurvePreferences)
+	assert.NotContains(t, config.CurvePreferences, tls.CurveP256)
 	assert.Equal(t, []uint16{
 		tls.TLS_AES_128_GCM_SHA256,
 		tls.TLS_AES_256_GCM_SHA384,
@@ -459,4 +460,94 @@ func TestManager_Get_DefaultValues(t *testing.T) {
 		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
 	}, config.CipherSuites)
+}
+
+func TestDefaultAndPQCurvePreferences(t *testing.T) {
+	require.NotEmpty(t, DefaultTLSOptions.CurvePreferences)
+	assert.Equal(t, "X25519MLKEM768", DefaultTLSOptions.CurvePreferences[0])
+	assert.Equal(t, "SecP384r1MLKEM1024", DefaultTLSOptions.CurvePreferences[1])
+	assert.NotContains(t, DefaultTLSOptions.CurvePreferences, "CurveP256")
+	assert.NotContains(t, DefaultTLSOptions.CurvePreferences, "secp256r1")
+
+	strictCfg, err := buildTLSConfig(StrictPQTLSOptions)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(tls.VersionTLS13), strictCfg.MinVersion)
+	assert.Equal(t, []tls.CurveID{
+		tls.X25519MLKEM768,
+		tls.SecP384r1MLKEM1024,
+	}, strictCfg.CurvePreferences)
+
+	pqCfg, err := buildTLSConfig(Options{
+		MinVersion: "VersionTLS13",
+		CurvePreferences: []string{
+			"X25519MLKEM768",
+			"SecP256r1MLKEM768",
+			"SecP384r1MLKEM1024",
+			"MLKEM1024",
+			"x25519mlkem768",
+			"secp256r1mlkem768",
+			"secp384r1mlkem1024",
+			"mlkem1024",
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []tls.CurveID{
+		tls.X25519MLKEM768,
+		tls.SecP256r1MLKEM768,
+		tls.SecP384r1MLKEM1024,
+		tls.MLKEM1024,
+		tls.X25519MLKEM768,
+		tls.SecP256r1MLKEM768,
+		tls.SecP384r1MLKEM1024,
+		tls.MLKEM1024,
+	}, pqCfg.CurvePreferences)
+
+	// Verify live loopback TLS 1.3 handshake negotiates X25519MLKEM768 and rejects P-256-only clients.
+	mgr := NewManager(nil)
+	mgr.UpdateConfigs(t.Context(), nil, map[string]Options{
+		DefaultTLSConfigName: DefaultTLSOptions,
+	}, []*CertAndStores{{
+		Certificate: Certificate{
+			CertFile: localhostCert,
+			KeyFile:  localhostKey,
+		},
+	}})
+
+	serverTLS, err := mgr.Get(DefaultTLSStoreName, DefaultTLSConfigName)
+	require.NoError(t, err)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = serverTLS
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	pqClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				MinVersion:         tls.VersionTLS13,
+				CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768},
+			},
+		},
+	}
+	resp, err := pqClient.Get(srv.URL)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	require.NotNil(t, resp.TLS)
+	assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
+	assert.Equal(t, tls.X25519MLKEM768, resp.TLS.CurveID)
+
+	p256Client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				MinVersion:         tls.VersionTLS13,
+				CurvePreferences:   []tls.CurveID{tls.CurveP256},
+			},
+		},
+	}
+	_, err = p256Client.Get(srv.URL)
+	require.Error(t, err, "default ingress TLS config must reject P-256-only clients")
 }
