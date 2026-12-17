@@ -859,3 +859,63 @@ func (s *fakeSpiffeSource) GetX509BundleForTrustDomain(trustDomain spiffeid.Trus
 func (s *fakeSpiffeSource) GetX509SVID() (*x509svid.SVID, error) {
 	return s.svid, nil
 }
+
+func TestTLSRequirePQ_SucceedsOnX25519MLKEM768AndRejectsClassical(t *testing.T) {
+	cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
+	require.NoError(t, err)
+
+	// 1. PQ TLS 1.3 server (X25519MLKEM768).
+	pqRaw, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	pqLn := tls.NewListener(pqRaw, &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	})
+	defer pqLn.Close()
+	go fakeServer(t, pqLn)
+
+	// 2. Classical-only TLS 1.3 server (X25519).
+	classicalRaw, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	classicalLn := tls.NewListener(classicalRaw, &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519},
+	})
+	defer classicalLn.Close()
+	go fakeServer(t, classicalLn)
+
+	dm := NewDialerManager(nil)
+	dm.Update(map[string]*dynamic.TCPServersTransport{
+		"pq": {
+			TLS: &dynamic.TLSClientConfig{
+				ServerName: "example.com",
+				RootCAs:    []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+				RequirePQ:  true,
+			},
+		},
+	})
+	dialer, err := dm.Build(&dynamic.TCPServersLoadBalancer{ServersTransport: "pq"}, true)
+	require.NoError(t, err)
+
+	// PQ server succeeds with X25519MLKEM768.
+	conn, err := dialer.Dial("tcp", pqRaw.Addr().String(), nil)
+	require.NoError(t, err)
+	tc := conn.(*tls.Conn)
+	assert.Equal(t, uint16(tls.VersionTLS13), tc.ConnectionState().Version)
+	assert.Equal(t, tls.X25519MLKEM768, tc.ConnectionState().CurveID)
+	_, err = conn.Write([]byte("ping\n"))
+	require.NoError(t, err)
+	require.NoError(t, tc.CloseWrite())
+	var buf bytes.Buffer
+	n, err := io.Copy(&buf, conn)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), n)
+	assert.Equal(t, "PONG", buf.String())
+	_ = conn.Close()
+
+	// Classical-only X25519 server MUST be rejected fail-closed.
+	_, err = dialer.Dial("tcp", classicalRaw.Addr().String(), nil)
+	require.Error(t, err)
+}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
+	zaptransport "zap-proto.io/go/transport"
 )
 
 const (
@@ -46,6 +47,8 @@ func ProbeEtcd(addr string, timeout time.Duration) bool {
 
 // EtcdTLS builds the client side of the probe for a quorum port that requires
 // mutual TLS. The certificate it presents should carry the read-only role.
+// TLS is strictly pinned to TLS 1.3 + X25519MLKEM768 with post-handshake curve
+// verification.
 func EtcdTLS(caFile, certFile, keyFile string) (*http.Client, error) {
 	ca, err := os.ReadFile(caFile)
 	if err != nil {
@@ -59,11 +62,10 @@ func EtcdTLS(caFile, certFile, keyFile string) (*http.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &http.Client{Transport: &http2.Transport{TLSClientConfig: &tls.Config{
-		MinVersion:   tls.VersionTLS13,
+	return &http.Client{Transport: &http2.Transport{TLSClientConfig: zaptransport.PQTLSConfig(&tls.Config{
 		RootCAs:      roots,
 		Certificates: []tls.Certificate{pair},
-	}}}, nil
+	})}}, nil
 }
 
 func probeEtcd(client *http.Client, scheme, addr string, timeout time.Duration) bool {
