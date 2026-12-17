@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -58,6 +59,7 @@ const zapMaxBodyEnv = "INGRESS_ZAP_MAX_BODY_BYTES"
 
 const (
 	zapRequirePQEnv     = "INGRESS_ZAP_REQUIRE_PQ"
+	zapPurePQEnv        = "INGRESS_ZAP_PURE_PQ"
 	zapTLSCAEnv         = "INGRESS_ZAP_TLS_CA"
 	zapTLSCertEnv       = "INGRESS_ZAP_TLS_CERT"
 	zapTLSKeyEnv        = "INGRESS_ZAP_TLS_KEY"
@@ -86,12 +88,13 @@ type zapBackendRoundTripper struct {
 	next       http.RoundTripper
 	allowlist  map[string]struct{}
 	pqAllow    map[string]struct{} // host:port entries marked zap+pq:// or zap+tls://
-	requirePQ  bool                // enforce strict PQ TLS 1.3 (X25519MLKEM768) for all ZAP backends
+	requirePQ  bool                // enforce strict PQ TLS 1.3 (MLKEM1024 / X25519MLKEM768) for all ZAP backends
+	purePQ     bool                // enforce 100% Pure-PQ TLS 1.3 (MLKEM1024 + ML-DSA certs only) for all ZAP backends
 	tlsConfig  *tls.Config         // optional TLS config; whenever non-nil, PQ TLS 1.3 is enforced
 	initErr    error               // fail-closed error if TLS config parsing failed
 	maxBody    int64
 	transports sync.Map // host:port -> *zaphttp.Transport (plaintext)
-	pqClients  sync.Map // host:port -> *pqZapTransport (strict PQ TLS 1.3)
+	pqClients  sync.Map // host:port -> *pqZapTransport (strict PQ / Pure-PQ TLS 1.3)
 }
 
 // newZapBackendRoundTripper wraps next. If the env var is empty, it
@@ -117,8 +120,9 @@ func newZapBackendRoundTripper(next http.RoundTripper) http.RoundTripper {
 		return next
 	}
 
-	requirePQ := parseEnvBool(os.Getenv(zapRequirePQEnv))
-	tlsCfg, initErr := loadZapTLSConfigFromEnv()
+	purePQ := parseEnvBool(os.Getenv(zapPurePQEnv))
+	requirePQ := parseEnvBool(os.Getenv(zapRequirePQEnv)) || purePQ
+	tlsCfg, initErr := loadZapTLSConfigFromEnv(purePQ)
 	if initErr != nil {
 		log.Error().Err(initErr).Msg("[ZAP-BACKEND] failed to load PQ TLS config (failing closed)")
 	}
@@ -131,6 +135,7 @@ func newZapBackendRoundTripper(next http.RoundTripper) http.RoundTripper {
 		allowlist: allow,
 		pqAllow:   pqAllow,
 		requirePQ: requirePQ,
+		purePQ:    purePQ,
 		tlsConfig: tlsCfg,
 		initErr:   initErr,
 		maxBody:   parseMaxBody(os.Getenv(zapMaxBodyEnv)),
@@ -166,7 +171,29 @@ func parseZapBackendEntry(raw string) (addr string, isPQ bool) {
 	}
 }
 
-func loadZapTLSConfigFromEnv() (*tls.Config, error) {
+func validateZapPurePQCerts(cfg *tls.Config) error {
+	if cfg == nil {
+		return nil
+	}
+	for ci, cert := range cfg.Certificates {
+		if len(cert.Certificate) == 0 {
+			return fmt.Errorf("%w: zap-backend certificate[%d] has empty chain", zaptransport.ErrPurePQRequired, ci)
+		}
+		for i, der := range cert.Certificate {
+			parsed, err := x509.ParseCertificate(der)
+			if err != nil {
+				return fmt.Errorf("%w: zap-backend parse certificate[%d][%d]: %v", zaptransport.ErrPurePQRequired, ci, i, err)
+			}
+			if !zaptransport.IsPQCert(parsed) {
+				return fmt.Errorf("%w: zap-backend certificate[%d][%d] uses %v/%v, want FIPS 204 ML-DSA",
+					zaptransport.ErrPurePQRequired, ci, i, parsed.PublicKeyAlgorithm, parsed.SignatureAlgorithm)
+			}
+		}
+	}
+	return nil
+}
+
+func loadZapTLSConfigFromEnv(purePQ bool) (*tls.Config, error) {
 	ca := strings.TrimSpace(os.Getenv(zapTLSCAEnv))
 	cert := strings.TrimSpace(os.Getenv(zapTLSCertEnv))
 	key := strings.TrimSpace(os.Getenv(zapTLSKeyEnv))
@@ -191,6 +218,12 @@ func loadZapTLSConfigFromEnv() (*tls.Config, error) {
 		base = &tls.Config{}
 	}
 	base.ServerName = serverName
+	if purePQ {
+		if err := validateZapPurePQCerts(base); err != nil {
+			return nil, err
+		}
+		return zaptransport.PurePQTLSConfig(base), nil
+	}
 	return zaptransport.PQTLSConfig(base), nil
 }
 
@@ -276,7 +309,7 @@ func (z *zapBackendRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 }
 
 func (z *zapBackendRoundTripper) usePQForExact(addr string) bool {
-	if z.requirePQ || z.tlsConfig != nil {
+	if z.requirePQ || z.purePQ || z.tlsConfig != nil {
 		return true
 	}
 	_, ok := z.pqAllow[addr]
@@ -284,7 +317,7 @@ func (z *zapBackendRoundTripper) usePQForExact(addr string) bool {
 }
 
 func (z *zapBackendRoundTripper) usePQForPort(addr string) bool {
-	if z.requirePQ || z.tlsConfig != nil {
+	if z.requirePQ || z.purePQ || z.tlsConfig != nil {
 		return true
 	}
 	_, port, ok := splitHostPort(addr)
@@ -340,13 +373,13 @@ func (z *zapBackendRoundTripper) transportFor(addr string) *zaphttp.Transport {
 	return actual.(*zaphttp.Transport)
 }
 
-// pqTransportFor returns a per-addr strict PQ TLS 1.3 (X25519MLKEM768) ZAP-HTTP
+// pqTransportFor returns a per-addr strict PQ (or Pure-PQ) TLS 1.3 ZAP-HTTP
 // transport, lazily created.
 func (z *zapBackendRoundTripper) pqTransportFor(addr string) *pqZapTransport {
 	if v, ok := z.pqClients.Load(addr); ok {
 		return v.(*pqZapTransport)
 	}
-	t := newPQZapTransport(addr, z.tlsConfig)
+	t := newPQZapTransport(addr, z.tlsConfig, z.purePQ)
 	actual, _ := z.pqClients.LoadOrStore(addr, t)
 	return actual.(*pqZapTransport)
 }
@@ -381,11 +414,14 @@ type pqPooledConn struct {
 }
 
 // pqZapTransport speaks length-prefixed zap-proto.io/http frames over strict
-// Post-Quantum TLS 1.3 (X25519MLKEM768), failing closed against classical-only
-// peers via zaptransport.PQTLSConfig and post-handshake VerifyPQTLSState.
+// Post-Quantum TLS 1.3 (MLKEM1024 / X25519MLKEM768, or 100% Pure-PQ MLKEM1024
+// + ML-DSA when purePQ is true), failing closed against classical-only peers
+// via zaptransport.PQTLSConfig / PurePQTLSConfig and post-handshake
+// VerifyPQTLSState / VerifyPurePQTLSState.
 type pqZapTransport struct {
 	addr         string
 	tlsConfig    *tls.Config
+	purePQ       bool
 	dialTimeout  time.Duration
 	readTimeout  time.Duration
 	writeTimeout time.Duration
@@ -395,10 +431,17 @@ type pqZapTransport struct {
 	idle []*pqPooledConn
 }
 
-func newPQZapTransport(addr string, base *tls.Config) *pqZapTransport {
+func newPQZapTransport(addr string, base *tls.Config, purePQ bool) *pqZapTransport {
+	var cfg *tls.Config
+	if purePQ {
+		cfg = zaptransport.PurePQTLSConfig(base)
+	} else {
+		cfg = zaptransport.PQTLSConfig(base)
+	}
 	return &pqZapTransport{
 		addr:         addr,
-		tlsConfig:    zaptransport.PQTLSConfig(base),
+		tlsConfig:    cfg,
+		purePQ:       purePQ,
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
 		writeTimeout: defaultZapWriteTimeout,
@@ -416,7 +459,12 @@ func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error)
 	}
 	t.mu.Unlock()
 
-	cfg := zaptransport.PQTLSConfig(t.tlsConfig)
+	var cfg *tls.Config
+	if t.purePQ {
+		cfg = zaptransport.PurePQTLSConfig(t.tlsConfig)
+	} else {
+		cfg = zaptransport.PQTLSConfig(t.tlsConfig)
+	}
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
 		if host, _, err := net.SplitHostPort(t.addr); err == nil && host != "" {
 			cfg.ServerName = host
@@ -441,9 +489,16 @@ func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error)
 		return nil, err
 	}
 	st := tc.ConnectionState()
-	if err := zaptransport.VerifyPQTLSState(&st); err != nil {
-		_ = tc.Close()
-		return nil, err
+	if t.purePQ {
+		if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
+			_ = tc.Close()
+			return nil, err
+		}
+	} else {
+		if err := zaptransport.VerifyPQTLSState(&st); err != nil {
+			_ = tc.Close()
+			return nil, err
+		}
 	}
 	return &pqPooledConn{
 		c:  tc,

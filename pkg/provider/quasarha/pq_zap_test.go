@@ -2,10 +2,15 @@ package quasarha
 
 import (
 	"context"
+	"crypto/mldsa"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -22,6 +27,7 @@ import (
 	"hanzo.ai/ha/lease"
 	haquasar "hanzo.ai/ha/quasarha"
 	"hanzo.ai/ha/topology"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/tcp"
 	"hanzo.ai/ingress/pkg/types"
 	zaptransport "zap-proto.io/go/transport"
@@ -89,12 +95,16 @@ func TestProvider_KineTLSPinsPQAndFailsClosedWithoutTLS(t *testing.T) {
 	cfg := pTLS.KineTLSConfig()
 	require.NotNil(t, cfg)
 	assert.Equal(t, uint16(tls.VersionTLS13), cfg.MinVersion)
-	assert.Equal(t, []tls.CurveID{tls.X25519MLKEM768}, cfg.CurvePreferences)
+	assert.Equal(t, []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}, cfg.CurvePreferences)
 	assert.NotNil(t, cfg.VerifyConnection)
 	// VerifyConnection MUST reject a classical-only connection state.
 	assert.Error(t, cfg.VerifyConnection(tls.ConnectionState{
 		Version: tls.VersionTLS13,
 		CurveID: tls.X25519,
+	}))
+	assert.NoError(t, cfg.VerifyConnection(tls.ConnectionState{
+		Version: tls.VersionTLS13,
+		CurveID: tls.MLKEM1024,
 	}))
 	assert.NoError(t, cfg.VerifyConnection(tls.ConnectionState{
 		Version: tls.VersionTLS13,
@@ -114,7 +124,7 @@ func TestProvider_KineTLSPinsPQAndFailsClosedWithoutTLS(t *testing.T) {
 	progCfg := pProg.KineTLSConfig()
 	require.NotNil(t, progCfg)
 	assert.Equal(t, uint16(tls.VersionTLS13), progCfg.MinVersion)
-	assert.Equal(t, []tls.CurveID{tls.X25519MLKEM768}, progCfg.CurvePreferences)
+	assert.Equal(t, []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}, progCfg.CurvePreferences)
 
 	// 6. Backward compatibility: existing live config without RequirePQ / KineTLS still works.
 	pCompat := &Provider{
@@ -406,8 +416,9 @@ func TestQuasarHA_AllFourDataPlanes_PQUpstreamDialAndClassicalRejection(t *testi
 			_ = client.Close()
 			<-accepted
 
-			assert.Equal(t, uint32(tls.X25519MLKEM768), pl.lastCurve.Load(),
-				"data plane %s (%s) must negotiate X25519MLKEM768", pl.domain, pl.name)
+			gotCurve := tls.CurveID(pl.lastCurve.Load())
+			assert.Contains(t, []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}, gotCurve,
+				"data plane %s (%s) must negotiate a PQ curve (MLKEM1024 or X25519MLKEM768)", pl.domain, pl.name)
 		}()
 	}
 	wg.Wait()
@@ -421,4 +432,247 @@ func TestQuasarHA_AllFourDataPlanes_PQUpstreamDialAndClassicalRejection(t *testi
 			"data plane %s must fail closed on quorum loss", pl.domain)
 		assert.True(t, lostCfg.TCP.Middlewares[pl.name+"-fence"].EpochFence.FencedClosed)
 	}
+}
+
+type mldsaPKI struct {
+	cert   *x509.Certificate
+	key    *mldsa.PrivateKey
+	pem    []byte
+	caFile string
+	pool   *x509.CertPool
+}
+
+func newMLDSA65CA(t *testing.T, dir string) mldsaPKI {
+	t.Helper()
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	tpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "quasarha-pure-pq-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, key.Public(), key)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	caFile := filepath.Join(dir, "mldsa-ca.pem")
+	require.NoError(t, os.WriteFile(caFile, caPEM, 0o600))
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return mldsaPKI{cert: cert, key: key, pem: caPEM, caFile: caFile, pool: pool}
+}
+
+func (ca mldsaPKI) leaf(t *testing.T, dir, name string) (certFile, keyFile string, pair tls.Certificate) {
+	t.Helper()
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	tpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: name},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, ca.cert, key.Public(), ca.key)
+	require.NoError(t, err)
+	kb, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	certFile = filepath.Join(dir, name+".crt")
+	keyFile = filepath.Join(dir, name+".key")
+	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kb}), 0o600))
+	pair, err = tls.LoadX509KeyPair(certFile, keyFile)
+	require.NoError(t, err)
+	return certFile, keyFile, pair
+}
+
+func TestQuasarHA_PurePQ_MLKEM1024_MLDSA65_SucceedsAndRejectsP256AndHybrid(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	pqCA := newMLDSA65CA(t, dir)
+	_, _, pqSrvPair := pqCA.leaf(t, dir, "purepq-backend")
+	pqCliCertFile, pqCliKeyFile, _ := pqCA.leaf(t, dir, "purepq-client")
+
+	p256CA := newCA(t)
+	p256CAFile := filepath.Join(dir, "p256-ca.pem")
+	require.NoError(t, os.WriteFile(p256CAFile, p256CA.pem, 0o600))
+	p256SrvCert, p256SrvKey := p256CA.leaf(t, dir, "p256-backend")
+	p256SrvPair, err := tls.LoadX509KeyPair(p256SrvCert, p256SrvKey)
+	require.NoError(t, err)
+	p256CliCert, p256CliKey := p256CA.leaf(t, dir, "p256-client")
+
+	// 1. Provider.PurePQ=true fails closed when KineTLS is missing.
+	pFailMissing := &Provider{
+		KineEndpoints: []string{"https://127.0.0.1:2379"},
+		PurePQ:        true,
+	}
+	err = pFailMissing.Init()
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, hakine.ErrPQConfigRequired))
+
+	// 2. Provider.PurePQ=true fails closed when KineTLS presents a P-256 cert.
+	pFailP256 := &Provider{
+		KineEndpoints: []string{"https://127.0.0.1:2379"},
+		KineTLS: &types.ClientTLS{
+			CA:   p256CAFile,
+			Cert: p256CliCert,
+			Key:  p256CliKey,
+		},
+		PurePQ: true,
+	}
+	err = pFailP256.Init()
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, zaptransport.ErrPurePQRequired))
+
+	// 3. Provider.PurePQ=true with ML-DSA-65 cert pins exclusively MLKEM1024.
+	pPureKine := &Provider{
+		KineEndpoints: []string{"https://127.0.0.1:2379"},
+		KineTLS: &types.ClientTLS{
+			CA:   pqCA.caFile,
+			Cert: pqCliCertFile,
+			Key:  pqCliKeyFile,
+		},
+		PurePQ: true,
+	}
+	require.NoError(t, pPureKine.Init())
+	kCfg := pPureKine.KineTLSConfig()
+	require.NotNil(t, kCfg)
+	assert.Equal(t, uint16(tls.VersionTLS13), kCfg.MinVersion)
+	assert.Equal(t, []tls.CurveID{tls.MLKEM1024}, kCfg.CurvePreferences)
+
+	// 4. Start four backends:
+	//    a) Pure-PQ (MLKEM1024 + ML-DSA-65)
+	//    b) P-256 cert with MLKEM1024 KEM
+	//    c) P-256 KEM with ML-DSA-65 cert
+	//    d) X25519MLKEM768 hybrid KEM with ML-DSA-65 cert
+	purePQServerTLS := zaptransport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{pqSrvPair},
+		ClientCAs:    pqCA.pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	pureAddr, purePort, pureCurve, stopPure := startTaggedTLSBackend(t, "s3-purepq", purePQServerTLS)
+	defer stopPure()
+
+	p256CertAddr, _, _, stopP256Cert := startTaggedTLSBackend(t, "p256-cert", &tls.Config{
+		Certificates:     []tls.Certificate{p256SrvPair},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+	})
+	defer stopP256Cert()
+
+	p256KEMAddr, _, _, stopP256KEM := startTaggedTLSBackend(t, "p256-kem", &tls.Config{
+		Certificates:     []tls.Certificate{pqSrvPair},
+		ClientCAs:        pqCA.pool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.CurveP256},
+	})
+	defer stopP256KEM()
+
+	hybridAddr, _, _, stopHybrid := startTaggedTLSBackend(t, "hybrid", &tls.Config{
+		Certificates:     []tls.Certificate{pqSrvPair},
+		ClientCAs:        pqCA.pool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	})
+	defer stopHybrid()
+
+	// Build single-plane QuasarHA provider with ListenerConfig.BackendPurePQ=true.
+	store := lease.NewMemoryStore("s1")
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	wl := lease.WriterLease{
+		Key:       CanonicalS3FilerLeaseKey,
+		Node:      "s3-1",
+		Addr:      "127.0.0.1:9000",
+		Epoch:     1,
+		TTLSec:    15,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(15 * time.Second),
+	}
+	ok, _, err := store.Create(ctx, CanonicalS3FilerLeaseKey, wl)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	prv := &Provider{
+		Listeners: []ListenerConfig{
+			{
+				Name:          "s3-zap",
+				Protocol:      "tcp",
+				Mode:          "pinned_writer",
+				LeaseKey:      CanonicalS3FilerLeaseKey,
+				TargetPort:    purePort,
+				Probe:         "tcp",
+				BackendPurePQ: true,
+				BackendTLS: &BackendTLSConfig{
+					CAFile:   pqCA.caFile,
+					CertFile: pqCliCertFile,
+					KeyFile:  pqCliKeyFile,
+				},
+			},
+		},
+	}
+	prv.SetStore(store)
+	prv.SetClock(func() time.Time { return now })
+	require.NoError(t, prv.Init())
+
+	snap := prv.Dynamic().Reconcile(ctx)
+	cfg := prv.BuildDynamicConfiguration(snap)
+
+	svc := cfg.TCP.Services["s3-zap"]
+	require.NotNil(t, svc)
+	require.Len(t, svc.LoadBalancer.Servers, 1)
+	assert.Equal(t, pureAddr, svc.LoadBalancer.Servers[0].Address)
+	st := cfg.TCP.ServersTransports[svc.LoadBalancer.ServersTransport]
+	require.NotNil(t, st)
+	require.NotNil(t, st.TLS)
+	assert.True(t, st.TLS.RequirePQ)
+	assert.True(t, st.TLS.PurePQ)
+
+	dm := tcp.NewDialerManager(nil)
+	dm.Update(cfg.TCP.ServersTransports)
+	dialer, err := dm.Build(svc.LoadBalancer, true)
+	require.NoError(t, err)
+
+	// Positive path: Pure-PQ MLKEM1024 + ML-DSA-65 succeeds under -race.
+	conn, err := dialer.DialContext(ctx, "tcp", pureAddr, nil)
+	require.NoError(t, err)
+	tc := conn.(*tls.Conn)
+	state := tc.ConnectionState()
+	require.NoError(t, zaptransport.VerifyPurePQTLSState(&state))
+	assert.Equal(t, tls.MLKEM1024, state.CurveID)
+	_, err = conn.Write([]byte("ping"))
+	require.NoError(t, err)
+	buf := make([]byte, 64)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := conn.Read(buf)
+	require.NoError(t, err)
+	assert.Equal(t, "s3-purepq:ping", string(buf[:n]))
+	_ = conn.Close()
+	assert.Equal(t, uint32(tls.MLKEM1024), pureCurve.Load())
+
+	// Negative paths: P-256 cert, P-256 KEM, and X25519MLKEM768 hybrid MUST fail closed!
+	_, err = dialer.DialContext(ctx, "tcp", p256KEMAddr, nil)
+	require.Error(t, err, "Pure-PQ dialer MUST reject P-256 KEM backend")
+
+	_, err = dialer.DialContext(ctx, "tcp", hybridAddr, nil)
+	require.Error(t, err, "Pure-PQ dialer MUST reject X25519MLKEM768 hybrid backend")
+
+	// Even if client trusts the P-256 CA, Pure-PQ MUST reject a P-256 server cert over MLKEM1024!
+	dmP256Trust := tcp.NewDialerManager(nil)
+	stTrust := st.DeepCopy()
+	stTrust.TLS.RootCAs = []types.FileOrContent{types.FileOrContent(p256CAFile)}
+	dmP256Trust.Update(map[string]*dynamic.TCPServersTransport{svc.LoadBalancer.ServersTransport: stTrust})
+	dialerTrustP256, err := dmP256Trust.Build(svc.LoadBalancer, true)
+	require.NoError(t, err)
+	_, err = dialerTrustP256.DialContext(ctx, "tcp", p256CertAddr, nil)
+	require.Error(t, err, "Pure-PQ dialer MUST reject P-256 server cert even when CA is trusted and curve is MLKEM1024")
 }
