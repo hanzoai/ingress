@@ -1070,6 +1070,11 @@ func (in *MiddlewareSpec) DeepCopyInto(out *MiddlewareSpec) {
 		*out = new(dynamic.GeoBlock)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.GoVanity != nil {
+		in, out := &in.GoVanity, &out.GoVanity
+		*out = new(dynamic.GoVanity)
+		(*in).DeepCopyInto(*out)
+	}
 	if in.WAF != nil {
 		in, out := &in.WAF, &out.WAF
 		*out = new(dynamic.WAF)

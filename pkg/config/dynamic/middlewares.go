@@ -31,6 +31,7 @@ type Middleware struct {
 	IPWhiteList       *IPWhiteList       `json:"ipWhiteList,omitempty" toml:"ipWhiteList,omitempty" yaml:"ipWhiteList,omitempty" export:"true"`
 	IPAllowList       *IPAllowList       `json:"ipAllowList,omitempty" toml:"ipAllowList,omitempty" yaml:"ipAllowList,omitempty" export:"true"`
 	GeoBlock          *GeoBlock          `json:"geoBlock,omitempty" toml:"geoBlock,omitempty" yaml:"geoBlock,omitempty" export:"true"`
+	GoVanity          *GoVanity          `json:"goVanity,omitempty" toml:"goVanity,omitempty" yaml:"goVanity,omitempty" export:"true"`
 	Headers           *Headers           `json:"headers,omitempty" toml:"headers,omitempty" yaml:"headers,omitempty" export:"true"`
 	EncodedCharacters *EncodedCharacters `json:"encodedCharacters,omitempty" toml:"encodedCharacters,omitempty" yaml:"encodedCharacters,omitempty" export:"true"`
 	Errors            *ErrorPage         `json:"errors,omitempty" toml:"errors,omitempty" yaml:"errors,omitempty" export:"true"`
@@ -1030,4 +1031,62 @@ type WAF struct {
 	// DetectionOnly logs what each rule matched and refuses nothing, which is
 	// how a ruleset is measured against live traffic before it may refuse.
 	DetectionOnly bool `json:"detectionOnly,omitempty" toml:"detectionOnly,omitempty" yaml:"detectionOnly,omitempty" export:"true"`
+}
+
+// +k8s:deepcopy-gen=true
+
+// GoVanity holds the Go vanity import path (?go-get=1) middleware configuration.
+// It serves <meta name="go-import"> and <meta name="go-source"> responses
+// directly at the edge while passing all non-go-get traffic through untouched.
+type GoVanity struct {
+	// GitHost is the default Git forge host for clone URLs (e.g. "git.hanzo.ai").
+	GitHost string `json:"gitHost,omitempty" toml:"gitHost,omitempty" yaml:"gitHost,omitempty" export:"true"`
+	// SourceHost is the default web UI host for go-source and browser refresh URLs
+	// (e.g. "factory.hanzo.ai"). Defaults to GitHost when empty.
+	SourceHost string `json:"sourceHost,omitempty" toml:"sourceHost,omitempty" yaml:"sourceHost,omitempty" export:"true"`
+	// Org is the default organization/owner for single-domain configurations
+	// (e.g. "hanzoai", "luxfi", "zooai", "zap-proto").
+	Org string `json:"org,omitempty" toml:"org,omitempty" yaml:"org,omitempty" export:"true"`
+	// DefaultBranch is the default branch name for go-source links (default "main").
+	DefaultBranch string `json:"defaultBranch,omitempty" toml:"defaultBranch,omitempty" yaml:"defaultBranch,omitempty" export:"true"`
+	// VCS is the default version control system for go-import tags (default "git").
+	VCS string `json:"vcs,omitempty" toml:"vcs,omitempty" yaml:"vcs,omitempty" export:"true"`
+	// CacheControl overrides the Cache-Control response header
+	// (default "public, max-age=300").
+	CacheControl string `json:"cacheControl,omitempty" toml:"cacheControl,omitempty" yaml:"cacheControl,omitempty" export:"true"`
+	// Domains maps canonical hostnames (e.g. "hanzo.ai") to org names (e.g. "hanzoai")
+	// inheriting the top-level defaults.
+	Domains map[string]string `json:"domains,omitempty" toml:"domains,omitempty" yaml:"domains,omitempty" export:"true"`
+	// Orgs maps canonical hostnames to rich per-org overrides (gitHost, sourceHost,
+	// org, branch, vcs, cacheControl, repoOverrides). Entries in Orgs take
+	// precedence over Domains for the same host.
+	Orgs map[string]GoVanityOrg `json:"orgs,omitempty" toml:"orgs,omitempty" yaml:"orgs,omitempty" export:"true"`
+	// RepoOverrides maps import path slugs to custom repository names
+	// (e.g. "sdk" -> "go-sdk") for single-org or Domains entries.
+	RepoOverrides map[string]string `json:"repoOverrides,omitempty" toml:"repoOverrides,omitempty" yaml:"repoOverrides,omitempty" export:"true"`
+	// CacheSize caps the bounded in-memory response cache (entries).
+	// Default 1024; negative disables caching.
+	CacheSize int `json:"cacheSize,omitempty" toml:"cacheSize,omitempty" yaml:"cacheSize,omitempty" export:"true"`
+}
+
+// +k8s:deepcopy-gen=true
+
+// GoVanityOrg holds per-domain / per-organization overrides for GoVanity.
+// Any empty field inherits from the parent GoVanity defaults.
+type GoVanityOrg struct {
+	// Org is the forge organization or owner name (e.g. "hanzoai", "luxfi").
+	Org string `json:"org,omitempty" toml:"org,omitempty" yaml:"org,omitempty" export:"true"`
+	// GitHost overrides the parent GitHost for this domain.
+	GitHost string `json:"gitHost,omitempty" toml:"gitHost,omitempty" yaml:"gitHost,omitempty" export:"true"`
+	// SourceHost overrides the parent SourceHost for this domain.
+	// Defaults to this org's GitHost if GitHost is set, otherwise parent SourceHost.
+	SourceHost string `json:"sourceHost,omitempty" toml:"sourceHost,omitempty" yaml:"sourceHost,omitempty" export:"true"`
+	// Branch overrides DefaultBranch for this domain.
+	Branch string `json:"branch,omitempty" toml:"branch,omitempty" yaml:"branch,omitempty" export:"true"`
+	// VCS overrides VCS for this domain.
+	VCS string `json:"vcs,omitempty" toml:"vcs,omitempty" yaml:"vcs,omitempty" export:"true"`
+	// CacheControl overrides CacheControl for this domain.
+	CacheControl string `json:"cacheControl,omitempty" toml:"cacheControl,omitempty" yaml:"cacheControl,omitempty" export:"true"`
+	// RepoOverrides maps import path slugs to custom repository names for this domain.
+	RepoOverrides map[string]string `json:"repoOverrides,omitempty" toml:"repoOverrides,omitempty" yaml:"repoOverrides,omitempty" export:"true"`
 }

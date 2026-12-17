@@ -321,6 +321,18 @@ func TestBuilder_buildConstructor(t *testing.T) {
 				MemResponseBodyBytes: 5,
 			},
 		},
+		"gv-empty": {
+			GoVanity: &dynamic.GoVanity{},
+		},
+		"gv-fleet": {
+			GoVanity: &dynamic.GoVanity{
+				GitHost:    "git.hanzo.ai",
+				SourceHost: "factory.hanzo.ai",
+				Domains: map[string]string{
+					"hanzo.ai": "hanzoai",
+				},
+			},
+		},
 	}
 
 	rtConf := runtime.NewConfig(dynamic.Configuration{
@@ -358,6 +370,16 @@ func TestBuilder_buildConstructor(t *testing.T) {
 		{
 			desc:          "Should create an AddPrefix middleware when given a valid configuration",
 			middlewareID:  "ap-foo",
+			expectedError: false,
+		},
+		{
+			desc:          "Should fail at creating an empty GoVanity middleware",
+			middlewareID:  "gv-empty",
+			expectedError: true,
+		},
+		{
+			desc:          "Should create a GoVanity middleware when given a valid configuration",
+			middlewareID:  "gv-fleet",
 			expectedError: false,
 		},
 	}

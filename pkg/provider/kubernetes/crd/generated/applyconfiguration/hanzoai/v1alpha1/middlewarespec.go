@@ -61,6 +61,7 @@ type MiddlewareSpecApplyConfiguration struct {
 	ContentType       *dynamic.ContentType              `json:"contentType,omitempty"`
 	GrpcWeb           *dynamic.GrpcWeb                  `json:"grpcWeb,omitempty"`
 	StaticFiles       *dynamic.StaticFiles              `json:"staticFiles,omitempty"`
+	GoVanity          *dynamic.GoVanity                 `json:"goVanity,omitempty"`
 	Plugin            map[string]v1.JSON                `json:"plugin,omitempty"`
 }
 
@@ -275,6 +276,14 @@ func (b *MiddlewareSpecApplyConfiguration) WithGrpcWeb(value dynamic.GrpcWeb) *M
 // If called multiple times, the StaticFiles field is set to the value of the last call.
 func (b *MiddlewareSpecApplyConfiguration) WithStaticFiles(value dynamic.StaticFiles) *MiddlewareSpecApplyConfiguration {
 	b.StaticFiles = &value
+	return b
+}
+
+// WithGoVanity sets the GoVanity field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the GoVanity field is set to the value of the last call.
+func (b *MiddlewareSpecApplyConfiguration) WithGoVanity(value dynamic.GoVanity) *MiddlewareSpecApplyConfiguration {
+	b.GoVanity = &value
 	return b
 }
 

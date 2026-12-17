@@ -22,6 +22,7 @@ import (
 	gapiredirect "hanzo.ai/ingress/pkg/middlewares/gatewayapi/redirect"
 	"hanzo.ai/ingress/pkg/middlewares/gatewayapi/urlrewrite"
 	"hanzo.ai/ingress/pkg/middlewares/geoblock"
+	"hanzo.ai/ingress/pkg/middlewares/govanity"
 	"hanzo.ai/ingress/pkg/middlewares/grpcweb"
 	"hanzo.ai/ingress/pkg/middlewares/headers"
 	"hanzo.ai/ingress/pkg/middlewares/inflightreq"
@@ -283,6 +284,16 @@ func (b *Builder) buildConstructor(ctx context.Context, middlewareName string) (
 		}
 		middleware = func(next http.Handler) (http.Handler, error) {
 			return geoblock.New(ctx, next, *config.GeoBlock, middlewareName)
+		}
+	}
+
+	// GoVanity — native Go vanity import path (?go-get=1) discovery handler.
+	if config.GoVanity != nil {
+		if middleware != nil {
+			return nil, badConf
+		}
+		middleware = func(next http.Handler) (http.Handler, error) {
+			return govanity.New(ctx, next, *config.GoVanity, middlewareName)
 		}
 	}
 

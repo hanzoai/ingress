@@ -330,6 +330,9 @@ func (p *Provider) loadConfigurationFromCRD(ctx context.Context, client Client) 
 			ContentType:       middleware.Spec.ContentType,
 			GrpcWeb:           middleware.Spec.GrpcWeb,
 			StaticFiles:       middleware.Spec.StaticFiles,
+			GeoBlock:          middleware.Spec.GeoBlock,
+			GoVanity:          middleware.Spec.GoVanity,
+			WAF:               middleware.Spec.WAF,
 			Plugin:            plugin,
 		}
 	}

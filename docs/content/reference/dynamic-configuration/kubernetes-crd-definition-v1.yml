@@ -2733,6 +2733,94 @@ spec:
                       which is the correct semantic for sanctions-based blocking.
                     type: integer
                 type: object
+              goVanity:
+                description: |-
+                  GoVanity holds the Go vanity import path (?go-get=1) middleware configuration.
+                  It serves <meta name="go-import"> and <meta name="go-source"> responses
+                  directly at the edge while passing all non-go-get traffic through untouched.
+                properties:
+                  cacheControl:
+                    description: CacheControl overrides the Cache-Control response
+                      header (default "public, max-age=300").
+                    type: string
+                  cacheSize:
+                    description: CacheSize caps the bounded in-memory response cache
+                      (entries). Default 1024; negative disables caching.
+                    type: integer
+                  defaultBranch:
+                    description: DefaultBranch is the default branch name for go-source
+                      links (default "main").
+                    type: string
+                  domains:
+                    additionalProperties:
+                      type: string
+                    description: Domains maps canonical hostnames (e.g. "hanzo.ai")
+                      to org names (e.g. "hanzoai") inheriting the top-level defaults.
+                    type: object
+                  gitHost:
+                    description: GitHost is the default Git forge host for clone URLs
+                      (e.g. "git.hanzo.ai").
+                    type: string
+                  org:
+                    description: Org is the default organization/owner for single-domain
+                      configurations (e.g. "hanzoai", "luxfi", "zooai", "zap-proto").
+                    type: string
+                  orgs:
+                    additionalProperties:
+                      description: GoVanityOrg holds per-domain / per-organization
+                        overrides for GoVanity. Any empty field inherits from the
+                        parent GoVanity defaults.
+                      properties:
+                        branch:
+                          description: Branch overrides DefaultBranch for this domain.
+                          type: string
+                        cacheControl:
+                          description: CacheControl overrides CacheControl for this
+                            domain.
+                          type: string
+                        gitHost:
+                          description: GitHost overrides the parent GitHost for this
+                            domain.
+                          type: string
+                        org:
+                          description: Org is the forge organization or owner name
+                            (e.g. "hanzoai", "luxfi").
+                          type: string
+                        repoOverrides:
+                          additionalProperties:
+                            type: string
+                          description: RepoOverrides maps import path slugs to custom
+                            repository names for this domain.
+                          type: object
+                        sourceHost:
+                          description: SourceHost overrides the parent SourceHost
+                            for this domain. Defaults to this org's GitHost if GitHost
+                            is set, otherwise parent SourceHost.
+                          type: string
+                        vcs:
+                          description: VCS overrides VCS for this domain.
+                          type: string
+                      type: object
+                    description: Orgs maps canonical hostnames to rich per-org overrides
+                      (gitHost, sourceHost, org, branch, vcs, cacheControl, repoOverrides).
+                      Entries in Orgs take precedence over Domains for the same host.
+                    type: object
+                  repoOverrides:
+                    additionalProperties:
+                      type: string
+                    description: RepoOverrides maps import path slugs to custom repository
+                      names (e.g. "sdk" -> "go-sdk") for single-org or Domains entries.
+                    type: object
+                  sourceHost:
+                    description: SourceHost is the default web UI host for go-source
+                      and browser refresh URLs (e.g. "factory.hanzo.ai"). Defaults
+                      to GitHost when empty.
+                    type: string
+                  vcs:
+                    description: VCS is the default version control system for go-import
+                      tags (default "git").
+                    type: string
+                type: object
               grpcWeb:
                 description: |-
                   GrpcWeb holds the gRPC web middleware configuration.
