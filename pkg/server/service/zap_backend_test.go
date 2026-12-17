@@ -2,16 +2,28 @@ package service
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/valyala/fasthttp"
+	zaptransport "zap-proto.io/go/transport"
 	zaphttp "zap-proto.io/http"
 )
 
@@ -235,5 +247,236 @@ func TestHTTPToFastRequest_BodyCapRejectsOversize(t *testing.T) {
 	}
 	if got := len(freq2.Body()); got != cap {
 		t.Fatalf("at-cap body length = %d, want %d", got, cap)
+	}
+}
+
+func genZapTestPKI(t *testing.T, dir string) (caFile, srvCertFile, srvKeyFile, cliCertFile, cliKeyFile string, caPool *x509.CertPool, srvPair, cliPair tls.Certificate) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "zap-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTpl, caTpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caFile = filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caFile, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	caPool = x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	makeLeaf := func(name string) (string, string, tls.Certificate) {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tpl := &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()),
+			Subject:      pkix.Name{CommonName: name},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tpl, caCert, &k.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cf := filepath.Join(dir, name+".crt")
+		kf := filepath.Join(dir, name+".key")
+		if err := os.WriteFile(cf, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(kf, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pair, err := tls.LoadX509KeyPair(cf, kf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cf, kf, pair
+	}
+
+	srvCertFile, srvKeyFile, srvPair = makeLeaf("server")
+	cliCertFile, cliKeyFile, cliPair = makeLeaf("client")
+	return
+}
+
+// TestZapBackendRoundTripper_PQTLSSucceedsAndRejectsClassical verifies that
+// zap+pq:// and TLS-configured ZAP backends enforce strict Post-Quantum TLS 1.3
+// (X25519MLKEM768) with post-handshake curve verification, succeed against a PQ
+// ZAP-HTTP server under concurrent load (-race), and fail closed against
+// classical-only X25519 and plaintext backends.
+func TestZapBackendRoundTripper_PQTLSSucceedsAndRejectsClassical(t *testing.T) {
+	dir := t.TempDir()
+	caFile, _, _, cliCertFile, cliKeyFile, caPool, srvPair, cliPair := genZapTestPKI(t, dir)
+
+	zapHandler := func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Backend", "zap-pq")
+		switch string(ctx.Path()) {
+		case "/healthz":
+			ctx.SetBodyString("pq-ok")
+		case "/echo":
+			_ = ctx.Response.Header.AddTrailer("X-PQ")
+			ctx.Response.Header.Set("X-PQ", "x25519mlkem768")
+			ctx.Write(ctx.PostBody()) //nolint:errcheck
+		default:
+			ctx.SetStatusCode(fasthttp.StatusNotFound)
+		}
+	}
+
+	// 1. Strict PQ TLS 1.3 (X25519MLKEM768) ZAP-HTTP server with mTLS.
+	pqRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen pq: %v", err)
+	}
+	pqLn := zaptransport.WrapPQListener(pqRawLn, &tls.Config{
+		Certificates: []tls.Certificate{srvPair},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	pqSrv := &zaphttp.Server{Handler: zapHandler, ReadTimeout: 5 * time.Second}
+	go func() { _ = pqSrv.Serve(pqLn) }()
+	defer pqSrv.Close()
+	pqAddr := pqRawLn.Addr().String()
+
+	// 2. Classical-only TLS 1.3 (X25519) ZAP-HTTP server.
+	classicalRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen classical: %v", err)
+	}
+	classicalLn := tls.NewListener(classicalRawLn, &tls.Config{
+		Certificates:     []tls.Certificate{srvPair},
+		ClientCAs:        caPool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519},
+	})
+	classicalSrv := &zaphttp.Server{Handler: zapHandler, ReadTimeout: 5 * time.Second}
+	go func() { _ = classicalSrv.Serve(classicalLn) }()
+	defer classicalSrv.Close()
+	classicalAddr := classicalRawLn.Addr().String()
+
+	// 3. Plaintext ZAP-HTTP server.
+	plainLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen plain: %v", err)
+	}
+	plainSrv := &zaphttp.Server{Handler: zapHandler, ReadTimeout: 5 * time.Second}
+	go func() { _ = plainSrv.Serve(plainLn) }()
+	defer plainSrv.Close()
+	plainAddr := plainLn.Addr().String()
+
+	// 4. Env-configured zap+pq:// allowlist + mTLS files.
+	t.Setenv(zapBackendEnv, "zap+pq://"+pqAddr+",zap+pq://"+classicalAddr+",zap+pq://"+plainAddr)
+	t.Setenv(zapTLSCAEnv, caFile)
+	t.Setenv(zapTLSCertEnv, cliCertFile)
+	t.Setenv(zapTLSKeyEnv, cliKeyFile)
+	envRT := newZapBackendRoundTripper(http.DefaultTransport)
+
+	// Concurrent requests against the PQ server (exercises connection pooling under -race).
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			payload := []byte("hello-pq-" + strconv.Itoa(idx))
+			req, err := http.NewRequest(http.MethodPost, "http://"+pqAddr+"/echo", bytes.NewReader(payload))
+			if err != nil {
+				t.Errorf("new req: %v", err)
+				return
+			}
+			resp, err := envRT.RoundTrip(req)
+			if err != nil {
+				t.Errorf("pq roundtrip %d failed: %v", idx, err)
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if !bytes.Equal(body, payload) {
+				t.Errorf("pq echo %d = %q, want %q", idx, body, payload)
+			}
+			if got := resp.Header.Get("X-Backend"); got != "zap-pq" {
+				t.Errorf("X-Backend = %q, want zap-pq", got)
+			}
+			if got := resp.Trailer.Get("X-PQ"); got != "x25519mlkem768" {
+				t.Errorf("X-PQ trailer = %q, want x25519mlkem768", got)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// 5. Classical-only X25519 backend MUST be rejected fail-closed!
+	classicalReq, err := http.NewRequest(http.MethodGet, "http://"+classicalAddr+"/healthz", nil)
+	if err != nil {
+		t.Fatalf("new classical req: %v", err)
+	}
+	if resp, err := envRT.RoundTrip(classicalReq); err == nil {
+		resp.Body.Close()
+		t.Fatal("zap+pq backend MUST reject classical-only X25519 server")
+	}
+
+	// 6. Plaintext backend MUST be rejected fail-closed when PQ is enabled!
+	plainReq, err := http.NewRequest(http.MethodGet, "http://"+plainAddr+"/healthz", nil)
+	if err != nil {
+		t.Fatalf("new plain req: %v", err)
+	}
+	if resp, err := envRT.RoundTrip(plainReq); err == nil {
+		resp.Body.Close()
+		t.Fatal("zap+pq backend MUST reject plaintext server")
+	}
+
+	// 7. Direct zap+pq:// scheme + downgraded classical tlsConfig passed by caller
+	// MUST still upgrade to PQ TLS 1.3 and reject classical-only server.
+	directRT := &zapBackendRoundTripper{
+		next: http.DefaultTransport,
+		tlsConfig: &tls.Config{
+			RootCAs:          caPool,
+			Certificates:     []tls.Certificate{cliPair},
+			MinVersion:       tls.VersionTLS12,
+			CurvePreferences: []tls.CurveID{tls.X25519},
+		},
+	}
+	pqSchemeReq, err := http.NewRequest(http.MethodGet, "zap+pq://"+pqAddr+"/healthz", nil)
+	if err != nil {
+		t.Fatalf("new zap+pq req: %v", err)
+	}
+	resp, err := directRT.RoundTrip(pqSchemeReq)
+	if err != nil {
+		t.Fatalf("zap+pq:// scheme against PQ server failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "pq-ok" {
+		t.Fatalf("zap+pq:// body = %q, want pq-ok", body)
+	}
+
+	classicalSchemeReq, err := http.NewRequest(http.MethodGet, "zap+pq://"+classicalAddr+"/healthz", nil)
+	if err != nil {
+		t.Fatalf("new classical zap+pq req: %v", err)
+	}
+	if resp, err := directRT.RoundTrip(classicalSchemeReq); err == nil {
+		resp.Body.Close()
+		t.Fatal("zap+pq:// scheme MUST reject classical-only X25519 server even when base tlsConfig offered X25519")
 	}
 }
