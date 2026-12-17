@@ -535,3 +535,31 @@ Secret, so `FromEnv` returns no client, the seal is `Plain()`, and the process
 warns once and serves exactly as it does today. Nothing is sealed until universe
 adds the env — which is the change that needs the pre-flight above, not the
 image.
+
+## Shared-store provider (`providers.store`)
+
+Routing config lives in the etcd-API store (Hanzo kine), one fragment per key
+under `<prefix>config/<name>` (default prefix `/hanzo/ingress/v1/`, each value
+YAML/JSON in the dynamic schema, 1 MiB cap). Every node reads the same keys;
+the only per-node input is `nodeID`, used for the applied-hash report under
+`<prefix>nodes/<id>` (omit it for a read-only instance).
+
+- Applies on watch events (250 ms coalesce) plus a resync every `pollInterval`.
+- A set that does not assemble (decode error, a resource defined in two
+  fragments) is rejected and the previous config keeps serving.
+- Start fails fast if the store is unreachable and no snapshot exists; the aggregator retries.
+- `snapshot: <file>` caches the last applied set (atomic, 0600). It is read only
+  when the store is unreachable at start; once the store answers it wins.
+- Kine supports only single-key create/update/delete transactions (with a Range
+  failure arm), so writes guard on the key's own revision; there is no global
+  counter. Reads of a combined set are what enforce cross-key invariants.
+- `hanzo-ingress config ls|get|put|rm|import|export|check|nodes` validates the
+  whole resulting set before any write.
+- Site roots may be `s3://bucket/prefix` (S3_ENDPOINT etc. from the ingress
+  environment); with that, a node holds no local state.
+
+### Object-store failover (`S3_ENDPOINT`)
+`S3_ENDPOINT` takes one endpoint or a comma-separated list of equivalent ones (staticfiles `s3://` roots). Members are tried in the order listed (put the node-local one first). An availability error (connect, timeout, 5xx) moves the call to the next member; a failed member is passed over for 5 s; not-found/denied return at once. An open read that loses its member resumes on another at the same offset, pinned to the object's ETag. When every member is down the object cache keeps serving the last good entry (<=2 MiB objects). Larger objects stream and have no last-good copy.
+
+### Client TLS to the store and lease reader
+`providers.store.tls` and `providers.quasarha.kineTLS` take `{ca, cert, key}` (file path or PEM, the standard ClientTLS block) and use https:// endpoints; use a read-only client certificate. A block that fails to load stops the provider; there is no plaintext fallback. `hanzo-ingress config` takes `-ca -cert -key`. Not yet exercised against a live mTLS endpoint.

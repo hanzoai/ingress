@@ -341,13 +341,25 @@ func newObjectFS(root string) (*s3FS, error) {
 		return nil, fmt.Errorf("s3 root %q needs credentials in AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY", root)
 	}
 
-	endpoint = strings.TrimPrefix(strings.TrimPrefix(endpoint, "https://"), "http://")
-	client, err := clientFor(endpoint, region, accessKey, secretKey, os.Getenv("S3_USE_SSL") == "true")
-	if err != nil {
-		return nil, fmt.Errorf("s3 client: %w", err)
+	// S3_ENDPOINT is one endpoint or a comma-separated list of equivalent
+	// ones; reads fail over across the list.
+	var members []objectStore
+	for _, ep := range strings.Split(endpoint, ",") {
+		ep = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(ep), "https://"), "http://")
+		if ep == "" {
+			continue
+		}
+		client, err := clientFor(ep, region, accessKey, secretKey, os.Getenv("S3_USE_SSL") == "true")
+		if err != nil {
+			return nil, fmt.Errorf("s3 client: %w", err)
+		}
+		members = append(members, &minioStore{client: client, bucket: bucket})
+	}
+	if len(members) == 0 {
+		return nil, fmt.Errorf("s3 root %q: S3_ENDPOINT lists no endpoint", root)
 	}
 
-	store := &cachedStore{objectStore: &minioStore{client: client, bucket: bucket}, bucket: bucket, cache: objects}
+	store := &cachedStore{objectStore: newFailoverStore(members), bucket: bucket, cache: objects}
 	return &s3FS{store: store, prefix: prefix}, nil
 }
 

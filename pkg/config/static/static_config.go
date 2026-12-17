@@ -23,6 +23,7 @@ import (
 	ingressnginx "hanzo.ai/ingress/pkg/provider/kubernetes/ingress-nginx"
 	"hanzo.ai/ingress/pkg/provider/kubernetes/knative"
 	"hanzo.ai/ingress/pkg/provider/quasarha"
+	"hanzo.ai/ingress/pkg/provider/store"
 	"hanzo.ai/ingress/pkg/tls"
 	"hanzo.ai/ingress/pkg/types"
 )
@@ -234,6 +235,7 @@ type Providers struct {
 	KubernetesGateway      *gateway.Provider      `description:"Enables Kubernetes Gateway API provider." json:"kubernetesGateway,omitempty" toml:"kubernetesGateway,omitempty" yaml:"kubernetesGateway,omitempty" label:"allowEmpty" file:"allowEmpty" export:"true"`
 	Knative                *knative.Provider      `description:"Enables Knative provider." json:"knative,omitempty" toml:"knative,omitempty" yaml:"knative,omitempty" label:"allowEmpty" file:"allowEmpty" export:"true"`
 	QuasarHA               *quasarha.Provider     `description:"Enables native Quasar HA dynamic provider (absorbs HA Proxy listeners with Quasar-fenced writer pinning)." json:"quasarHA,omitempty" toml:"quasarHA,omitempty" yaml:"quasarHA,omitempty" label:"allowEmpty" file:"allowEmpty" export:"true"`
+	Store                  *store.Provider        `description:"Enables the shared-store provider: routing configuration read from Hanzo kine, identical on every node." json:"store,omitempty" toml:"store,omitempty" yaml:"store,omitempty" label:"allowEmpty" file:"allowEmpty" export:"true"`
 
 	Plugin map[string]PluginConf `description:"Plugins configuration." json:"plugin,omitempty" toml:"plugin,omitempty" yaml:"plugin,omitempty"`
 }
