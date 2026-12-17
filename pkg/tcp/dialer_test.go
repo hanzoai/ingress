@@ -2,11 +2,15 @@ package tcp
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"io"
 	"math/big"
@@ -25,6 +29,7 @@ import (
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	ingresstls "hanzo.ai/ingress/pkg/tls"
 	"hanzo.ai/ingress/pkg/types"
+	zaptransport "zap-proto.io/go/transport"
 )
 
 // LocalhostCert is a PEM-encoded TLS cert
@@ -918,4 +923,116 @@ func TestTLSRequirePQ_SucceedsOnX25519MLKEM768AndRejectsClassical(t *testing.T) 
 	// Classical-only X25519 server MUST be rejected fail-closed.
 	_, err = dialer.Dial("tcp", classicalRaw.Addr().String(), nil)
 	require.Error(t, err)
+}
+
+func TestTLSPurePQ_SucceedsOnMLKEM1024MLDSA65AndRejectsP256AndHybrid(t *testing.T) {
+	// Mint Pure-PQ ML-DSA-65 CA + server cert.
+	pqKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	pqTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "purepq.example.com"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:              []string{"purepq.example.com"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	pqDER, err := x509.CreateCertificate(rand.Reader, pqTmpl, pqTmpl, pqKey.Public(), pqKey)
+	require.NoError(t, err)
+	pqPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pqDER})
+	pqCert := tls.Certificate{Certificate: [][]byte{pqDER}, PrivateKey: pqKey}
+
+	// Mint P-256 cert for negative cert check.
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	p256DER, err := x509.CreateCertificate(rand.Reader, pqTmpl, pqTmpl, &p256Key.PublicKey, p256Key)
+	require.NoError(t, err)
+	p256PEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p256DER})
+	p256Cert := tls.Certificate{Certificate: [][]byte{p256DER}, PrivateKey: p256Key}
+
+	// 1. Pure-PQ server (MLKEM1024 + ML-DSA-65).
+	pureRaw, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	pureLn := tls.NewListener(pureRaw, zaptransport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{pqCert},
+	}))
+	defer pureLn.Close()
+	go fakeServer(t, pureLn)
+
+	// 2. P-256 KEM server (ML-DSA-65 cert, CurveP256).
+	p256KEMRaw, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	p256KEMLn := tls.NewListener(p256KEMRaw, &tls.Config{
+		Certificates:     []tls.Certificate{pqCert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.CurveP256},
+	})
+	defer p256KEMLn.Close()
+	go fakeServer(t, p256KEMLn)
+
+	// 3. Hybrid X25519MLKEM768 server (ML-DSA-65 cert, X25519MLKEM768).
+	hybridRaw, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	hybridLn := tls.NewListener(hybridRaw, &tls.Config{
+		Certificates:     []tls.Certificate{pqCert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	})
+	defer hybridLn.Close()
+	go fakeServer(t, hybridLn)
+
+	// 4. P-256 cert server (P-256 cert, MLKEM1024 KEM).
+	p256CertRaw, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	p256CertLn := tls.NewListener(p256CertRaw, &tls.Config{
+		Certificates:     []tls.Certificate{p256Cert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+	})
+	defer p256CertLn.Close()
+	go fakeServer(t, p256CertLn)
+
+	dm := NewDialerManager(nil)
+	dm.Update(map[string]*dynamic.TCPServersTransport{
+		"purepq": {
+			TLS: &dynamic.TLSClientConfig{
+				ServerName: "purepq.example.com",
+				RootCAs:    []types.FileOrContent{types.FileOrContent(pqPEM), types.FileOrContent(p256PEM)},
+				PurePQ:     true,
+			},
+		},
+	})
+	dialer, err := dm.Build(&dynamic.TCPServersLoadBalancer{ServersTransport: "purepq"}, true)
+	require.NoError(t, err)
+
+	// Pure-PQ server succeeds with MLKEM1024 + ML-DSA-65.
+	conn, err := dialer.Dial("tcp", pureRaw.Addr().String(), nil)
+	require.NoError(t, err)
+	tc := conn.(*tls.Conn)
+	st := tc.ConnectionState()
+	require.NoError(t, zaptransport.VerifyPurePQTLSState(&st))
+	assert.Equal(t, tls.MLKEM1024, st.CurveID)
+	_, err = conn.Write([]byte("ping\n"))
+	require.NoError(t, err)
+	require.NoError(t, tc.CloseWrite())
+	var buf bytes.Buffer
+	n, err := io.Copy(&buf, conn)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), n)
+	assert.Equal(t, "PONG", buf.String())
+	_ = conn.Close()
+
+	// P-256 KEM, X25519MLKEM768 hybrid, and P-256 cert MUST all be rejected fail-closed!
+	_, err = dialer.Dial("tcp", p256KEMRaw.Addr().String(), nil)
+	require.Error(t, err, "Pure-PQ dialer MUST reject P-256 KEM")
+
+	_, err = dialer.Dial("tcp", hybridRaw.Addr().String(), nil)
+	require.Error(t, err, "Pure-PQ dialer MUST reject X25519MLKEM768 hybrid")
+
+	_, err = dialer.Dial("tcp", p256CertRaw.Addr().String(), nil)
+	require.Error(t, err, "Pure-PQ dialer MUST reject P-256 cert even with MLKEM1024 KEM")
 }

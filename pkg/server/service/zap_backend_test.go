@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -478,5 +480,214 @@ func TestZapBackendRoundTripper_PQTLSSucceedsAndRejectsClassical(t *testing.T) {
 	if resp, err := directRT.RoundTrip(classicalSchemeReq); err == nil {
 		resp.Body.Close()
 		t.Fatal("zap+pq:// scheme MUST reject classical-only X25519 server even when base tlsConfig offered X25519")
+	}
+}
+
+func genZapMLDSA65PKI(t *testing.T, dir string) (caFile, cliCertFile, cliKeyFile string, caPool *x509.CertPool, srvPair tls.Certificate) {
+	t.Helper()
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey(CA): %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "zap-purepq-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatalf("create ML-DSA-65 CA: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse ML-DSA-65 CA: %v", err)
+	}
+	caFile = filepath.Join(dir, "mldsa-ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+		t.Fatalf("write mldsa ca: %v", err)
+	}
+	caPool = x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	makeLeaf := func(name string) (string, string, tls.Certificate) {
+		k, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			t.Fatalf("mldsa.GenerateKey(%s): %v", name, err)
+		}
+		tpl := &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()),
+			Subject:      pkix.Name{CommonName: name},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tpl, caCert, k.Public(), caKey)
+		if err != nil {
+			t.Fatalf("create ML-DSA-65 %s: %v", name, err)
+		}
+		kb, err := x509.MarshalPKCS8PrivateKey(k)
+		if err != nil {
+			t.Fatalf("marshal ML-DSA-65 %s: %v", name, err)
+		}
+		cf := filepath.Join(dir, name+".crt")
+		kf := filepath.Join(dir, name+".key")
+		if err := os.WriteFile(cf, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(kf, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kb}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pair, err := tls.LoadX509KeyPair(cf, kf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cf, kf, pair
+	}
+
+	_, _, srvPair = makeLeaf("mldsa-server")
+	cliCertFile, cliKeyFile, _ = makeLeaf("mldsa-client")
+	return
+}
+
+func TestZapBackendRoundTripper_PurePQ_MLKEM1024_MLDSA65_RejectsP256AndHybrid(t *testing.T) {
+	dir := t.TempDir()
+	pqCAFile, pqCliCert, pqCliKey, pqCAPool, pqSrvPair := genZapMLDSA65PKI(t, dir)
+	p256CAFile, _, _, p256CliCert, p256CliKey, _, p256SrvPair, _ := genZapTestPKI(t, dir)
+
+	zapHandler := func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Backend", "zap-pure-pq")
+		ctx.Write(ctx.PostBody()) //nolint:errcheck
+	}
+
+	// 1. Pure-PQ ZAP-HTTP server (MLKEM1024 + ML-DSA-65 mTLS).
+	pureRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen pure-pq: %v", err)
+	}
+	pureLn := zaptransport.WrapPurePQListener(pureRawLn, &tls.Config{
+		Certificates: []tls.Certificate{pqSrvPair},
+		ClientCAs:    pqCAPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	pureSrv := &zaphttp.Server{Handler: zapHandler, ReadTimeout: 5 * time.Second}
+	go func() { _ = pureSrv.Serve(pureLn) }()
+	defer pureSrv.Close()
+	pureAddr := pureRawLn.Addr().String()
+
+	// 2. Hybrid X25519MLKEM768 server (ML-DSA-65 cert).
+	hybridRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen hybrid: %v", err)
+	}
+	hybridLn := tls.NewListener(hybridRawLn, &tls.Config{
+		Certificates:     []tls.Certificate{pqSrvPair},
+		ClientCAs:        pqCAPool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	})
+	hybridSrv := &zaphttp.Server{Handler: zapHandler, ReadTimeout: 5 * time.Second}
+	go func() { _ = hybridSrv.Serve(hybridLn) }()
+	defer hybridSrv.Close()
+	hybridAddr := hybridRawLn.Addr().String()
+
+	// 3. P-256 KEM server (ML-DSA-65 cert).
+	p256KEMRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen p256-kem: %v", err)
+	}
+	p256KEMLn := tls.NewListener(p256KEMRawLn, &tls.Config{
+		Certificates:     []tls.Certificate{pqSrvPair},
+		ClientCAs:        pqCAPool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.CurveP256},
+	})
+	p256KEMSrv := &zaphttp.Server{Handler: zapHandler, ReadTimeout: 5 * time.Second}
+	go func() { _ = p256KEMSrv.Serve(p256KEMLn) }()
+	defer p256KEMSrv.Close()
+	p256KEMAddr := p256KEMRawLn.Addr().String()
+
+	// 4. P-256 cert server (MLKEM1024 KEM).
+	p256CertRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen p256-cert: %v", err)
+	}
+	p256CertLn := tls.NewListener(p256CertRawLn, &tls.Config{
+		Certificates:     []tls.Certificate{p256SrvPair},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+	})
+	p256CertSrv := &zaphttp.Server{Handler: zapHandler, ReadTimeout: 5 * time.Second}
+	go func() { _ = p256CertSrv.Serve(p256CertLn) }()
+	defer p256CertSrv.Close()
+	p256CertAddr := p256CertRawLn.Addr().String()
+
+	// 5. Configuring a P-256 client cert with INGRESS_ZAP_PURE_PQ=true MUST fail closed.
+	t.Setenv(zapBackendEnv, pureAddr)
+	t.Setenv(zapPurePQEnv, "true")
+	t.Setenv(zapTLSCAEnv, p256CAFile)
+	t.Setenv(zapTLSCertEnv, p256CliCert)
+	t.Setenv(zapTLSKeyEnv, p256CliKey)
+	badRT := newZapBackendRoundTripper(http.DefaultTransport)
+	badReq, _ := http.NewRequest(http.MethodPost, "http://"+pureAddr+"/echo", bytes.NewReader([]byte("x")))
+	if resp, err := badRT.RoundTrip(badReq); err == nil {
+		resp.Body.Close()
+		t.Fatal("INGRESS_ZAP_PURE_PQ=true MUST reject P-256 client cert")
+	} else if !errors.Is(err, zaptransport.ErrPurePQRequired) {
+		t.Fatalf("expected ErrPurePQRequired for P-256 client cert, got %v", err)
+	}
+
+	// 6. Configure INGRESS_ZAP_PURE_PQ=true with ML-DSA-65 client cert.
+	t.Setenv(zapBackendEnv, strings.Join([]string{pureAddr, hybridAddr, p256KEMAddr, p256CertAddr}, ","))
+	t.Setenv(zapPurePQEnv, "true")
+	t.Setenv(zapTLSCAEnv, pqCAFile)
+	t.Setenv(zapTLSCertEnv, pqCliCert)
+	t.Setenv(zapTLSKeyEnv, pqCliKey)
+	rt := newZapBackendRoundTripper(http.DefaultTransport)
+
+	// Concurrent Pure-PQ requests succeed under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			payload := []byte("pure-pq-" + strconv.Itoa(idx))
+			req, err := http.NewRequest(http.MethodPost, "http://"+pureAddr+"/echo", bytes.NewReader(payload))
+			if err != nil {
+				t.Errorf("new req: %v", err)
+				return
+			}
+			resp, err := rt.RoundTrip(req)
+			if err != nil {
+				t.Errorf("pure-pq roundtrip %d failed: %v", idx, err)
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if !bytes.Equal(body, payload) {
+				t.Errorf("pure-pq echo %d = %q, want %q", idx, body, payload)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Reject X25519MLKEM768 hybrid, P-256 KEM, and P-256 cert backends!
+	for name, addr := range map[string]string{
+		"X25519MLKEM768 hybrid": hybridAddr,
+		"P-256 KEM":             p256KEMAddr,
+		"P-256 cert":            p256CertAddr,
+	} {
+		req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/echo", bytes.NewReader([]byte("nope")))
+		if resp, err := rt.RoundTrip(req); err == nil {
+			resp.Body.Close()
+			t.Fatalf("INGRESS_ZAP_PURE_PQ=true MUST reject %s server", name)
+		}
 	}
 }
