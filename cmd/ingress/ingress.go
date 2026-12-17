@@ -20,6 +20,7 @@ import (
 	gokitmetrics "github.com/go-kit/kit/metrics"
 	"github.com/hanzoai/ingress-parser/cli"
 	"hanzo.ai/ingress/cmd"
+	cmdConfig "hanzo.ai/ingress/cmd/config"
 	"hanzo.ai/ingress/cmd/healthcheck"
 	cmdVersion "hanzo.ai/ingress/cmd/version"
 	tcli "hanzo.ai/ingress/pkg/cli"
@@ -68,6 +69,12 @@ Based on Ingress. Documentation: https://hanzo.ai/docs/ingress/`,
 	}
 
 	err := cmdIngress.AddCommand(healthcheck.NewCmd(&tConfig.Configuration, loaders))
+	if err != nil {
+		stdlog.Println(err)
+		os.Exit(1)
+	}
+
+	err = cmdIngress.AddCommand(cmdConfig.NewCmd())
 	if err != nil {
 		stdlog.Println(err)
 		os.Exit(1)
