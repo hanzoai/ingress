@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -355,4 +356,50 @@ func createTempFile(srcPath, tempDir string) (*os.File, error) {
 
 	_, err = io.Copy(file, src)
 	return file, err
+}
+
+// A route file mounted from a ConfigMap sits in a sub-directory and changes by a
+// link swap. Both the first version and the swap must load without a restart.
+func TestWatchMountedConfigMap(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("ConfigMap mounts are Linux only, and other systems may not report a link swap")
+	}
+	root := t.TempDir()
+	mount := filepath.Join(root, "main")
+	version := func(name, port string) {
+		dir := filepath.Join(mount, name)
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		body := "http:\n  services:\n    cloud:\n      loadBalancer:\n        servers:\n          - url: http://127.0.0.1:" + port + "\n"
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "routes.yaml"), []byte(body), 0o644))
+		next := filepath.Join(mount, "..data_tmp")
+		require.NoError(t, os.Symlink(name, next))
+		require.NoError(t, os.Rename(next, filepath.Join(mount, "..data")))
+	}
+	version("..v1", "1")
+	require.NoError(t, os.Symlink(filepath.Join("..data", "routes.yaml"), filepath.Join(mount, "routes.yaml")))
+
+	p := &Provider{Directory: root, Watch: true}
+	configs := make(chan dynamic.Message, 16)
+	require.NoError(t, p.Provide(configs, safe.NewPool(t.Context())))
+
+	await := func(port string) {
+		t.Helper()
+		timeout := time.After(5 * time.Second)
+		for {
+			select {
+			case conf := <-configs:
+				if conf.Configuration.HTTP.Services["cloud"].LoadBalancer.Servers[0].URL == "http://127.0.0.1:"+port {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("version with port %s never loaded", port)
+			}
+		}
+	}
+	await("1")
+	// The earlier versions stay on disk, so the old one must also lose to the new.
+	for _, port := range []string{"2", "3"} {
+		version("..v"+port, port)
+		await(port)
+	}
 }
