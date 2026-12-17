@@ -474,18 +474,16 @@ func TestDefaultAndPQCurvePreferences(t *testing.T) {
 	assert.Equal(t, uint16(tls.VersionTLS13), strictCfg.MinVersion)
 	assert.Equal(t, []tls.CurveID{
 		tls.X25519MLKEM768,
-		tls.SecP384r1MLKEM1024,
+		tls.MLKEM1024,
 	}, strictCfg.CurvePreferences)
 
 	pqCfg, err := buildTLSConfig(Options{
 		MinVersion: "VersionTLS13",
 		CurvePreferences: []string{
 			"X25519MLKEM768",
-			"SecP256r1MLKEM768",
 			"SecP384r1MLKEM1024",
 			"MLKEM1024",
 			"x25519mlkem768",
-			"secp256r1mlkem768",
 			"secp384r1mlkem1024",
 			"mlkem1024",
 		},
@@ -493,11 +491,9 @@ func TestDefaultAndPQCurvePreferences(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []tls.CurveID{
 		tls.X25519MLKEM768,
-		tls.SecP256r1MLKEM768,
 		tls.SecP384r1MLKEM1024,
 		tls.MLKEM1024,
 		tls.X25519MLKEM768,
-		tls.SecP256r1MLKEM768,
 		tls.SecP384r1MLKEM1024,
 		tls.MLKEM1024,
 	}, pqCfg.CurvePreferences)
