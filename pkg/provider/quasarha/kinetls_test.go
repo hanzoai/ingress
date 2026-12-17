@@ -12,8 +12,8 @@ import (
 func TestKineTLSBadCAFailsInit(t *testing.T) {
 	p := &Provider{KineEndpoints: []string{"https://127.0.0.1:2379"}, KineTLS: &types.ClientTLS{CA: "not a pem"}}
 	err := p.Init()
-	if err == nil || !strings.Contains(err.Error(), "kineTLS") {
-		t.Fatalf("Init err=%v, want kineTLS failure", err)
+	if err == nil || !strings.Contains(err.Error(), "kine tls config") {
+		t.Fatalf("Init err=%v, want kine tls config failure", err)
 	}
 }
 
