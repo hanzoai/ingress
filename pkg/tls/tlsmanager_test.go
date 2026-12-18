@@ -439,10 +439,8 @@ func TestManager_Get_DefaultValues(t *testing.T) {
 	assert.Equal(t, []string{"h2", "http/1.1", "acme-tls/1"}, config.NextProtos)
 	assert.False(t, config.SessionTicketsDisabled)
 	assert.Equal(t, []tls.CurveID{
+		tls.MLKEM1024,
 		tls.X25519MLKEM768,
-		tls.SecP384r1MLKEM1024,
-		tls.X25519,
-		tls.CurveP384,
 	}, config.CurvePreferences)
 	assert.NotContains(t, config.CurvePreferences, tls.CurveP256)
 	assert.Equal(t, []uint16{
@@ -464,8 +462,8 @@ func TestManager_Get_DefaultValues(t *testing.T) {
 
 func TestDefaultAndPQCurvePreferences(t *testing.T) {
 	require.NotEmpty(t, DefaultTLSOptions.CurvePreferences)
-	assert.Equal(t, "X25519MLKEM768", DefaultTLSOptions.CurvePreferences[0])
-	assert.Equal(t, "SecP384r1MLKEM1024", DefaultTLSOptions.CurvePreferences[1])
+	assert.Equal(t, "MLKEM1024", DefaultTLSOptions.CurvePreferences[0])
+	assert.Equal(t, "X25519MLKEM768", DefaultTLSOptions.CurvePreferences[1])
 	assert.NotContains(t, DefaultTLSOptions.CurvePreferences, "CurveP256")
 	assert.NotContains(t, DefaultTLSOptions.CurvePreferences, "secp256r1")
 
@@ -473,29 +471,25 @@ func TestDefaultAndPQCurvePreferences(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint16(tls.VersionTLS13), strictCfg.MinVersion)
 	assert.Equal(t, []tls.CurveID{
-		tls.X25519MLKEM768,
 		tls.MLKEM1024,
+		tls.X25519MLKEM768,
 	}, strictCfg.CurvePreferences)
 
 	pqCfg, err := buildTLSConfig(Options{
 		MinVersion: "VersionTLS13",
 		CurvePreferences: []string{
-			"X25519MLKEM768",
-			"SecP384r1MLKEM1024",
 			"MLKEM1024",
-			"x25519mlkem768",
-			"secp384r1mlkem1024",
+			"X25519MLKEM768",
 			"mlkem1024",
+			"x25519mlkem768",
 		},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []tls.CurveID{
-		tls.X25519MLKEM768,
-		tls.SecP384r1MLKEM1024,
 		tls.MLKEM1024,
 		tls.X25519MLKEM768,
-		tls.SecP384r1MLKEM1024,
 		tls.MLKEM1024,
+		tls.X25519MLKEM768,
 	}, pqCfg.CurvePreferences)
 
 	// Verify live loopback TLS 1.3 handshake negotiates X25519MLKEM768 and rejects P-256-only clients.

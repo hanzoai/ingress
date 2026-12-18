@@ -35,8 +35,8 @@ var DefaultTLSOptions = Options{
 	ALPNProtocols: []string{"h2", "http/1.1", tlsalpn01.ACMETLS1Protocol},
 	MinVersion:    "VersionTLS13",
 	CipherSuites:  getCipherSuites(),
-	// Post-quantum hybrid key exchange first, then classical fallbacks (zero P-256).
-	CurvePreferences: []string{"X25519MLKEM768", "SecP384r1MLKEM1024", "X25519", "CurveP384"},
+	// Strict post-quantum TLS 1.3 key exchange only (zero EC/P-256/P-384/classical fallback).
+	CurvePreferences: []string{"MLKEM1024", "X25519MLKEM768"},
 }
 
 // StrictPQTLSOptions specifies the edge KEMs. Authentication is enforced by the pq-edge policy.
@@ -44,7 +44,7 @@ var StrictPQTLSOptions = Options{
 	ALPNProtocols:    []string{"h2", "http/1.1"},
 	MinVersion:       "VersionTLS13",
 	CipherSuites:     getCipherSuites(),
-	CurvePreferences: []string{"X25519MLKEM768", "MLKEM1024"},
+	CurvePreferences: []string{"MLKEM1024", "X25519MLKEM768"},
 }
 
 func getCipherSuites() []string {
