@@ -24,6 +24,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -60,14 +61,18 @@ const zapMaxBodyEnv = "INGRESS_ZAP_MAX_BODY_BYTES"
 const (
 	zapRequirePQEnv     = "INGRESS_ZAP_REQUIRE_PQ"
 	zapPurePQEnv        = "INGRESS_ZAP_PURE_PQ"
+	zapProtocolEnv      = "INGRESS_ZAP_PROTOCOL"
 	zapTLSCAEnv         = "INGRESS_ZAP_TLS_CA"
 	zapTLSCertEnv       = "INGRESS_ZAP_TLS_CERT"
 	zapTLSKeyEnv        = "INGRESS_ZAP_TLS_KEY"
 	zapTLSServerNameEnv = "INGRESS_ZAP_TLS_SERVER_NAME"
 	zapTLSInsecureEnv   = "INGRESS_ZAP_TLS_INSECURE_SKIP_VERIFY"
 
-	zapPQScheme  = "zap+pq"
-	zapTLSScheme = "zap+tls"
+	zapPQScheme       = "zap+pq"
+	zapPurePQScheme   = "zap+purepq"
+	zapTLSScheme      = "zap+tls"
+	zapNativeScheme   = "zap+native"
+	zapNativePQScheme = "zap+native+pq"
 
 	defaultZapDialTimeout  = 10 * time.Second
 	defaultZapReadTimeout  = 30 * time.Second
@@ -85,16 +90,20 @@ const defaultMaxZapBodyBytes int64 = 64 << 20
 // the request's destination host:port matches the allowlist (or uses the
 // zap+pq:// scheme); everything else is delegated to the wrapped RoundTripper.
 type zapBackendRoundTripper struct {
-	next       http.RoundTripper
-	allowlist  map[string]struct{}
-	pqAllow    map[string]struct{} // host:port entries marked zap+pq:// or zap+tls://
-	requirePQ  bool                // enforce strict PQ TLS 1.3 (MLKEM1024 / X25519MLKEM768) for all ZAP backends
-	purePQ     bool                // enforce 100% Pure-PQ TLS 1.3 (MLKEM1024 + ML-DSA certs only) for all ZAP backends
-	tlsConfig  *tls.Config         // optional TLS config; whenever non-nil, PQ TLS 1.3 is enforced
-	initErr    error               // fail-closed error if TLS config parsing failed
-	maxBody    int64
-	transports sync.Map // host:port -> *zaphttp.Transport (plaintext)
-	pqClients  sync.Map // host:port -> *pqZapTransport (strict PQ / Pure-PQ TLS 1.3)
+	next          http.RoundTripper
+	allowlist     map[string]struct{}
+	pqAllow       map[string]struct{} // host:port entries marked zap+pq://, zap+purepq://, or zap+tls://
+	purePQAllow   map[string]struct{} // host:port entries marked zap+purepq:// or zap+native+pq://
+	nativeAllow   map[string]struct{} // host:port entries speaking zero-JSON native ZAP (zap+native:// / zap+native+pq://)
+	nativeDefault bool                // INGRESS_ZAP_PROTOCOL=native routes all allowlisted backends via zero-JSON native ZAP
+	requirePQ     bool                // enforce strict PQ TLS 1.3 (MLKEM1024 / X25519MLKEM768) for all ZAP backends
+	purePQ        bool                // enforce 100% Pure-PQ TLS 1.3 (MLKEM1024 + ML-DSA certs only) for all ZAP backends
+	tlsConfig     *tls.Config         // optional TLS config; whenever non-nil, PQ TLS 1.3 is enforced
+	initErr       error               // fail-closed error if TLS config parsing failed
+	maxBody       int64
+	transports    sync.Map // host:port -> *zaphttp.Transport (plaintext)
+	pqClients     sync.Map // host:port -> *pqZapTransport (strict PQ / Pure-PQ TLS 1.3 zap-http)
+	nativeClients sync.Map // host:port -> *pqNativeZapTransport (zero-JSON native Pure-PQ ZAP)
 }
 
 // newZapBackendRoundTripper wraps next. If the env var is empty, it
@@ -106,8 +115,10 @@ func newZapBackendRoundTripper(next http.RoundTripper) http.RoundTripper {
 	}
 	allow := make(map[string]struct{}, len(entries))
 	pqAllow := make(map[string]struct{})
+	purePQAllow := make(map[string]struct{})
+	nativeAllow := make(map[string]struct{})
 	for _, raw := range entries {
-		addr, isPQ := parseZapBackendEntry(raw)
+		addr, isPQ, isPurePQ, isNative := parseZapBackendSpec(raw)
 		if addr == "" {
 			continue
 		}
@@ -115,30 +126,43 @@ func newZapBackendRoundTripper(next http.RoundTripper) http.RoundTripper {
 		if isPQ {
 			pqAllow[addr] = struct{}{}
 		}
+		if isPurePQ {
+			purePQAllow[addr] = struct{}{}
+		}
+		if isNative {
+			nativeAllow[addr] = struct{}{}
+		}
 	}
 	if len(allow) == 0 {
 		return next
 	}
 
-	purePQ := parseEnvBool(os.Getenv(zapPurePQEnv))
+	nativeDefault := strings.EqualFold(strings.TrimSpace(os.Getenv(zapProtocolEnv)), "native")
+	purePQ := parseEnvBool(os.Getenv(zapPurePQEnv)) || len(purePQAllow) > 0
 	requirePQ := parseEnvBool(os.Getenv(zapRequirePQEnv)) || purePQ
-	tlsCfg, initErr := loadZapTLSConfigFromEnv(purePQ)
+	tlsCfg, detectedPurePQ, initErr := loadZapTLSConfigFromEnv(purePQ)
 	if initErr != nil {
 		log.Error().Err(initErr).Msg("[ZAP-BACKEND] failed to load PQ TLS config (failing closed)")
+	}
+	if detectedPurePQ {
+		purePQ = true
 	}
 	if tlsCfg != nil {
 		requirePQ = true
 	}
 
 	return &zapBackendRoundTripper{
-		next:      next,
-		allowlist: allow,
-		pqAllow:   pqAllow,
-		requirePQ: requirePQ,
-		purePQ:    purePQ,
-		tlsConfig: tlsCfg,
-		initErr:   initErr,
-		maxBody:   parseMaxBody(os.Getenv(zapMaxBodyEnv)),
+		next:          next,
+		allowlist:     allow,
+		pqAllow:       pqAllow,
+		purePQAllow:   purePQAllow,
+		nativeAllow:   nativeAllow,
+		nativeDefault: nativeDefault,
+		requirePQ:     requirePQ,
+		purePQ:        purePQ,
+		tlsConfig:     tlsCfg,
+		initErr:       initErr,
+		maxBody:       parseMaxBody(os.Getenv(zapMaxBodyEnv)),
 	}
 }
 
@@ -152,22 +176,34 @@ func parseEnvBool(raw string) bool {
 }
 
 func isZapPQScheme(scheme string) bool {
-	return strings.EqualFold(scheme, zapPQScheme) || strings.EqualFold(scheme, zapTLSScheme)
+	return strings.EqualFold(scheme, zapPQScheme) ||
+		strings.EqualFold(scheme, zapPurePQScheme) ||
+		strings.EqualFold(scheme, zapTLSScheme)
 }
 
-func parseZapBackendEntry(raw string) (addr string, isPQ bool) {
+func isZapNativeScheme(scheme string) bool {
+	return strings.EqualFold(scheme, zapNativeScheme) || strings.EqualFold(scheme, zapNativePQScheme)
+}
+
+func parseZapBackendSpec(raw string) (addr string, isPQ, isPurePQ, isNative bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", false
+		return "", false, false, false
 	}
 	lower := strings.ToLower(s)
 	switch {
+	case strings.HasPrefix(lower, zapNativePQScheme+"://"):
+		return strings.TrimSuffix(s[len(zapNativePQScheme)+3:], "/"), true, true, true
+	case strings.HasPrefix(lower, zapNativeScheme+"://"):
+		return strings.TrimSuffix(s[len(zapNativeScheme)+3:], "/"), true, false, true
+	case strings.HasPrefix(lower, zapPurePQScheme+"://"):
+		return strings.TrimSuffix(s[len(zapPurePQScheme)+3:], "/"), true, true, false
 	case strings.HasPrefix(lower, zapPQScheme+"://"):
-		return strings.TrimSuffix(s[len(zapPQScheme)+3:], "/"), true
+		return strings.TrimSuffix(s[len(zapPQScheme)+3:], "/"), true, false, false
 	case strings.HasPrefix(lower, zapTLSScheme+"://"):
-		return strings.TrimSuffix(s[len(zapTLSScheme)+3:], "/"), true
+		return strings.TrimSuffix(s[len(zapTLSScheme)+3:], "/"), true, false, false
 	default:
-		return s, false
+		return s, false, false, false
 	}
 }
 
@@ -193,7 +229,61 @@ func validateZapPurePQCerts(cfg *tls.Config) error {
 	return nil
 }
 
-func loadZapTLSConfigFromEnv(purePQ bool) (*tls.Config, error) {
+func hasPQLeafCert(cfg *tls.Config) bool {
+	if cfg == nil || len(cfg.Certificates) == 0 {
+		return false
+	}
+	for _, cert := range cfg.Certificates {
+		if len(cert.Certificate) == 0 {
+			continue
+		}
+		parsed, err := x509.ParseCertificate(cert.Certificate[0])
+		if err == nil && zaptransport.IsPQCert(parsed) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateZapPurePQCA(ca string) error {
+	if ca == "" {
+		return nil
+	}
+	pemBytes := []byte(ca)
+	if !strings.Contains(ca, "-----BEGIN") {
+		var err error
+		pemBytes, err = os.ReadFile(ca)
+		if err != nil {
+			return fmt.Errorf("%w: zap-backend read CA %s: %v", zaptransport.ErrPurePQRequired, ca, err)
+		}
+	}
+	found := 0
+	for len(pemBytes) > 0 {
+		var block *pem.Block
+		block, pemBytes = pem.Decode(pemBytes)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		parsed, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return fmt.Errorf("%w: zap-backend parse CA cert[%d]: %v", zaptransport.ErrPurePQRequired, found, err)
+		}
+		if !zaptransport.IsPQCert(parsed) {
+			return fmt.Errorf("%w: zap-backend CA cert[%d] uses %v/%v, want FIPS 204 ML-DSA",
+				zaptransport.ErrPurePQRequired, found, parsed.PublicKeyAlgorithm, parsed.SignatureAlgorithm)
+		}
+		found++
+	}
+	if found == 0 {
+		return fmt.Errorf("%w: zap-backend CA bundle contains no certificates", zaptransport.ErrPurePQRequired)
+	}
+	return nil
+}
+
+func loadZapTLSConfigFromEnv(purePQ bool) (*tls.Config, bool, error) {
 	ca := strings.TrimSpace(os.Getenv(zapTLSCAEnv))
 	cert := strings.TrimSpace(os.Getenv(zapTLSCertEnv))
 	key := strings.TrimSpace(os.Getenv(zapTLSKeyEnv))
@@ -201,7 +291,10 @@ func loadZapTLSConfigFromEnv(purePQ bool) (*tls.Config, error) {
 	insecure := parseEnvBool(os.Getenv(zapTLSInsecureEnv))
 
 	if ca == "" && cert == "" && key == "" && serverName == "" && !insecure {
-		return nil, nil
+		return nil, purePQ, nil
+	}
+	if (cert == "") != (key == "") {
+		return nil, purePQ, errors.New("zap-backend: INGRESS_ZAP_TLS_CERT and INGRESS_ZAP_TLS_KEY must both be set")
 	}
 
 	clientTLS := &types.ClientTLS{
@@ -212,19 +305,28 @@ func loadZapTLSConfigFromEnv(purePQ bool) (*tls.Config, error) {
 	}
 	base, err := clientTLS.CreateTLSConfig(context.Background())
 	if err != nil {
-		return nil, fmt.Errorf("zap-backend: load TLS config: %w", err)
+		return nil, purePQ, fmt.Errorf("zap-backend: load TLS config: %w", err)
 	}
 	if base == nil {
 		base = &tls.Config{}
 	}
 	base.ServerName = serverName
+
+	// Auto-enforce Pure-PQ fail-closed when an ML-DSA client cert (e.g.
+	// Secret/hanzo-pq-zap-tls) is configured, unless explicitly opted out.
+	if !purePQ && hasPQLeafCert(base) {
+		purePQ = true
+	}
 	if purePQ {
 		if err := validateZapPurePQCerts(base); err != nil {
-			return nil, err
+			return nil, true, err
 		}
-		return zaptransport.PurePQTLSConfig(base), nil
+		if err := validateZapPurePQCA(ca); err != nil {
+			return nil, true, err
+		}
+		return zaptransport.PurePQTLSConfig(base), true, nil
 	}
-	return zaptransport.PQTLSConfig(base), nil
+	return zaptransport.PQTLSConfig(base), false, nil
 }
 
 // parseMaxBody parses the body-cap env; falls back to the default on empty or
@@ -277,17 +379,30 @@ func (z *zapBackendRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	if z.initErr != nil {
 		return nil, z.initErr
 	}
+	// Preserve WebSockets and HTTP protocol upgrades verbatim via the wrapped
+	// transport so raw connection hijacking works uninterrupted.
+	if isUpgradeRequest(req) {
+		return z.next.RoundTrip(req)
+	}
 	addr := backendAddr(req)
+	if req.URL != nil && isZapNativeScheme(req.URL.Scheme) {
+		pure := z.purePQ || strings.EqualFold(req.URL.Scheme, zapNativePQScheme)
+		return z.nativeTransportFor(addr, pure).RoundTrip(req)
+	}
 	if req.URL != nil && isZapPQScheme(req.URL.Scheme) {
+		pure := z.purePQ || strings.EqualFold(req.URL.Scheme, zapPurePQScheme)
 		log.Info().Str("addr", addr).Str("path", req.URL.Path).
 			Msg("[ZAP-BACKEND] dialing via zap-http over PQ TLS 1.3 (scheme)")
-		return z.dialZapPQ(z.pqTransportFor(addr), req)
+		return z.dialZapPQ(z.pqTransportFor(addr, pure), req)
 	}
 	if _, ok := z.allowlist[addr]; ok {
+		if z.useNativeForExact(addr) {
+			return z.nativeTransportFor(addr, z.usePurePQForExact(addr)).RoundTrip(req)
+		}
 		if z.usePQForExact(addr) {
 			log.Info().Str("addr", addr).Str("path", req.URL.Path).
 				Msg("[ZAP-BACKEND] dialing via zap-http over PQ TLS 1.3 (exact match)")
-			return z.dialZapPQ(z.pqTransportFor(addr), req)
+			return z.dialZapPQ(z.pqTransportFor(addr, z.usePurePQForExact(addr)), req)
 		}
 		log.Info().Str("addr", addr).Str("path", req.URL.Path).
 			Msg("[ZAP-BACKEND] dialing via zap-http (exact match)")
@@ -295,10 +410,13 @@ func (z *zapBackendRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 		return z.dialZap(t, req)
 	}
 	if z.matchPort(addr) {
+		if z.useNativeForPort(addr) {
+			return z.nativeTransportFor(addr, z.usePurePQForPort(addr)).RoundTrip(req)
+		}
 		if z.usePQForPort(addr) {
 			log.Info().Str("addr", addr).Str("path", req.URL.Path).
 				Msg("[ZAP-BACKEND] dialing via zap-http over PQ TLS 1.3 (port match)")
-			return z.dialZapPQ(z.pqTransportFor(addr), req)
+			return z.dialZapPQ(z.pqTransportFor(addr, z.usePurePQForPort(addr)), req)
 		}
 		log.Info().Str("addr", addr).Str("path", req.URL.Path).
 			Msg("[ZAP-BACKEND] dialing via zap-http (port match)")
@@ -306,6 +424,54 @@ func (z *zapBackendRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 		return z.dialZap(t, req)
 	}
 	return z.next.RoundTrip(req)
+}
+
+func (z *zapBackendRoundTripper) usePurePQForExact(addr string) bool {
+	if z.purePQ {
+		return true
+	}
+	_, ok := z.purePQAllow[addr]
+	return ok
+}
+
+func (z *zapBackendRoundTripper) usePurePQForPort(addr string) bool {
+	if z.purePQ {
+		return true
+	}
+	_, port, ok := splitHostPort(addr)
+	if !ok {
+		return false
+	}
+	for entry := range z.purePQAllow {
+		if _, p, ok := splitHostPort(entry); ok && p == port {
+			return true
+		}
+	}
+	return false
+}
+
+func (z *zapBackendRoundTripper) useNativeForExact(addr string) bool {
+	if z.nativeDefault {
+		return true
+	}
+	_, ok := z.nativeAllow[addr]
+	return ok
+}
+
+func (z *zapBackendRoundTripper) useNativeForPort(addr string) bool {
+	if z.nativeDefault {
+		return true
+	}
+	_, port, ok := splitHostPort(addr)
+	if !ok {
+		return false
+	}
+	for entry := range z.nativeAllow {
+		if _, p, ok := splitHostPort(entry); ok && p == port {
+			return true
+		}
+	}
+	return false
 }
 
 func (z *zapBackendRoundTripper) usePQForExact(addr string) bool {
@@ -331,6 +497,26 @@ func (z *zapBackendRoundTripper) usePQForPort(addr string) bool {
 		}
 	}
 	return false
+}
+
+// CloseIdleConnections closes all idle pooled ZAP connections across
+// zap-http and native Pure-PQ transports and delegates to next if supported.
+func (z *zapBackendRoundTripper) CloseIdleConnections() {
+	z.pqClients.Range(func(_, v any) bool {
+		if t, ok := v.(*pqZapTransport); ok {
+			t.CloseIdle()
+		}
+		return true
+	})
+	z.nativeClients.Range(func(_, v any) bool {
+		if t, ok := v.(*pqNativeZapTransport); ok {
+			t.CloseIdle()
+		}
+		return true
+	})
+	if ci, ok := z.next.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
 }
 
 // matchPort returns true when the request's port matches the port of
@@ -375,17 +561,36 @@ func (z *zapBackendRoundTripper) transportFor(addr string) *zaphttp.Transport {
 
 // pqTransportFor returns a per-addr strict PQ (or Pure-PQ) TLS 1.3 ZAP-HTTP
 // transport, lazily created.
-func (z *zapBackendRoundTripper) pqTransportFor(addr string) *pqZapTransport {
-	if v, ok := z.pqClients.Load(addr); ok {
+func (z *zapBackendRoundTripper) pqTransportFor(addr string, purePQ bool) *pqZapTransport {
+	key := addr
+	if purePQ {
+		key = "pure:" + addr
+	}
+	if v, ok := z.pqClients.Load(key); ok {
 		return v.(*pqZapTransport)
 	}
-	t := newPQZapTransport(addr, z.tlsConfig, z.purePQ)
-	actual, _ := z.pqClients.LoadOrStore(addr, t)
+	t := newPQZapTransport(addr, z.tlsConfig, purePQ)
+	actual, _ := z.pqClients.LoadOrStore(key, t)
 	return actual.(*pqZapTransport)
 }
 
+// nativeTransportFor returns a per-addr zero-JSON native Pure-PQ ZAP transport.
+func (z *zapBackendRoundTripper) nativeTransportFor(addr string, purePQ bool) *pqNativeZapTransport {
+	key := addr
+	if purePQ {
+		key = "pure:" + addr
+	}
+	if v, ok := z.nativeClients.Load(key); ok {
+		return v.(*pqNativeZapTransport)
+	}
+	t := newPQNativeZapTransport(addr, z.tlsConfig, purePQ, z.maxBody)
+	actual, _ := z.nativeClients.LoadOrStore(key, t)
+	return actual.(*pqNativeZapTransport)
+}
+
 // dialZapPQ performs one ZAP-HTTP exchange over a strict Post-Quantum TLS 1.3
-// (X25519MLKEM768) connection verified with zaptransport.VerifyPQTLSState.
+// connection, returning streaming FrameResponseHead replies incrementally with
+// zero buffering-until-EOF, genuine backpressure, and immediate ctx cancellation.
 func (z *zapBackendRoundTripper) dialZapPQ(t *pqZapTransport, req *http.Request) (*http.Response, error) {
 	if err := req.Context().Err(); err != nil {
 		return nil, err
@@ -397,13 +602,7 @@ func (z *zapBackendRoundTripper) dialZapPQ(t *pqZapTransport, req *http.Request)
 		return nil, err
 	}
 
-	fresp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseResponse(fresp)
-	if err := t.DoContext(req.Context(), freq, fresp); err != nil {
-		return nil, err
-	}
-
-	return fastToHTTPResponse(fresp, req), nil
+	return t.DoStream(req.Context(), req, freq)
 }
 
 type pqPooledConn struct {
@@ -506,6 +705,18 @@ func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error)
 	}, nil
 }
 
+func (t *pqZapTransport) CloseIdle() {
+	t.mu.Lock()
+	idle := t.idle
+	t.idle = nil
+	t.mu.Unlock()
+	for _, pc := range idle {
+		if pc != nil && pc.c != nil {
+			_ = pc.c.Close()
+		}
+	}
+}
+
 func (t *pqZapTransport) releaseConn(pc *pqPooledConn) {
 	t.mu.Lock()
 	if len(t.idle) >= t.maxIdleConns {
@@ -517,27 +728,32 @@ func (t *pqZapTransport) releaseConn(pc *pqPooledConn) {
 	t.mu.Unlock()
 }
 
-func (t *pqZapTransport) DoContext(ctx context.Context, req *fasthttp.Request, resp *fasthttp.Response) error {
+// DoStream sends freq over strict PQ / Pure-PQ TLS 1.3. For unary responses it
+// returns a buffered *http.Response and immediately recycles the connection.
+// For streaming responses (zaphttp.FrameResponseHead), it returns IMMEDIATELY
+// with an incremental pqZapStreamBody (zero buffering-until-EOF, real TCP/TLS
+// backpressure, immediate ctx cancellation, pool recycle only on clean FrameEnd).
+func (t *pqZapTransport) DoStream(ctx context.Context, req *http.Request, freq *fasthttp.Request) (*http.Response, error) {
 	if err := ctx.Err(); err != nil {
-		return context.Cause(ctx)
+		return nil, context.Cause(ctx)
 	}
 	pc, err := t.acquireConn(ctx)
 	if err != nil {
-		return fmt.Errorf("zap-backend: pq dial %s: %w", t.addr, err)
+		return nil, fmt.Errorf("zap-backend: pq dial %s: %w", t.addr, err)
 	}
 	conn, br := pc.c, pc.br
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	fail := func(err error) error {
+	fail := func(err error) (*http.Response, error) {
 		stop()
 		_ = conn.Close()
 		if ctx.Err() != nil {
-			return context.Cause(ctx)
+			return nil, context.Cause(ctx)
 		}
-		return err
+		return nil, err
 	}
 
 	pc.wbuf = append(pc.wbuf[:0], 0, 0, 0, 0)
-	pc.wbuf, err = zaphttp.AppendRequest(pc.wbuf, req)
+	pc.wbuf, err = zaphttp.AppendRequest(pc.wbuf, freq)
 	if err != nil {
 		return fail(err)
 	}
@@ -574,51 +790,192 @@ func (t *pqZapTransport) DoContext(ctx context.Context, req *fasthttp.Request, r
 		return fail(fmt.Errorf("zap-backend: inspect response frame: %w", err))
 	}
 
+	fresp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(fresp)
+
 	if ft == zaphttp.FrameResponseHead {
-		if err := zaphttp.UnmarshalResponseHead(pc.rbuf, resp); err != nil {
+		if err := zaphttp.UnmarshalResponseHead(pc.rbuf, fresp); err != nil {
 			return fail(fmt.Errorf("zap-backend: unmarshal response head: %w", err))
 		}
-		var streamed []byte
-		for {
-			pc.rbuf, err = readZapFrameInto(br, pc.rbuf)
-			if err != nil {
-				return fail(fmt.Errorf("zap-backend: read stream frame: %w", err))
-			}
-			sft, err := zaphttp.FrameTypeOf(pc.rbuf)
-			if err != nil {
-				return fail(fmt.Errorf("zap-backend: inspect stream frame: %w", err))
-			}
-			switch sft {
-			case zaphttp.FrameData:
-				chunk, err := zaphttp.DataChunkOf(pc.rbuf)
-				if err != nil {
-					return fail(err)
-				}
-				if uint64(len(streamed)+len(chunk)) > zaphttp.MaxFrameSize {
-					return fail(fmt.Errorf("zap-backend: streamed response exceeds %d bytes", zaphttp.MaxFrameSize))
-				}
-				streamed = append(streamed, chunk...)
-			case zaphttp.FrameEnd:
-				resp.SetBody(streamed)
-				goto done
-			default:
-				return fail(fmt.Errorf("zap-backend: unexpected frame %#x mid-stream", sft))
-			}
+		resp := fastToHTTPResponseHead(fresp, req)
+		resp.ContentLength = -1
+		resp.Body = &pqZapStreamBody{
+			t:    t,
+			pc:   pc,
+			ctx:  ctx,
+			stop: stop,
 		}
+		return resp, nil
 	}
 
-	if err := zaphttp.UnmarshalResponse(pc.rbuf, resp); err != nil {
+	if err := zaphttp.UnmarshalResponse(pc.rbuf, fresp); err != nil {
 		return fail(fmt.Errorf("zap-backend: unmarshal response: %w", err))
 	}
-
-done:
+	resp := fastToHTTPResponse(fresp, req)
 	if !stop() {
 		_ = conn.Close()
-		return context.Cause(ctx)
+		return nil, context.Cause(ctx)
 	}
 	_ = conn.SetDeadline(time.Time{})
 	t.releaseConn(pc)
+	return resp, nil
+}
+
+// pqZapStreamBody streams zaphttp.FrameData chunks incrementally off a pooled
+// PQ TLS 1.3 connection on demand. It never buffers the full stream in memory,
+// propagates downstream backpressure to the upstream TCP/TLS window, cancels
+// immediately on ctx.Done(), and returns pc to the idle pool ONLY upon clean
+// FrameEnd.
+type pqZapStreamBody struct {
+	t       *pqZapTransport
+	pc      *pqPooledConn
+	ctx     context.Context
+	stop    func() bool
+	pending []byte
+	eof     bool
+	closed  bool
+	mu      sync.Mutex
+}
+
+func (b *pqZapStreamBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if len(b.pending) > 0 {
+		n := copy(p, b.pending)
+		b.pending = b.pending[n:]
+		return n, nil
+	}
+	if b.eof {
+		return 0, io.EOF
+	}
+	if b.closed {
+		return 0, io.ErrClosedPipe
+	}
+	if err := b.ctx.Err(); err != nil {
+		b.abortLocked()
+		return 0, context.Cause(b.ctx)
+	}
+
+	for {
+		if b.t.readTimeout > 0 {
+			rd := time.Now().Add(b.t.readTimeout)
+			if d, ok := b.ctx.Deadline(); ok && d.Before(rd) {
+				rd = d
+			}
+			_ = b.pc.c.SetReadDeadline(rd)
+		}
+		var err error
+		b.pc.rbuf, err = readZapFrameInto(b.pc.br, b.pc.rbuf)
+		if err != nil {
+			b.abortLocked()
+			if b.ctx.Err() != nil {
+				return 0, context.Cause(b.ctx)
+			}
+			return 0, fmt.Errorf("zap-backend: read stream frame: %w", err)
+		}
+		sft, err := zaphttp.FrameTypeOf(b.pc.rbuf)
+		if err != nil {
+			b.abortLocked()
+			return 0, fmt.Errorf("zap-backend: inspect stream frame: %w", err)
+		}
+		switch sft {
+		case zaphttp.FrameData:
+			chunk, err := zaphttp.DataChunkOf(b.pc.rbuf)
+			if err != nil {
+				b.abortLocked()
+				return 0, err
+			}
+			if len(chunk) == 0 {
+				continue
+			}
+			n := copy(p, chunk)
+			if n < len(chunk) {
+				b.pending = append(b.pending[:0], chunk[n:]...)
+			}
+			return n, nil
+		case zaphttp.FrameEnd:
+			b.finishCleanLocked()
+			return 0, io.EOF
+		default:
+			b.abortLocked()
+			return 0, fmt.Errorf("zap-backend: unexpected frame %#x mid-stream", sft)
+		}
+	}
+}
+
+func (b *pqZapStreamBody) finishCleanLocked() {
+	if b.eof {
+		return
+	}
+	b.eof = true
+	if b.pc != nil {
+		if b.stop != nil && !b.stop() {
+			_ = b.pc.c.Close()
+		} else {
+			_ = b.pc.c.SetDeadline(time.Time{})
+			b.t.releaseConn(b.pc)
+		}
+		b.pc = nil
+	}
+}
+
+func (b *pqZapStreamBody) abortLocked() {
+	b.closed = true
+	b.eof = true
+	if b.stop != nil {
+		b.stop()
+	}
+	if b.pc != nil {
+		_ = b.pc.c.Close()
+		b.pc = nil
+	}
+}
+
+func (b *pqZapStreamBody) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
+	if b.eof {
+		b.closed = true
+		return nil
+	}
+	b.abortLocked()
 	return nil
+}
+
+func fastToHTTPResponseHead(fresp *fasthttp.Response, req *http.Request) *http.Response {
+	status := fresp.StatusCode()
+	if status == 0 {
+		status = http.StatusOK
+	}
+	reason := string(fresp.Header.StatusMessage())
+	if reason == "" {
+		reason = http.StatusText(status)
+	}
+	proto := string(fresp.Header.Protocol())
+	if proto == "" {
+		proto = zapHTTPProto
+	}
+	header := make(http.Header)
+	fresp.Header.VisitAll(func(key, value []byte) {
+		k := textproto.CanonicalMIMEHeaderKey(string(key))
+		if k == "Content-Length" || k == "Trailer" {
+			return
+		}
+		header[k] = append(header[k], string(value))
+	})
+	return &http.Response{
+		Status:     strconv.Itoa(status) + " " + reason,
+		StatusCode: status,
+		Proto:      proto,
+		ProtoMajor: 1,
+		ProtoMinor: 0,
+		Header:     header,
+		Request:    req,
+	}
 }
 
 func readZapFrameInto(r *bufio.Reader, buf []byte) ([]byte, error) {

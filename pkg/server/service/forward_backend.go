@@ -14,7 +14,7 @@
 //   - forward_backend.go routes by request-path prefix over
 //     lux.network/zap/forward — it packages the request into the
 //     Forward ENVELOPE that the gateway-relay (forward.Relay) authenticates
-//     and forwards. The gateway-relay speaks the luxfi/zap Forward protocol,
+//     and forwards. The gateway-relay speaks the lux.network/zap Forward protocol,
 //     not zaphttp, so this needs forward.Forwarder, not zaphttp.Transport.
 //
 // TLS termination is unaffected: the ingress still terminates the client TLS at
@@ -39,7 +39,9 @@
 package service
 
 import (
+	"crypto/tls"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -47,6 +49,7 @@ import (
 
 	zaplib "lux.network/zap"
 	"lux.network/zap/forward"
+	zaptransport "zap-proto.io/go/transport"
 
 	"github.com/rs/zerolog/log"
 )
@@ -79,9 +82,11 @@ const (
 // forward.Forwarder (one ZAP node + one learned peer), created lazily on
 // first matching request and reused.
 type forwardBackendRoundTripper struct {
-	next     http.RoundTripper
-	gwAddr   string   // gateway-relay ZAP node addr (host:port)
-	prefixes []string // path-prefix allowlist, longest-first irrelevant (HasPrefix)
+	next      http.RoundTripper
+	gwAddr    string      // gateway-relay ZAP node addr (host:port)
+	prefixes  []string    // path-prefix allowlist, longest-first irrelevant (HasPrefix)
+	tlsConfig *tls.Config // optional strict PQ / Pure-PQ TLS 1.3 config
+	initErr   error       // fail-closed error if PQ TLS bundle loading failed
 
 	// nodes caches the singleton node+peer keyed by gwAddr (a sync.Map,
 	// mirroring the gateway's getOrCreateNode caching idiom). The value is
@@ -106,7 +111,7 @@ type forwardPeer struct {
 // over next, outermost first:
 //
 //  1. Forward leg (this file) — path-prefix routing of AI requests into the
-//     HIP-0110 Forward envelope to the gateway-relay (luxfi/zap/forward).
+//     HIP-0110 Forward envelope to the gateway-relay (lux.network/zap/forward).
 //  2. ZAP-backend leg (zap_backend.go) — host:port routing of selected
 //     backends over zaphttp (zap-proto.io/http).
 //
@@ -127,19 +132,39 @@ func newZapEdgeRoundTripper(next http.RoundTripper) http.RoundTripper {
 // returns next unchanged so the call site stays oblivious — the Forward leg
 // is opt-in and default-off (additive, non-breaking).
 func newForwardBackendRoundTripper(next http.RoundTripper) http.RoundTripper {
-	gwAddr := strings.TrimSpace(os.Getenv(forwardZapAddrEnv))
+	rawAddr := strings.TrimSpace(os.Getenv(forwardZapAddrEnv))
 	prefixes := parseForwardRoutes(os.Getenv(forwardRoutesEnv))
-	if gwAddr == "" || len(prefixes) == 0 {
+	if rawAddr == "" || len(prefixes) == 0 {
 		return next
+	}
+	gwAddr, isPQ, isPurePQ, _ := parseZapBackendSpec(rawAddr)
+	purePQ := isPurePQ || parseEnvBool(os.Getenv(zapPurePQEnv))
+	tlsCfg, detectedPure, initErr := loadZapTLSConfigFromEnv(purePQ)
+	if detectedPure {
+		purePQ = true
+	}
+	if initErr != nil {
+		log.Error().Err(initErr).Msg("[FORWARD-BACKEND] failed to load PQ TLS config (failing closed)")
+	}
+	if tlsCfg == nil && (isPQ || purePQ || parseEnvBool(os.Getenv(zapRequirePQEnv))) {
+		if purePQ {
+			tlsCfg = zaptransport.PurePQTLSConfig(nil)
+		} else {
+			tlsCfg = zaptransport.PQTLSConfig(nil)
+		}
 	}
 	log.Info().
 		Str("gateway", gwAddr).
 		Strs("routes", prefixes).
+		Bool("pq_tls", tlsCfg != nil).
+		Bool("pure_pq", purePQ).
 		Msg("[FORWARD-BACKEND] AI routes will tunnel to gateway-relay over ZAP Forward")
 	return &forwardBackendRoundTripper{
-		next:     next,
-		gwAddr:   gwAddr,
-		prefixes: prefixes,
+		next:      next,
+		gwAddr:    gwAddr,
+		prefixes:  prefixes,
+		tlsConfig: tlsCfg,
+		initErr:   initErr,
 	}
 }
 
@@ -177,12 +202,18 @@ func (f *forwardBackendRoundTripper) matchPath(path string) bool {
 // matching request whose ZAP dial failed fails closed (502) rather than
 // silently downgrading to net/http and bypassing the gateway.
 func (f *forwardBackendRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if isUpgradeRequest(req) {
+		return f.next.RoundTrip(req)
+	}
 	path := "/"
 	if req.URL != nil && req.URL.Path != "" {
 		path = req.URL.Path
 	}
 	if !f.matchPath(path) {
 		return f.next.RoundTrip(req)
+	}
+	if f.initErr != nil {
+		return nil, f.initErr
 	}
 
 	peer := f.peer()
@@ -263,10 +294,20 @@ func (f *forwardBackendRoundTripper) peer() *forwardPeer {
 // learning its NodeID for the Forwarder.Peer. NoDiscovery is set: the edge
 // reaches the gateway by its configured address, not via mDNS.
 func (f *forwardBackendRoundTripper) dial() *forwardPeer {
+	tlsCfg := f.tlsConfig
+	if tlsCfg != nil {
+		tlsCfg = tlsCfg.Clone()
+		if tlsCfg.ServerName == "" && !tlsCfg.InsecureSkipVerify {
+			if host, _, err := net.SplitHostPort(f.gwAddr); err == nil && host != "" {
+				tlsCfg.ServerName = host
+			}
+		}
+	}
 	node := zaplib.NewNode(zaplib.NodeConfig{
 		NodeID:      forwardNodeID,
 		Port:        forwardNodePort,
 		NoDiscovery: true,
+		TLS:         tlsCfg,
 		Logger:      slog.Default(),
 	})
 	if err := node.Start(); err != nil {

@@ -32,6 +32,7 @@ type Middleware struct {
 	IPAllowList       *IPAllowList       `json:"ipAllowList,omitempty" toml:"ipAllowList,omitempty" yaml:"ipAllowList,omitempty" export:"true"`
 	GeoBlock          *GeoBlock          `json:"geoBlock,omitempty" toml:"geoBlock,omitempty" yaml:"geoBlock,omitempty" export:"true"`
 	GoVanity          *GoVanity          `json:"goVanity,omitempty" toml:"goVanity,omitempty" yaml:"goVanity,omitempty" export:"true"`
+	GatewayEdge       *GatewayEdge       `json:"gatewayEdge,omitempty" toml:"gatewayEdge,omitempty" yaml:"gatewayEdge,omitempty" export:"true"`
 	Headers           *Headers           `json:"headers,omitempty" toml:"headers,omitempty" yaml:"headers,omitempty" export:"true"`
 	EncodedCharacters *EncodedCharacters `json:"encodedCharacters,omitempty" toml:"encodedCharacters,omitempty" yaml:"encodedCharacters,omitempty" export:"true"`
 	Errors            *ErrorPage         `json:"errors,omitempty" toml:"errors,omitempty" yaml:"errors,omitempty" export:"true"`
@@ -1089,4 +1090,46 @@ type GoVanityOrg struct {
 	CacheControl string `json:"cacheControl,omitempty" toml:"cacheControl,omitempty" yaml:"cacheControl,omitempty" export:"true"`
 	// RepoOverrides maps import path slugs to custom repository names for this domain.
 	RepoOverrides map[string]string `json:"repoOverrides,omitempty" toml:"repoOverrides,omitempty" yaml:"repoOverrides,omitempty" export:"true"`
+}
+
+// +k8s:deepcopy-gen=true
+
+// GatewayEdge composes the stateless Hanzo Gateway API boundary
+// (github.com/hanzoai/gateway/v2/edge) directly inside Hanzo Ingress with zero
+// extra network hop: CORS, IAM JWT/JWKS validation, forged identity stripping,
+// and single-charge edge rate limiting.
+type GatewayEdge struct {
+	// AuthEnabled toggles IAM JWT verification (default true). Forged identity
+	// headers are always stripped regardless of this setting.
+	AuthEnabled *bool `json:"authEnabled,omitempty" toml:"authEnabled,omitempty" yaml:"authEnabled,omitempty" export:"true"`
+	// RequireAuth rejects requests without a credential with 401 when true.
+	RequireAuth bool `json:"requireAuth,omitempty" toml:"requireAuth,omitempty" yaml:"requireAuth,omitempty" export:"true"`
+	// ForwardOrg preserves inbound X-Org-Id intent when AuthEnabled is false.
+	ForwardOrg bool `json:"forwardOrg,omitempty" toml:"forwardOrg,omitempty" yaml:"forwardOrg,omitempty" export:"true"`
+	// JWKSURL overrides the IAM JWKS endpoint.
+	JWKSURL string `json:"jwksURL,omitempty" toml:"jwksURL,omitempty" yaml:"jwksURL,omitempty" export:"true"`
+	// Issuers overrides the trusted JWT issuer allowlist.
+	Issuers []string `json:"issuers,omitempty" toml:"issuers,omitempty" yaml:"issuers,omitempty" export:"true"`
+	// Audiences overrides the acceptable JWT audience allowlist.
+	Audiences []string `json:"audiences,omitempty" toml:"audiences,omitempty" yaml:"audiences,omitempty" export:"true"`
+	// JWKSTTL overrides the JWKS cache TTL duration (e.g. "5m").
+	JWKSTTL string `json:"jwksTTL,omitempty" toml:"jwksTTL,omitempty" yaml:"jwksTTL,omitempty" export:"true"`
+	// PublicPaths lists URL path prefixes that bypass IAM auth after stripping.
+	PublicPaths []string `json:"publicPaths,omitempty" toml:"publicPaths,omitempty" yaml:"publicPaths,omitempty" export:"true"`
+	// PublicHosts lists hostnames that bypass IAM auth after stripping.
+	PublicHosts []string `json:"publicHosts,omitempty" toml:"publicHosts,omitempty" yaml:"publicHosts,omitempty" export:"true"`
+	// DisableCORS skips credentialed CORS handling when true.
+	DisableCORS bool `json:"disableCORS,omitempty" toml:"disableCORS,omitempty" yaml:"disableCORS,omitempty" export:"true"`
+	// CORSOrigins appends exact scheme://host[:port] origins to the credentialed allowlist.
+	CORSOrigins []string `json:"corsOrigins,omitempty" toml:"corsOrigins,omitempty" yaml:"corsOrigins,omitempty" export:"true"`
+	// CORSExposeHeaders sets Access-Control-Expose-Headers on admitted responses.
+	CORSExposeHeaders string `json:"corsExposeHeaders,omitempty" toml:"corsExposeHeaders,omitempty" yaml:"corsExposeHeaders,omitempty" export:"true"`
+	// RateLimitPerIP caps requests per client IP per RateLimitWindow (0 disables).
+	RateLimitPerIP int `json:"rateLimitPerIP,omitempty" toml:"rateLimitPerIP,omitempty" yaml:"rateLimitPerIP,omitempty" export:"true"`
+	// RateLimitGlobal caps total requests across all IPs per RateLimitWindow (0 disables).
+	RateLimitGlobal int `json:"rateLimitGlobal,omitempty" toml:"rateLimitGlobal,omitempty" yaml:"rateLimitGlobal,omitempty" export:"true"`
+	// RateLimitWindow sets the sliding-window duration (default "1m").
+	RateLimitWindow string `json:"rateLimitWindow,omitempty" toml:"rateLimitWindow,omitempty" yaml:"rateLimitWindow,omitempty" export:"true"`
+	// MaxBodyBytes bounds inbound request bodies via http.MaxBytesReader (0 = unbounded).
+	MaxBodyBytes int64 `json:"maxBodyBytes,omitempty" toml:"maxBodyBytes,omitempty" yaml:"maxBodyBytes,omitempty" export:"true"`
 }

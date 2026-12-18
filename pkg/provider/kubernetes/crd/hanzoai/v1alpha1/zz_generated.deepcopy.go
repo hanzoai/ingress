@@ -1075,6 +1075,11 @@ func (in *MiddlewareSpec) DeepCopyInto(out *MiddlewareSpec) {
 		*out = new(dynamic.GoVanity)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.GatewayEdge != nil {
+		in, out := &in.GatewayEdge, &out.GatewayEdge
+		*out = new(dynamic.GatewayEdge)
+		(*in).DeepCopyInto(*out)
+	}
 	if in.WAF != nil {
 		in, out := &in.WAF, &out.WAF
 		*out = new(dynamic.WAF)
