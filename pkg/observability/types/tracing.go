@@ -1,7 +1,7 @@
 package types
 
 import (
-	luxtrace "github.com/luxfi/trace"
+	luxtrace "lux.network/trace"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"strings"
 	"context"

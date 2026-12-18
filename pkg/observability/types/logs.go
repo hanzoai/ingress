@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	luxlog "github.com/luxfi/log"
+	luxlog "lux.network/log"
 	"context"
 	"github.com/hanzoai/ingress-parser/types"
 	otelsdk "go.opentelemetry.io/otel/sdk/log"
