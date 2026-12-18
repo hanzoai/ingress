@@ -29,22 +29,12 @@ var (
 		`VersionTLS13`: tls.VersionTLS13,
 	}
 
-	// CurveIDs excludes P-256 in both standalone and hybrid groups.
-	// Available CurveIDs defined at https://godoc.org/crypto/tls#CurveID,
-	// also allowing rfc names defined at https://tools.ietf.org/html/rfc8446#section-4.2.7
+	// CurveIDs enforces post-quantum TLS 1.3 key exchange only — zero classical EC/P-256/P-384/P-521.
 	CurveIDs = map[string]tls.CurveID{
-		`secp384r1`:          tls.CurveP384,
-		`CurveP384`:          tls.CurveP384,
-		`secp521r1`:          tls.CurveP521,
-		`CurveP521`:          tls.CurveP521,
-		`x25519`:             tls.X25519,
-		`X25519`:             tls.X25519,
-		`x25519mlkem768`:     tls.X25519MLKEM768,
-		`X25519MLKEM768`:     tls.X25519MLKEM768,
-		`secp384r1mlkem1024`: tls.SecP384r1MLKEM1024,
-		`SecP384r1MLKEM1024`: tls.SecP384r1MLKEM1024,
-		`mlkem1024`:          tls.MLKEM1024,
-		`MLKEM1024`:          tls.MLKEM1024,
+		`x25519mlkem768`: tls.X25519MLKEM768,
+		`X25519MLKEM768`: tls.X25519MLKEM768,
+		`mlkem1024`:      tls.MLKEM1024,
+		`MLKEM1024`:      tls.MLKEM1024,
 	}
 )
 
