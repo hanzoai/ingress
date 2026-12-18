@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	zaplib "github.com/luxfi/zap"
-	"github.com/luxfi/zap/forward"
+	zaplib "lux.network/zap"
+	"lux.network/zap/forward"
 )
 
 // pickFreePort returns an OS-assigned free TCP port. Mirrors luxfi/zap's

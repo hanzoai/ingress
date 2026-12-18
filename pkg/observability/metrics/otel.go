@@ -1,8 +1,8 @@
 package metrics
 
 import (
-	luxmetric "github.com/luxfi/metric"
-	luxmetricotel "github.com/luxfi/metric/otel"
+	luxmetric "lux.network/metric"
+	luxmetricotel "lux.network/metric/otel"
 	"strings"
 	"context"
 	"fmt"

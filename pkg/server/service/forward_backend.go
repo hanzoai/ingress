@@ -1,5 +1,5 @@
 // Package service: forward_backend wires the canonical HIP-0110
-// "HTTP-over-ZAP" Forward contract (github.com/luxfi/zap/forward) for
+// "HTTP-over-ZAP" Forward contract (lux.network/zap/forward) for
 // selected AI routes. When a decrypted request's path matches the
 // configured prefix allowlist, the request is packaged into a Forward
 // envelope and Call'd to the gateway-relay's ZAP node instead of being
@@ -12,7 +12,7 @@
 //     zap-proto.io/http (zaphttp) — a transparent HTTP transport
 //     swap to a zaphttp.Server backend.
 //   - forward_backend.go routes by request-path prefix over
-//     github.com/luxfi/zap/forward — it packages the request into the
+//     lux.network/zap/forward — it packages the request into the
 //     Forward ENVELOPE that the gateway-relay (forward.Relay) authenticates
 //     and forwards. The gateway-relay speaks the luxfi/zap Forward protocol,
 //     not zaphttp, so this needs forward.Forwarder, not zaphttp.Transport.
@@ -45,8 +45,8 @@ import (
 	"strings"
 	"sync"
 
-	zaplib "github.com/luxfi/zap"
-	"github.com/luxfi/zap/forward"
+	zaplib "lux.network/zap"
+	"lux.network/zap/forward"
 
 	"github.com/rs/zerolog/log"
 )

@@ -16,7 +16,7 @@ import (
 	"os"
 	"strings"
 
-	luxlog "github.com/luxfi/log"
+	luxlog "lux.network/log"
 	"zap-proto.io/zip"
 )
 
