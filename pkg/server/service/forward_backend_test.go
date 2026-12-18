@@ -15,7 +15,7 @@ import (
 	"lux.network/zap/forward"
 )
 
-// pickFreePort returns an OS-assigned free TCP port. Mirrors luxfi/zap's
+// pickFreePort returns an OS-assigned free TCP port. Mirrors lux.network/zap's
 // forward test helper so node ports never collide across parallel tests.
 func pickFreePort(t *testing.T) int {
 	t.Helper()

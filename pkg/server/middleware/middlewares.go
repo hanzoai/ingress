@@ -18,6 +18,7 @@ import (
 	"hanzo.ai/ingress/pkg/middlewares/contenttype"
 	"hanzo.ai/ingress/pkg/middlewares/customerrors"
 	"hanzo.ai/ingress/pkg/middlewares/encodedcharacters"
+	"hanzo.ai/ingress/pkg/middlewares/gateway"
 	"hanzo.ai/ingress/pkg/middlewares/gatewayapi/headermodifier"
 	gapiredirect "hanzo.ai/ingress/pkg/middlewares/gatewayapi/redirect"
 	"hanzo.ai/ingress/pkg/middlewares/gatewayapi/urlrewrite"
@@ -294,6 +295,16 @@ func (b *Builder) buildConstructor(ctx context.Context, middlewareName string) (
 		}
 		middleware = func(next http.Handler) (http.Handler, error) {
 			return govanity.New(ctx, next, *config.GoVanity, middlewareName)
+		}
+	}
+
+	// GatewayEdge — composable stateless Hanzo Gateway boundary (CORS, IAM JWT, single-charge rate limit).
+	if config.GatewayEdge != nil {
+		if middleware != nil {
+			return nil, badConf
+		}
+		middleware = func(next http.Handler) (http.Handler, error) {
+			return gateway.New(ctx, next, *config.GatewayEdge, middlewareName)
 		}
 	}
 
