@@ -213,14 +213,27 @@ func TestForwardBackend_DefaultOff(t *testing.T) {
 		}
 	})
 
-	t.Run("composed edge seam, both env empty", func(t *testing.T) {
-		// With both ZAP legs' env empty, newZapEdgeRoundTripper must be a pure
-		// pass-through: forward leg returns next, zap-backend leg returns next.
+	t.Run("composed edge seam, both env empty passes HTTP through", func(t *testing.T) {
+		// With both ZAP legs' env empty, forward leg is inert and ordinary HTTP
+		// requests pass directly through to next unchanged (while zap:// and
+		// zap+pq:// URLs remain first-class).
 		t.Setenv(forwardZapAddrEnv, "")
 		t.Setenv(forwardRoutesEnv, "")
 		t.Setenv(zapBackendEnv, "")
-		if got := newZapEdgeRoundTripper(next); got != next {
-			t.Fatal("both ZAP legs disabled: edge seam must return next unchanged")
+		var hit bool
+		pass := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hit = true
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+		})
+		got := newZapEdgeRoundTripper(pass)
+		req, _ := http.NewRequest(http.MethodGet, "http://example.internal/ok", nil)
+		resp, err := got.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("http passthrough failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if !hit {
+			t.Fatal("composed edge seam must pass non-ZAP HTTP requests straight through to next")
 		}
 	})
 }

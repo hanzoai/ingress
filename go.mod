@@ -107,7 +107,7 @@ require (
 	sigs.k8s.io/gateway-api v1.4.0
 	sigs.k8s.io/structured-merge-diff/v6 v6.3.1
 	sigs.k8s.io/yaml v1.6.0
-	zap-proto.io/go v1.9.7
+	zap-proto.io/go v1.9.10
 	zap-proto.io/http v0.3.14
 	zap-proto.io/zip v1.37.51
 )

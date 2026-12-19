@@ -38,13 +38,24 @@ import (
 // status, and trailers survive. A second backend not in the allowlist is
 // served over plain HTTP and must keep using the wrapped transport.
 func TestZapBackendRoundTripper_RoutesAllowlistedHostToZap(t *testing.T) {
-	// 1. Spin up the ZAP-HTTP backend. Handler is a fasthttp.RequestHandler.
-	zapLn, err := net.Listen("tcp", "127.0.0.1:0")
+	// 1. Spin up the Pure-PQ mTLS 1.3 ZAP-HTTP backend (ML-KEM-1024 + ML-DSA-65).
+	dir := t.TempDir()
+	_, cliCertFile, cliKeyFile, caPool, srvPair := genZapMLDSA65PKI(t, dir)
+	cliPair, err := tls.LoadX509KeyPair(cliCertFile, cliKeyFile)
+	if err != nil {
+		t.Fatalf("load client pair: %v", err)
+	}
+	rawZapLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
+	zapLn := zaptransport.WrapPurePQListener(rawZapLn, &tls.Config{
+		Certificates: []tls.Certificate{srvPair},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
 	defer zapLn.Close()
-	zapAddr := zapLn.Addr().String()
+	zapAddr := rawZapLn.Addr().String()
 
 	zapHandler := func(ctx *fasthttp.RequestCtx) {
 		ctx.Response.Header.Set("X-Backend", "zap")
@@ -84,7 +95,12 @@ func TestZapBackendRoundTripper_RoutesAllowlistedHostToZap(t *testing.T) {
 	rt := &zapBackendRoundTripper{
 		next:      http.DefaultTransport,
 		allowlist: map[string]struct{}{zapAddr: {}},
+		tlsConfig: &tls.Config{
+			RootCAs:      caPool,
+			Certificates: []tls.Certificate{cliPair},
+		},
 	}
+	defer rt.CloseIdleConnections()
 
 	// 4. Allowlisted host, GET: reaches the ZAP backend; header + body + status.
 	req, err := http.NewRequest(http.MethodGet, "http://"+zapAddr+"/healthz", nil)
@@ -173,15 +189,28 @@ func TestZapBackendRoundTripper_RoutesAllowlistedHostToZap(t *testing.T) {
 	}
 }
 
-// TestNewZapBackendRoundTripper_EmptyEnvReturnsNext: when no env var is
-// set, the constructor returns the wrapped transport unchanged. This is
-// the additive-only guarantee — opt-out by default.
-func TestNewZapBackendRoundTripper_EmptyEnvReturnsNext(t *testing.T) {
+// TestNewZapBackendRoundTripper_EmptyEnvPassesHTTPThrough: when INGRESS_ZAP_BACKENDS
+// is unset, ordinary HTTP/HTTPS requests pass straight through to next while
+// first-class zap:// / zap+pq:// route URLs remain active.
+func TestNewZapBackendRoundTripper_EmptyEnvPassesHTTPThrough(t *testing.T) {
 	t.Setenv(zapBackendEnv, "")
-	next := http.DefaultTransport
+	var called bool
+	next := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		called = true
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("http-passthrough")),
+		}, nil
+	})
 	got := newZapBackendRoundTripper(next)
-	if got != next {
-		t.Fatalf("with empty env, expected wrapped == next; got wrapper")
+	req, _ := http.NewRequest(http.MethodGet, "http://example.internal/ping", nil)
+	resp, err := got.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("http passthrough failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if !called {
+		t.Fatal("expected non-ZAP HTTP request to pass through to next unchanged")
 	}
 }
 
@@ -325,13 +354,17 @@ func genZapTestPKI(t *testing.T, dir string) (caFile, srvCertFile, srvKeyFile, c
 }
 
 // TestZapBackendRoundTripper_PQTLSSucceedsAndRejectsClassical verifies that
-// zap+pq:// and TLS-configured ZAP backends enforce strict Post-Quantum TLS 1.3
-// (X25519MLKEM768) with post-handshake curve verification, succeed against a PQ
-// ZAP-HTTP server under concurrent load (-race), and fail closed against
-// classical-only X25519 and plaintext backends.
+// zap+pq:// and zap:// backends enforce unconditional Pure-PQ mTLS 1.3
+// (ML-KEM-1024 + ML-DSA-65) with post-handshake verification, succeed under
+// concurrent load (-race), and fail closed against classical-only X25519,
+// hybrid X25519MLKEM768, and plaintext backends.
 func TestZapBackendRoundTripper_PQTLSSucceedsAndRejectsClassical(t *testing.T) {
 	dir := t.TempDir()
-	caFile, _, _, cliCertFile, cliKeyFile, caPool, srvPair, cliPair := genZapTestPKI(t, dir)
+	caFile, cliCertFile, cliKeyFile, caPool, srvPair := genZapMLDSA65PKI(t, dir)
+	cliPair, err := tls.LoadX509KeyPair(cliCertFile, cliKeyFile)
+	if err != nil {
+		t.Fatalf("load client pair: %v", err)
+	}
 
 	zapHandler := func(ctx *fasthttp.RequestCtx) {
 		ctx.Response.Header.Set("X-Backend", "zap-pq")
@@ -340,19 +373,19 @@ func TestZapBackendRoundTripper_PQTLSSucceedsAndRejectsClassical(t *testing.T) {
 			ctx.SetBodyString("pq-ok")
 		case "/echo":
 			_ = ctx.Response.Header.AddTrailer("X-PQ")
-			ctx.Response.Header.Set("X-PQ", "x25519mlkem768")
+			ctx.Response.Header.Set("X-PQ", "mlkem1024-mldsa65")
 			ctx.Write(ctx.PostBody()) //nolint:errcheck
 		default:
 			ctx.SetStatusCode(fasthttp.StatusNotFound)
 		}
 	}
 
-	// 1. Strict PQ TLS 1.3 (X25519MLKEM768) ZAP-HTTP server with mTLS.
+	// 1. Pure-PQ TLS 1.3 (MLKEM1024 + ML-DSA-65) ZAP-HTTP server with mTLS.
 	pqRawLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen pq: %v", err)
 	}
-	pqLn := zaptransport.WrapPQListener(pqRawLn, &tls.Config{
+	pqLn := zaptransport.WrapPurePQListener(pqRawLn, &tls.Config{
 		Certificates: []tls.Certificate{srvPair},
 		ClientCAs:    caPool,
 		ClientAuth:   tls.RequireAndVerifyClientCert,
@@ -421,8 +454,8 @@ func TestZapBackendRoundTripper_PQTLSSucceedsAndRejectsClassical(t *testing.T) {
 			if got := resp.Header.Get("X-Backend"); got != "zap-pq" {
 				t.Errorf("X-Backend = %q, want zap-pq", got)
 			}
-			if got := resp.Trailer.Get("X-PQ"); got != "x25519mlkem768" {
-				t.Errorf("X-PQ trailer = %q, want x25519mlkem768", got)
+			if got := resp.Trailer.Get("X-PQ"); got != "mlkem1024-mldsa65" {
+				t.Errorf("X-PQ trailer = %q, want mlkem1024-mldsa65", got)
 			}
 		}(i)
 	}
@@ -629,9 +662,8 @@ func TestZapBackendRoundTripper_PurePQ_MLKEM1024_MLDSA65_RejectsP256AndHybrid(t 
 	defer p256CertSrv.Close()
 	p256CertAddr := p256CertRawLn.Addr().String()
 
-	// 5. Configuring a P-256 client cert with INGRESS_ZAP_PURE_PQ=true MUST fail closed.
+	// 5. Configuring a P-256 client cert MUST fail closed unconditionally (no env toggle).
 	t.Setenv(zapBackendEnv, pureAddr)
-	t.Setenv(zapPurePQEnv, "true")
 	t.Setenv(zapTLSCAEnv, p256CAFile)
 	t.Setenv(zapTLSCertEnv, p256CliCert)
 	t.Setenv(zapTLSKeyEnv, p256CliKey)
@@ -639,14 +671,13 @@ func TestZapBackendRoundTripper_PurePQ_MLKEM1024_MLDSA65_RejectsP256AndHybrid(t 
 	badReq, _ := http.NewRequest(http.MethodPost, "http://"+pureAddr+"/echo", bytes.NewReader([]byte("x")))
 	if resp, err := badRT.RoundTrip(badReq); err == nil {
 		resp.Body.Close()
-		t.Fatal("INGRESS_ZAP_PURE_PQ=true MUST reject P-256 client cert")
+		t.Fatal("Pure-PQ ZAP transport MUST reject P-256 client cert unconditionally")
 	} else if !errors.Is(err, zaptransport.ErrPurePQRequired) {
 		t.Fatalf("expected ErrPurePQRequired for P-256 client cert, got %v", err)
 	}
 
-	// 6. Configure INGRESS_ZAP_PURE_PQ=true with ML-DSA-65 client cert.
+	// 6. Configure Pure-PQ ML-DSA-65 client cert (unconditional Pure-PQ, zero env toggles).
 	t.Setenv(zapBackendEnv, strings.Join([]string{pureAddr, hybridAddr, p256KEMAddr, p256CertAddr}, ","))
-	t.Setenv(zapPurePQEnv, "true")
 	t.Setenv(zapTLSCAEnv, pqCAFile)
 	t.Setenv(zapTLSCertEnv, pqCliCert)
 	t.Setenv(zapTLSKeyEnv, pqCliKey)
@@ -687,7 +718,7 @@ func TestZapBackendRoundTripper_PurePQ_MLKEM1024_MLDSA65_RejectsP256AndHybrid(t 
 		req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/echo", bytes.NewReader([]byte("nope")))
 		if resp, err := rt.RoundTrip(req); err == nil {
 			resp.Body.Close()
-			t.Fatalf("INGRESS_ZAP_PURE_PQ=true MUST reject %s server", name)
+			t.Fatalf("Pure-PQ ZAP transport MUST reject %s server", name)
 		}
 	}
 }
