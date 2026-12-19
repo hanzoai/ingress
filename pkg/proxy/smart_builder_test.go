@@ -4,6 +4,7 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	stdhttputil "net/http/httputil"
 	"testing"
 	"time"
 
@@ -109,5 +110,28 @@ func TestSmartBuilder_Build(t *testing.T) {
 
 			assert.Equal(t, 1, callCount)
 		})
+	}
+}
+
+func TestSmartBuilder_ZapSchemesUseHTTPProxyBuilder(t *testing.T) {
+	transportManager := service.NewTransportManager(nil)
+	transportManager.Update(map[string]*dynamic.ServersTransport{
+		"test": {},
+	})
+	httpProxyBuilder := httputil.NewProxyBuilder(transportManager, nil)
+	sb := NewSmartBuilder(transportManager, httpProxyBuilder, static.FastProxyConfig{Debug: true})
+
+	for _, raw := range []string{
+		"zap://cloud.hanzo.svc.cluster.local:9653",
+		"zap+pq://cloud.hanzo.svc.cluster.local:9653",
+		"zap+purepq://cloud.hanzo.svc.cluster.local:9653",
+	} {
+		h, err := sb.Build("test", testhelpers.MustParseURL(raw), true, false, -1)
+		require.NoError(t, err, "SmartBuilder.Build(%s)", raw)
+		require.NotNil(t, h, "SmartBuilder.Build(%s) handler", raw)
+		// Fast proxy builder only supports http/https/socks5; httputil proxyBuilder
+		// returns *net/http/httputil.ReverseProxy backed by TransportManager's ZAP RoundTripper.
+		_, isReverseProxy := h.(*stdhttputil.ReverseProxy)
+		assert.True(t, isReverseProxy, "SmartBuilder.Build(%s) got %T, want *httputil.ReverseProxy", raw, h)
 	}
 }

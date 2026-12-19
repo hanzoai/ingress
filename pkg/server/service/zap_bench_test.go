@@ -376,11 +376,9 @@ func TestZapBackendRoundTripper_PurePQ_AutoDetectsMLDSAAndRejectsP256CA(t *testi
 	_, pqCliCert, pqCliKey, _, _ := genZapMLDSA65PKI(t, dir)
 	p256CAFile, _, _, _, _, _, _, _ := genZapTestPKI(t, dir)
 
-	// Mounting an ML-DSA client cert (Secret/hanzo-pq-zap-tls) auto-enables
-	// Pure-PQ fail-closed even without INGRESS_ZAP_PURE_PQ=true, and MUST reject
-	// a P-256 CA bundle!
+	// Mounting an ML-DSA client cert (Secret/hanzo-pq-zap-tls) enforces
+	// Pure-PQ fail-closed unconditionally and MUST reject a P-256 CA bundle!
 	t.Setenv(zapBackendEnv, "127.0.0.1:9653")
-	t.Setenv(zapPurePQEnv, "")
 	t.Setenv(zapTLSCAEnv, p256CAFile)
 	t.Setenv(zapTLSCertEnv, pqCliCert)
 	t.Setenv(zapTLSKeyEnv, pqCliKey)
@@ -632,7 +630,7 @@ func setupAfterComposableNativePurePQ(b testing.TB, useWrapPQ bool) benchTopolog
 		nativeRT = newPQNativeZapTransport(addr, &tls.Config{
 			RootCAs:      pqCAPool,
 			Certificates: []tls.Certificate{cliPair},
-		}, true, defaultMaxZapBodyBytes)
+		}, defaultMaxZapBodyBytes)
 	}
 
 	ops := gwedge.NewOpRegistry()
@@ -890,7 +888,7 @@ func TestNativeZAPFirstBodyBytePaired(t *testing.T) {
 	nativeRT := newPQNativeZapTransport(sAddr, &tls.Config{
 		RootCAs:      pqCAPool,
 		Certificates: []tls.Certificate{cliPair},
-	}, true, defaultMaxZapBodyBytes)
+	}, defaultMaxZapBodyBytes)
 	defer nativeRT.CloseIdle()
 
 	const pairs = 12

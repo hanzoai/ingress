@@ -810,7 +810,7 @@ func getTLSHTTP(ctx context.Context, ingressRoute *hanzoaiv1alpha1.IngressRoute,
 // an error is returned if the scheme provided is invalid.
 func parseServiceProtocol(providedScheme, portName string, portNumber int32) (string, error) {
 	switch providedScheme {
-	case httpProtocol, httpsProtocol, "h2c":
+	case httpProtocol, httpsProtocol, "h2c", "zap", "zaps", "zap+pq", "zap+purepq", "zap+native", "zap+native+pq":
 		return providedScheme, nil
 	case "":
 		if portNumber == 443 || strings.HasPrefix(portName, httpsProtocol) {
