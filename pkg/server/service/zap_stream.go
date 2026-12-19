@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -464,17 +465,51 @@ func (p *streamPump) next(ctx context.Context, readTimeout time.Duration) ([]byt
 	}
 }
 
-// zapMuxStreamBody streams zaphttp.FrameData chunks off a multiplexed
+type zapMuxBodyMode uint8
+
+const (
+	zapMuxBodyUnknown zapMuxBodyMode = iota
+	zapMuxBodyFramed                 // zaphttp.FrameData + zaphttp.FrameEnd (e.g. cloud, git)
+	zapMuxBodyRaw                    // raw chunk payloads until stream EOF (e.g. zen, egress)
+)
+
+// isValidFrameEnd validates a ZAP FrameEnd envelope (header + length match) so
+// raw binary payloads that happen to start with ZAP magic are not misclassified.
+func isValidFrameEnd(frame []byte) bool {
+	// ZAP header (16 bytes) + chunk slot (8 bytes) = 24 bytes minimum.
+	if len(frame) < 24 {
+		return false
+	}
+	if binary.LittleEndian.Uint16(frame[4:6]) != 1 {
+		return false
+	}
+	return int(binary.LittleEndian.Uint32(frame[12:16])) == len(frame)
+}
+
+// zapMuxStreamBody streams response body chunks off a multiplexed
 // zap-proto.io/go/transport Stream incrementally with zero buffering-until-EOF,
-// genuine backpressure, immediate ctx/Close cancellation, and clean FrameEnd
-// termination that keeps the underlying striped Pure-PQ muxConn alive.
+// genuine backpressure, immediate ctx/Close cancellation, and clean termination
+// that keeps the underlying striped Pure-PQ muxConn alive.
+//
+// Supports both ALPN "zap-stream/1" body wire conventions transparently:
+//   - Framed mode (cloud, git): zaphttp.FrameData chunks terminated by zaphttp.FrameEnd.
+//   - Raw mode (zen, egress): raw body chunks terminated by stream EOF.
 type zapMuxStreamBody struct {
 	pump        *streamPump
 	ctx         context.Context
 	readTimeout time.Duration
 
+	mode    zapMuxBodyMode
 	pending []byte
 	eof     bool
+}
+
+func (b *zapMuxStreamBody) emit(p, chunk []byte) int {
+	n := copy(p, chunk)
+	if n < len(chunk) {
+		b.pending = append(b.pending[:0], chunk[n:]...)
+	}
+	return n
 }
 
 func (b *zapMuxStreamBody) Read(p []byte) (int, error) {
@@ -492,16 +527,51 @@ func (b *zapMuxStreamBody) Read(p []byte) (int, error) {
 			b.eof = true
 			b.pump.cancel()
 			if errors.Is(err, io.EOF) {
-				// Peer closed stream without sending FrameEnd.
-				return 0, io.ErrUnexpectedEOF
+				if b.mode == zapMuxBodyFramed {
+					// Framed peer closed stream without sending FrameEnd.
+					return 0, io.ErrUnexpectedEOF
+				}
+				// Raw-chunk peer (or empty raw stream) completed cleanly at EOF.
+				return 0, io.EOF
 			}
 			return 0, err
 		}
-		ft, err := zaphttp.FrameTypeOf(frame)
-		if err != nil {
+
+		if b.mode == zapMuxBodyRaw {
+			if len(frame) == 0 {
+				continue
+			}
+			return b.emit(p, frame), nil
+		}
+
+		ft, ferr := zaphttp.FrameTypeOf(frame)
+		if b.mode == zapMuxBodyUnknown {
+			if ferr == nil && ft == zaphttp.FrameData {
+				if chunk, cerr := zaphttp.DataChunkOf(frame); cerr == nil {
+					b.mode = zapMuxBodyFramed
+					if len(chunk) == 0 {
+						continue
+					}
+					return b.emit(p, chunk), nil
+				}
+			} else if ferr == nil && ft == zaphttp.FrameEnd && isValidFrameEnd(frame) {
+				b.mode = zapMuxBodyFramed
+				b.eof = true
+				b.pump.cancel()
+				return 0, io.EOF
+			}
+			if len(frame) == 0 {
+				continue
+			}
+			b.mode = zapMuxBodyRaw
+			return b.emit(p, frame), nil
+		}
+
+		// b.mode == zapMuxBodyFramed
+		if ferr != nil {
 			b.eof = true
 			b.pump.cancel()
-			return 0, fmt.Errorf("zap-backend: inspect stream frame: %w", err)
+			return 0, fmt.Errorf("zap-backend: inspect stream frame: %w", ferr)
 		}
 		switch ft {
 		case zaphttp.FrameData:
@@ -514,11 +584,7 @@ func (b *zapMuxStreamBody) Read(p []byte) (int, error) {
 			if len(chunk) == 0 {
 				continue
 			}
-			n := copy(p, chunk)
-			if n < len(chunk) {
-				b.pending = append(b.pending[:0], chunk[n:]...)
-			}
-			return n, nil
+			return b.emit(p, chunk), nil
 		case zaphttp.FrameEnd:
 			b.eof = true
 			b.pump.cancel()
