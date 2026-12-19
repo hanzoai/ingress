@@ -56,7 +56,7 @@ func loadClientTLSConfig(t *testing.T, caFile, certFile, keyFile string) *tls.Co
 	t.Setenv(zapTLSCAEnv, caFile)
 	t.Setenv(zapTLSCertEnv, certFile)
 	t.Setenv(zapTLSKeyEnv, keyFile)
-	cfg, _, err := loadZapTLSConfigFromEnv(true)
+	cfg, err := loadZapTLSConfigFromEnv()
 	if err != nil {
 		t.Fatalf("loadZapTLSConfigFromEnv: %v", err)
 	}
@@ -122,14 +122,10 @@ func TestPQZapTransport_PostRetrySafety(t *testing.T) {
 
 		addr := rawLn.Addr().String()
 		rt := &zapBackendRoundTripper{
-			next:        http.DefaultTransport,
-			allowlist:   map[string]struct{}{addr: {}},
-			pqAllow:     map[string]struct{}{addr: {}},
-			purePQAllow: map[string]struct{}{addr: {}},
-			purePQ:      true,
-			requirePQ:   true,
-			tlsConfig:   cliTLS,
-			maxBody:     defaultMaxZapBodyBytes,
+			next:      http.DefaultTransport,
+			allowlist: map[string]struct{}{addr: {}},
+			tlsConfig: cliTLS,
+			maxBody:   defaultMaxZapBodyBytes,
 		}
 		t.Cleanup(rt.CloseIdleConnections)
 
@@ -210,14 +206,10 @@ func TestPQZapTransport_PostRetrySafety(t *testing.T) {
 		}()
 
 		rt := &zapBackendRoundTripper{
-			next:        http.DefaultTransport,
-			allowlist:   map[string]struct{}{addr: {}},
-			pqAllow:     map[string]struct{}{addr: {}},
-			purePQAllow: map[string]struct{}{addr: {}},
-			purePQ:      true,
-			requirePQ:   true,
-			tlsConfig:   cliTLS,
-			maxBody:     defaultMaxZapBodyBytes,
+			next:      http.DefaultTransport,
+			allowlist: map[string]struct{}{addr: {}},
+			tlsConfig: cliTLS,
+			maxBody:   defaultMaxZapBodyBytes,
 		}
 		t.Cleanup(rt.CloseIdleConnections)
 
@@ -283,14 +275,10 @@ func TestPQZapTransport_PostRetrySafety(t *testing.T) {
 		dropAddr := dropRawLn.Addr().String()
 
 		rt := &zapBackendRoundTripper{
-			next:        http.DefaultTransport,
-			allowlist:   map[string]struct{}{okAddr: {}, dropAddr: {}},
-			pqAllow:     map[string]struct{}{okAddr: {}, dropAddr: {}},
-			purePQAllow: map[string]struct{}{okAddr: {}, dropAddr: {}},
-			purePQ:      true,
-			requirePQ:   true,
-			tlsConfig:   cliTLS,
-			maxBody:     defaultMaxZapBodyBytes,
+			next:      http.DefaultTransport,
+			allowlist: map[string]struct{}{okAddr: {}, dropAddr: {}},
+			tlsConfig: cliTLS,
+			maxBody:   defaultMaxZapBodyBytes,
 		}
 		t.Cleanup(rt.CloseIdleConnections)
 
@@ -375,11 +363,7 @@ func TestPQNativeZapTransport_PostRetrySafety(t *testing.T) {
 		rt := &zapBackendRoundTripper{
 			next:        http.DefaultTransport,
 			allowlist:   map[string]struct{}{addr: {}},
-			pqAllow:     map[string]struct{}{addr: {}},
-			purePQAllow: map[string]struct{}{addr: {}},
 			nativeAllow: map[string]struct{}{addr: {}},
-			purePQ:      true,
-			requirePQ:   true,
 			tlsConfig:   cliTLS,
 			maxBody:     defaultMaxZapBodyBytes,
 		}
@@ -464,11 +448,7 @@ func TestPQNativeZapTransport_PostRetrySafety(t *testing.T) {
 		rt := &zapBackendRoundTripper{
 			next:        http.DefaultTransport,
 			allowlist:   map[string]struct{}{addr: {}},
-			pqAllow:     map[string]struct{}{addr: {}},
-			purePQAllow: map[string]struct{}{addr: {}},
 			nativeAllow: map[string]struct{}{addr: {}},
-			purePQ:      true,
-			requirePQ:   true,
 			tlsConfig:   cliTLS,
 			maxBody:     defaultMaxZapBodyBytes,
 		}

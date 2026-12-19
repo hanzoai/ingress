@@ -65,7 +65,6 @@ type nativePQPooledConn struct {
 type pqNativeZapTransport struct {
 	addr         string
 	tlsConfig    *tls.Config
-	purePQ       bool
 	wrapPQ       *wrapPQConfig // optional lux.network/zap v1.2.14 WrapPQ handshake config
 	dialTimeout  time.Duration
 	readTimeout  time.Duration
@@ -84,20 +83,13 @@ type wrapPQConfig struct {
 	expected *handshake.Identity
 }
 
-func newPQNativeZapTransport(addr string, base *tls.Config, purePQ bool, maxBody int64) *pqNativeZapTransport {
-	var cfg *tls.Config
-	if purePQ {
-		cfg = zaptransport.PurePQTLSConfig(base)
-	} else {
-		cfg = zaptransport.PQTLSConfig(base)
-	}
+func newPQNativeZapTransport(addr string, base *tls.Config, maxBody int64) *pqNativeZapTransport {
 	if maxBody <= 0 {
 		maxBody = defaultMaxZapBodyBytes
 	}
 	return &pqNativeZapTransport{
 		addr:         addr,
-		tlsConfig:    cfg,
-		purePQ:       purePQ,
+		tlsConfig:    zaptransport.PurePQTLSConfig(base),
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
 		writeTimeout: defaultZapWriteTimeout,
@@ -112,7 +104,6 @@ func newWrapPQNativeZapTransport(addr string, local, expected *handshake.Identit
 	}
 	return &pqNativeZapTransport{
 		addr:         addr,
-		purePQ:       true,
 		wrapPQ:       &wrapPQConfig{local: local, expected: expected},
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
@@ -179,12 +170,7 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 		}, nil
 	}
 
-	var cfg *tls.Config
-	if t.purePQ {
-		cfg = zaptransport.PurePQTLSConfig(t.tlsConfig)
-	} else {
-		cfg = zaptransport.PQTLSConfig(t.tlsConfig)
-	}
+	cfg := zaptransport.PurePQTLSConfig(t.tlsConfig)
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
 		if host, _, err := net.SplitHostPort(t.addr); err == nil && host != "" {
 			cfg.ServerName = host
@@ -202,23 +188,16 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 	tc, ok := raw.(*tls.Conn)
 	if !ok {
 		_ = raw.Close()
-		return nil, errors.New("zap-native: expected *tls.Conn from PQ dialer")
+		return nil, errors.New("zap-native: expected *tls.Conn from Pure-PQ dialer")
 	}
 	if err := tc.HandshakeContext(ctx); err != nil {
 		_ = tc.Close()
 		return nil, err
 	}
 	st := tc.ConnectionState()
-	if t.purePQ {
-		if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
-			_ = tc.Close()
-			return nil, err
-		}
-	} else {
-		if err := zaptransport.VerifyPQTLSState(&st); err != nil {
-			_ = tc.Close()
-			return nil, err
-		}
+	if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
+		_ = tc.Close()
+		return nil, err
 	}
 	t.liveConns.Add(1)
 	return &nativePQPooledConn{

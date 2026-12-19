@@ -79,7 +79,7 @@ func (t *TransportManager) Update(newConfigs map[string]*dynamic.ServersTranspor
 		t.roundTrippers[configName], err = t.createRoundTripper(newConfig, tlsConfig)
 		if err != nil {
 			log.Error().Err(err).Msgf("Could not configure HTTP Transport %s, fallback on default transport", configName)
-			t.roundTrippers[configName] = newZapEdgeRoundTripper(http.DefaultTransport)
+			t.roundTrippers[configName] = newZapEdgeRoundTripper(http.DefaultTransport, tlsConfig)
 		}
 	}
 
@@ -99,7 +99,7 @@ func (t *TransportManager) Update(newConfigs map[string]*dynamic.ServersTranspor
 		t.roundTrippers[newConfigName], err = t.createRoundTripper(newConfig, tlsConfig)
 		if err != nil {
 			log.Error().Err(err).Msgf("Could not configure HTTP Transport %s, fallback on default transport", newConfigName)
-			t.roundTrippers[newConfigName] = newZapEdgeRoundTripper(http.DefaultTransport)
+			t.roundTrippers[newConfigName] = newZapEdgeRoundTripper(http.DefaultTransport, tlsConfig)
 		}
 	}
 
@@ -330,7 +330,7 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 			new: func() http.RoundTripper {
 				return transport.Clone()
 			},
-		}), nil
+		}, tlsConfig), nil
 	}
 
 	rt, err := newSmartRoundTripper(transport, cfg.ForwardingTimeouts)
@@ -342,7 +342,7 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 		new: func() http.RoundTripper {
 			return rt.Clone()
 		},
-	}), nil
+	}, tlsConfig), nil
 }
 
 type stickyRoundTripper struct {

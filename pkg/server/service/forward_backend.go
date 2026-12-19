@@ -124,8 +124,8 @@ type forwardPeer struct {
 //
 // This is the one and only place these legs are composed; the transport
 // call sites use this, never the per-leg constructors directly.
-func newZapEdgeRoundTripper(next http.RoundTripper) http.RoundTripper {
-	return newForwardBackendRoundTripper(newZapBackendRoundTripper(next))
+func newZapEdgeRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) http.RoundTripper {
+	return newForwardBackendRoundTripper(newZapBackendRoundTripper(next, baseTLS...))
 }
 
 // newForwardBackendRoundTripper wraps next. If either env var is empty it
@@ -137,28 +137,19 @@ func newForwardBackendRoundTripper(next http.RoundTripper) http.RoundTripper {
 	if rawAddr == "" || len(prefixes) == 0 {
 		return next
 	}
-	gwAddr, isPQ, isPurePQ, _ := parseZapBackendSpec(rawAddr)
-	purePQ := isPurePQ || parseEnvBool(os.Getenv(zapPurePQEnv))
-	tlsCfg, detectedPure, initErr := loadZapTLSConfigFromEnv(purePQ)
-	if detectedPure {
-		purePQ = true
-	}
+	gwAddr, _, _, _ := parseZapBackendSpec(rawAddr)
+	tlsCfg, initErr := loadZapTLSConfigFromEnv()
 	if initErr != nil {
-		log.Error().Err(initErr).Msg("[FORWARD-BACKEND] failed to load PQ TLS config (failing closed)")
+		log.Error().Err(initErr).Msg("[FORWARD-BACKEND] failed to load Pure-PQ TLS config (failing closed)")
 	}
-	if tlsCfg == nil && (isPQ || purePQ || parseEnvBool(os.Getenv(zapRequirePQEnv))) {
-		if purePQ {
-			tlsCfg = zaptransport.PurePQTLSConfig(nil)
-		} else {
-			tlsCfg = zaptransport.PQTLSConfig(nil)
-		}
+	if tlsCfg == nil {
+		tlsCfg = zaptransport.PurePQTLSConfig(nil)
 	}
 	log.Info().
 		Str("gateway", gwAddr).
 		Strs("routes", prefixes).
-		Bool("pq_tls", tlsCfg != nil).
-		Bool("pure_pq", purePQ).
-		Msg("[FORWARD-BACKEND] AI routes will tunnel to gateway-relay over ZAP Forward")
+		Bool("pure_pq", true).
+		Msg("[FORWARD-BACKEND] AI routes will tunnel to gateway-relay over Pure-PQ ZAP Forward")
 	return &forwardBackendRoundTripper{
 		next:      next,
 		gwAddr:    gwAddr,
