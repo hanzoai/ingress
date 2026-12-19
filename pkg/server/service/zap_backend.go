@@ -30,6 +30,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"os"
 	"strconv"
@@ -569,7 +570,7 @@ func (z *zapBackendRoundTripper) pqTransportFor(addr string, purePQ bool) *pqZap
 	if v, ok := z.pqClients.Load(key); ok {
 		return v.(*pqZapTransport)
 	}
-	t := newPQZapTransport(addr, z.tlsConfig, purePQ)
+	t := newPQZapTransport(addr, z.tlsConfig, purePQ, z.maxBody)
 	actual, _ := z.pqClients.LoadOrStore(key, t)
 	return actual.(*pqZapTransport)
 }
@@ -595,14 +596,7 @@ func (z *zapBackendRoundTripper) dialZapPQ(t *pqZapTransport, req *http.Request)
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
-
-	freq := fasthttp.AcquireRequest()
-	defer fasthttp.ReleaseRequest(freq)
-	if err := httpToFastRequest(req, freq, z.maxBody); err != nil {
-		return nil, err
-	}
-
-	return t.DoStream(req.Context(), req, freq)
+	return t.DoStream(req.Context(), req, nil)
 }
 
 type pqPooledConn struct {
@@ -625,17 +619,21 @@ type pqZapTransport struct {
 	readTimeout  time.Duration
 	writeTimeout time.Duration
 	maxIdleConns int
+	maxBody      int64
 
 	mu   sync.Mutex
 	idle []*pqPooledConn
 }
 
-func newPQZapTransport(addr string, base *tls.Config, purePQ bool) *pqZapTransport {
+func newPQZapTransport(addr string, base *tls.Config, purePQ bool, maxBody int64) *pqZapTransport {
 	var cfg *tls.Config
 	if purePQ {
 		cfg = zaptransport.PurePQTLSConfig(base)
 	} else {
 		cfg = zaptransport.PQTLSConfig(base)
+	}
+	if maxBody <= 0 {
+		maxBody = defaultMaxZapBodyBytes
 	}
 	return &pqZapTransport{
 		addr:         addr,
@@ -645,6 +643,7 @@ func newPQZapTransport(addr string, base *tls.Config, purePQ bool) *pqZapTranspo
 		readTimeout:  defaultZapReadTimeout,
 		writeTimeout: defaultZapWriteTimeout,
 		maxIdleConns: defaultZapMaxIdleConns,
+		maxBody:      maxBody,
 	}
 }
 
@@ -741,6 +740,18 @@ func (t *pqZapTransport) DoStream(ctx context.Context, req *http.Request, freq *
 	if err != nil {
 		return nil, fmt.Errorf("zap-backend: pq dial %s: %w", t.addr, err)
 	}
+	trace := httptrace.ContextClientTrace(ctx)
+	if freq == nil {
+		freq = fasthttp.AcquireRequest()
+		defer fasthttp.ReleaseRequest(freq)
+		if err := httpToFastRequest(req, freq, t.maxBody); err != nil {
+			if trace != nil && trace.WroteRequest != nil {
+				trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+			}
+			t.releaseConn(pc)
+			return nil, err
+		}
+	}
 	conn, br := pc.c, pc.br
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	fail := func(err error) (*http.Response, error) {
@@ -770,7 +781,16 @@ func (t *pqZapTransport) DoStream(ctx context.Context, req *http.Request, freq *
 		}
 		_ = conn.SetWriteDeadline(wd)
 	}
-	if _, err := conn.Write(pc.wbuf); err != nil {
+	_, err = conn.Write(pc.wbuf)
+	if trace != nil {
+		if err == nil && trace.WroteHeaders != nil {
+			trace.WroteHeaders()
+		}
+		if trace.WroteRequest != nil {
+			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+		}
+	}
+	if err != nil {
 		return fail(fmt.Errorf("zap-backend: write request: %w", err))
 	}
 
