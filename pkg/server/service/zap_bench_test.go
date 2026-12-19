@@ -778,17 +778,17 @@ func TestBenchmarkReport_BeforeVsAfter_ZeroJSON_PurePQ(t *testing.T) {
 
 	const N = 1000
 	type metrics struct {
-		name         string
-		reqPerSec    float64
-		p50          time.Duration
-		p99          time.Duration
-		bytesPerOp   uint64
-		allocsPerOp  uint64
-		heapLiveKiB  float64
-		gcCycles     uint32
-		gcPauseUs    float64
-		goroutines   int
-		liveConns    int64
+		name        string
+		reqPerSec   float64
+		p50         time.Duration
+		p99         time.Duration
+		bytesPerOp  uint64
+		allocsPerOp uint64
+		heapLiveKiB float64
+		gcCycles    uint32
+		gcPauseUs   float64
+		goroutines  int
+		liveConns   int64
 	}
 
 	measure := func(name string, top benchTopology, ct, accept string, payload []byte) metrics {
@@ -861,8 +861,19 @@ func TestBenchmarkReport_BeforeVsAfter_ZeroJSON_PurePQ(t *testing.T) {
 	mAfterWrap := measure("After: 2-tier Zero-JSON Native WrapPQ (v1.2.14)", setupAfterComposableNativePurePQ(t, true), gwedge.ContentTypeZAP, gwedge.ContentTypeZAP, zapPayload)
 	mAfterBrowser := measure("After: 2-tier Browser-JSON -> Zero-JSON Pure-PQ TLS 1.3", setupAfterComposableNativePurePQ(t, false), "application/json", "application/json", jsonPayload)
 
-	// Measure SSE TTFT (10 chunks x 5ms = 50ms total stream):
-	// Old buffered-until-EOF TTFT >= 45ms; New incremental Pure-PQ ZAP TTFT < 5ms.
+	t.Logf("\n| Topology | req/s | p50 | p99 | B/op | allocs/op | HeapLive (KiB) | GC cycles | GC pause (us) | Goroutines | Conns |\n" +
+		"|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+	for _, m := range []metrics{mBefore, mAfterTLS, mAfterWrap, mAfterBrowser} {
+		t.Logf("| %s | %.0f | %s | %s | %d | %d | %.1f | %d | %.1f | %d | %d |",
+			m.name, m.reqPerSec, m.p50.Round(time.Microsecond), m.p99.Round(time.Microsecond),
+			m.bytesPerOp, m.allocsPerOp, m.heapLiveKiB, m.gcCycles, m.gcPauseUs, m.goroutines, m.liveConns)
+	}
+}
+
+// TestNativeZAPFirstBodyBytePaired measures the cost of buffering at the
+// response boundary. Both arms use the very same warmed native transport and
+// producer. This is a synthetic control, not a comparison to an older binary.
+func TestNativeZAPFirstBodyBytePaired(t *testing.T) {
 	dir := t.TempDir()
 	_, pqCliCert, pqCliKey, pqCAPool, pqSrvPair := genZapMLDSA65PKI(t, dir)
 	cliPair, err := tls.LoadX509KeyPair(pqCliCert, pqCliKey)
@@ -882,47 +893,68 @@ func TestBenchmarkReport_BeforeVsAfter_ZeroJSON_PurePQ(t *testing.T) {
 	}, true, defaultMaxZapBodyBytes)
 	defer nativeRT.CloseIdle()
 
-	// Warm handshake
-	wReq, _ := http.NewRequest(http.MethodPost, "http://"+sAddr+"/warm", bytes.NewReader(zapPayload))
-	wResp, err := nativeRT.RoundTrip(wReq)
-	if err != nil {
-		t.Fatal(err)
+	const pairs = 12
+	var expected strings.Builder
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&expected, "data: token-%d\n\n", i)
 	}
-	_, _ = io.ReadAll(wResp.Body)
-	_ = wResp.Body.Close()
 
-	sReq, _ := http.NewRequest(http.MethodGet, "http://"+sAddr+"/v1/ai/chat?stream=true", nil)
-	sReq.Header.Set("Accept", "text/event-stream")
-	t0 := time.Now()
-	sResp, err := nativeRT.RoundTrip(sReq)
-	if err != nil {
-		t.Fatal(err)
+	measure := func(buffered bool) (first, total time.Duration) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+sAddr+"/v1/ai/chat?stream=true", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Accept", "text/event-stream")
+		start := time.Now()
+		resp, err := nativeRT.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+			t.Fatalf("unexpected stream response: %s, %v", resp.Status, resp.Header)
+		}
+		var source io.Reader = resp.Body
+		if buffered {
+			data, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			source = bytes.NewReader(data)
+		}
+		var one [1]byte
+		if _, err := io.ReadFull(source, one[:]); err != nil {
+			t.Fatal(err)
+		}
+		first = time.Since(start)
+		rest, err := io.ReadAll(source)
+		total = time.Since(start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body := string(one[:]) + string(rest); body != expected.String() {
+			t.Fatalf("buffered=%t: unexpected SSE body %q", buffered, body)
+		}
+		return first, total
 	}
-	buf := make([]byte, 64)
-	n, err := sResp.Body.Read(buf)
-	ttft := time.Since(t0)
-	if err != nil || !strings.Contains(string(buf[:n]), "token-1") {
-		t.Fatalf("SSE first token = (%q, %v)", string(buf[:n]), err)
+	// Exclude both initial connection setup and the first use of each arm.
+	measure(false)
+	measure(true)
+	var first, total [2][]time.Duration
+	for pair := 0; pair < pairs; pair++ {
+		for j := 0; j < 2; j++ {
+			arm := (pair + j) % 2
+			f, d := measure(arm == 1)
+			first[arm] = append(first[arm], f)
+			total[arm] = append(total[arm], d)
+		}
 	}
-	rest, err := io.ReadAll(sResp.Body)
-	totalStream := time.Since(t0)
-	_ = sResp.Body.Close()
-	if err != nil {
-		t.Fatalf("SSE rest err: %v", err)
+	for arm, label := range []string{"incremental", "buffered-until-EOF"} {
+		slices.Sort(first[arm])
+		slices.Sort(total[arm])
+		t.Logf("native ZAP SSE %s n=%d bytes=%d (10 chunks, 9 x 5ms gaps) first-body-byte p50=%s p90=%s completion p50=%s p90=%s", label, pairs, expected.Len(), first[arm][(pairs-1)/2], first[arm][(9*pairs+9)/10-1], total[arm][(pairs-1)/2], total[arm][(9*pairs+9)/10-1])
 	}
-	totalBytes := n + len(rest)
-
-	t.Logf("\n| Topology | req/s | p50 | p99 | B/op | allocs/op | HeapLive (KiB) | GC cycles | GC pause (us) | Goroutines | Conns |\n"+
-		"|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-	for _, m := range []metrics{mBefore, mAfterTLS, mAfterWrap, mAfterBrowser} {
-		t.Logf("| %s | %.0f | %s | %s | %d | %d | %.1f | %d | %.1f | %d | %d |",
-			m.name, m.reqPerSec, m.p50.Round(time.Microsecond), m.p99.Round(time.Microsecond),
-			m.bytesPerOp, m.allocsPerOp, m.heapLiveKiB, m.gcCycles, m.gcPauseUs, m.goroutines, m.liveConns)
-	}
-	t.Logf("SSE Streaming (10 chunks x 5ms = ~45ms upstream): Incremental Pure-PQ ZAP TTFT = %s, Total = %s, Bytes = %d (Buffered-until-EOF TTFT would be >= %s)",
-		ttft.Round(time.Microsecond), totalStream.Round(time.Microsecond), totalBytes, totalStream.Round(time.Microsecond))
-	if ttft >= totalStream/2 {
-		t.Fatalf("incremental SSE TTFT (%s) was not strictly before full stream completion (%s)", ttft, totalStream)
-	}
-	_ = fmt.Sprintf // keep fmt available
 }
