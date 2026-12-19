@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"strconv"
 	"strings"
@@ -246,22 +247,35 @@ func (t *pqNativeZapTransport) RoundTrip(req *http.Request) (*http.Response, err
 		return nil, context.Cause(ctx)
 	}
 
+	pc, err := t.acquireConn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("zap-native: dial %s: %w", t.addr, err)
+	}
+	trace := httptrace.ContextClientTrace(ctx)
 	opReq, err := httpRequestToNativeOp(req, t.maxBody, &t.streamSeq)
 	if err != nil {
+		if trace != nil && trace.WroteRequest != nil {
+			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+		}
+		t.releaseConn(pc)
 		return nil, err
 	}
 	msg, err := gwedge.BuildOpRequest(opReq)
 	if err != nil {
+		if trace != nil && trace.WroteRequest != nil {
+			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+		}
+		t.releaseConn(pc)
 		return nil, fmt.Errorf("zap-native: build op request: %w", err)
 	}
 	wireBytes := msg.Bytes()
 	if len(wireBytes) == 0 || uint64(len(wireBytes)) > zaphttp.MaxFrameSize {
-		return nil, fmt.Errorf("zap-native: invalid frame size %d", len(wireBytes))
-	}
-
-	pc, err := t.acquireConn(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("zap-native: dial %s: %w", t.addr, err)
+		err := fmt.Errorf("zap-native: invalid frame size %d", len(wireBytes))
+		if trace != nil && trace.WroteRequest != nil {
+			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+		}
+		t.releaseConn(pc)
+		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = pc.c.Close() })
 	fail := func(err error) (*http.Response, error) {
@@ -284,7 +298,16 @@ func (t *pqNativeZapTransport) RoundTrip(req *http.Request) (*http.Response, err
 		}
 		_ = pc.c.SetWriteDeadline(wd)
 	}
-	if _, err := pc.c.Write(pc.wbuf); err != nil {
+	_, err = pc.c.Write(pc.wbuf)
+	if trace != nil {
+		if err == nil && trace.WroteHeaders != nil {
+			trace.WroteHeaders()
+		}
+		if trace.WroteRequest != nil {
+			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+		}
+	}
+	if err != nil {
 		return fail(fmt.Errorf("zap-native: write request: %w", err))
 	}
 
