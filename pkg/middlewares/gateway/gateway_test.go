@@ -148,3 +148,97 @@ func TestGatewayEdge_ComposableMiddleware_CORSAuthSingleChargeAndZeroJSONOp(t *t
 		t.Fatalf("outer response = %+v", out)
 	}
 }
+
+func TestGatewayTypedHealthCheckFromConfig(t *testing.T) {
+	const path = "/v1/gateway/health"
+	noAuth := false
+	for _, tc := range []struct {
+		name, method, path, body string
+		enable, typed            bool
+	}{
+		{"enabled", "POST", path, "{}", true, true},
+		{"off by default", "POST", path, "{}", false, false},
+		{"other method", "GET", path, "", true, false},
+		{"cloud health unchanged", "GET", "/v1/health", "", true, false},
+		{"other operation unchanged", "POST", "/v1/models", "{}", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				called = true
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !tc.typed {
+					if r.Header.Get("X-ZAP-Op") != "" || string(raw) != tc.body {
+						t.Fatalf("unexpected rewrite %q", raw)
+					}
+					return
+				}
+				if r.Header.Get("X-ZAP-Op") != (gwedge.HealthCheckAdapter{}).OpID() || r.Header.Get("Content-Type") != gwedge.ContentTypeZAP {
+					t.Fatalf("typed health not selected")
+				}
+				if _, err := gwedge.DecodeHealthRequest(raw); err != nil {
+					t.Fatal(err)
+				}
+				if r.ContentLength != int64(len(raw)) || r.GetBody == nil || r.Header.Get("Content-Length") != "" {
+					t.Fatal("stale body framing")
+				}
+				replay, err := r.GetBody()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer replay.Close()
+				if again, err := io.ReadAll(replay); err != nil || !bytes.Equal(again, raw) {
+					t.Fatal("wrong replay bytes")
+				}
+				w.Header().Set("Content-Type", gwedge.ContentTypeZAP)
+				w.Write((&gwedge.HealthResponse{Status: "ok"}).EncodeZAP())
+			})
+			h, err := New(context.Background(), next, dynamic.GatewayEdge{AuthEnabled: &noAuth, TypedHealthCheck: tc.enable}, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			if tc.enable {
+				req.Header.Set("X-ZAP-Op", "untrusted")
+			}
+			if tc.typed {
+				req.Header.Set("Content-Length", "2")
+			}
+			out := httptest.NewRecorder()
+			h.ServeHTTP(out, req)
+			if !called || out.Code != http.StatusOK {
+				t.Fatalf("upstream call failed, status %d", out.Code)
+			}
+			if tc.typed {
+				var resp gwedge.HealthResponse
+				if err := json.Unmarshal(out.Body.Bytes(), &resp); err != nil || resp.Status != "ok" {
+					t.Fatalf("invalid client reply %q", out.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestGatewayTypedHealthRejectsMalformedJSON(t *testing.T) {
+	noAuth := false
+	fail := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("malformed health request reached upstream")
+	})
+	h, err := New(context.Background(), fail, dynamic.GatewayEdge{
+		AuthEnabled: &noAuth, TypedHealthCheck: true,
+	}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/gateway/health", bytes.NewBufferString("{"))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed JSON returned %d", rec.Code)
+	}
+}
