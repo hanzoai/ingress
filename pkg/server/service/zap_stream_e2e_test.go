@@ -701,3 +701,232 @@ func TestZapStream_PostRetrySafety_OnMuxStream(t *testing.T) {
 		}
 	})
 }
+
+// TestZapStreamE2E_RawSSE_UntilEOF_CompatWithZenAndEgress proves that
+// zapStreamTransport on ALPN "zap-stream/1" seamlessly supports BOTH:
+//   - zen/egress-style raw body chunks terminated by stream EOF (no FrameData/FrameEnd),
+//   - cloud/git-style FrameData + FrameEnd framed streams (and preserves
+//     io.ErrUnexpectedEOF if a framed stream drops before FrameEnd),
+//
+// while preserving zero-buffering incremental SSE delivery, mid-stream client
+// cancellation, and striped Pure-PQ mTLS 1.3 connection reuse (0 extra handshakes).
+func TestZapStreamE2E_RawSSE_UntilEOF_CompatWithZenAndEgress(t *testing.T) {
+	dir := t.TempDir()
+	pqCAFile, pqCliCert, pqCliKey, pqCAPool, pqSrvPair := genZapMLDSA65PKI(t, dir)
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen zen-compat backend: %v", err)
+	}
+	srvTLS := &tls.Config{
+		Certificates: []tls.Certificate{pqSrvPair},
+		ClientCAs:    pqCAPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		NextProtos:   []string{ZapStreamALPN},
+	}
+	counted := &countingPurePQListener{
+		Listener: zaptransport.WrapPurePQListener(rawLn, srvTLS),
+	}
+
+	rawGate := make(chan struct{})
+	rawCancelObserved := make(chan struct{}, 1)
+
+	srv := zaptransport.ServeStream(counted, nil, func(method uint32, init []byte, s zaptransport.Stream) {
+		if method != zapStreamMethodHTTP {
+			return
+		}
+		var req fasthttp.Request
+		if err := zaphttp.UnmarshalRequest(init, &req); err != nil {
+			return
+		}
+		var resp fasthttp.Response
+		resp.SetStatusCode(fasthttp.StatusOK)
+
+		switch string(req.URI().Path()) {
+		case "/v1/chat/completions":
+			// Mirror hanzo-inc/zen#53 & hanzoai/egress#9: send FrameResponseHead,
+			// then raw SSE bytes via s.Send(chunk), then return (stream EOF).
+			resp.Header.Set("Content-Type", "text/event-stream")
+			resp.Header.Set("Cache-Control", "no-cache")
+			head, err := zaphttp.MarshalResponseHead(&resp)
+			if err != nil || s.Send(head) != nil {
+				return
+			}
+			_ = s.Send([]byte("data: {\"delta\":\"hello\"}\n\n"))
+			if string(req.URI().QueryArgs().Peek("cancel")) == "1" {
+				<-s.Context().Done()
+				select {
+				case rawCancelObserved <- struct{}{}:
+				default:
+				}
+				return
+			}
+			<-rawGate
+			_ = s.Send([]byte("data: {\"delta\":\"world\"}\n\n"))
+			// Also verify a raw payload containing ZAP\x00 magic mid-stream is
+			// delivered verbatim once raw mode is locked.
+			_ = s.Send([]byte("ZAP\x00raw-mid-stream\n\n"))
+			_ = s.Send([]byte("data: [DONE]\n\n"))
+			return
+
+		case "/v1/raw-empty":
+			// FrameResponseHead followed immediately by stream EOF (empty body).
+			resp.Header.Set("Content-Type", "text/event-stream")
+			if head, err := zaphttp.MarshalResponseHead(&resp); err == nil {
+				_ = s.Send(head)
+			}
+			return
+
+		case "/v1/framed":
+			// Standard FrameData + FrameEnd on the exact same striped mux.
+			resp.Header.Set("Content-Type", "text/event-stream")
+			if head, err := zaphttp.MarshalResponseHead(&resp); err == nil {
+				_ = s.Send(head)
+				_ = s.Send(zaphttp.MarshalData([]byte("data: framed-ok\n\n")))
+				_ = s.Send(zaphttp.MarshalEnd(nil))
+			}
+			return
+
+		case "/v1/framed-truncated":
+			// Framed peer drops stream without sending FrameEnd -> must fail with UnexpectedEOF.
+			resp.Header.Set("Content-Type", "text/event-stream")
+			if head, err := zaphttp.MarshalResponseHead(&resp); err == nil {
+				_ = s.Send(head)
+				_ = s.Send(zaphttp.MarshalData([]byte("data: partial\n\n")))
+			}
+			return
+		}
+	})
+	defer srv.Close()
+
+	t.Setenv(zapBackendEnv, "")
+	t.Setenv(hanzoZAPTLSCAEnv, pqCAFile)
+	t.Setenv(hanzoZAPTLSCertEnv, pqCliCert)
+	t.Setenv(hanzoZAPTLSKeyEnv, pqCliKey)
+
+	rt := newZapBackendRoundTripper(http.DefaultTransport)
+	if ci, ok := rt.(interface{ CloseIdleConnections() }); ok {
+		t.Cleanup(ci.CloseIdleConnections)
+	}
+	addr := rawLn.Addr().String()
+
+	// 1. Raw SSE streaming (zen/egress style): first chunk arrives BEFORE rawGate opens.
+	req, _ := http.NewRequest(http.MethodPost, "zap+pq://"+addr+"/v1/chat/completions", strings.NewReader(`{"stream":true}`))
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("raw SSE RoundTrip: %v", err)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "text/event-stream" {
+		_ = resp.Body.Close()
+		t.Fatalf("Content-Type = %q, want text/event-stream", got)
+	}
+	br := bufio.NewReader(resp.Body)
+	firstLine, err := br.ReadString('\n')
+	if err != nil || firstLine != "data: {\"delta\":\"hello\"}\n" {
+		_ = resp.Body.Close()
+		t.Fatalf("first raw SSE line = (%q, %v), want incremental first chunk", firstLine, err)
+	}
+	close(rawGate)
+	rest, err := io.ReadAll(br)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("raw SSE remainder read: %v", err)
+	}
+	wantRest := "\ndata: {\"delta\":\"world\"}\n\nZAP\x00raw-mid-stream\n\ndata: [DONE]\n\n"
+	if string(rest) != wantRest {
+		t.Fatalf("raw SSE remainder = %q, want %q", string(rest), wantRest)
+	}
+
+	// 2. Empty raw stream (FrameResponseHead + immediate EOF) succeeds cleanly with empty body.
+	emptyReq, _ := http.NewRequest(http.MethodGet, "zap+pq://"+addr+"/v1/raw-empty", nil)
+	emptyResp, err := rt.RoundTrip(emptyReq)
+	if err != nil {
+		t.Fatalf("raw empty RoundTrip: %v", err)
+	}
+	emptyBody, err := io.ReadAll(emptyResp.Body)
+	_ = emptyResp.Body.Close()
+	if err != nil || len(emptyBody) != 0 {
+		t.Fatalf("raw empty body = (%q, %v), want empty nil err", emptyBody, err)
+	}
+
+	// 3. Framed stream on the exact same reused striped mux continues to work cleanly.
+	framedReq, _ := http.NewRequest(http.MethodGet, "zap+pq://"+addr+"/v1/framed", nil)
+	framedResp, err := rt.RoundTrip(framedReq)
+	if err != nil {
+		t.Fatalf("framed RoundTrip: %v", err)
+	}
+	framedBody, err := io.ReadAll(framedResp.Body)
+	_ = framedResp.Body.Close()
+	if err != nil || string(framedBody) != "data: framed-ok\n\n" {
+		t.Fatalf("framed body = (%q, %v), want data: framed-ok", framedBody, err)
+	}
+
+	// 4. Truncated framed stream (FrameData without FrameEnd) MUST still fail with UnexpectedEOF.
+	truncReq, _ := http.NewRequest(http.MethodGet, "zap+pq://"+addr+"/v1/framed-truncated", nil)
+	truncResp, err := rt.RoundTrip(truncReq)
+	if err != nil {
+		t.Fatalf("framed-truncated RoundTrip: %v", err)
+	}
+	_, truncErr := io.ReadAll(truncResp.Body)
+	_ = truncResp.Body.Close()
+	if truncErr != io.ErrUnexpectedEOF {
+		t.Fatalf("framed-truncated err = %v, want io.ErrUnexpectedEOF", truncErr)
+	}
+
+	// 5. Mid-stream client cancel on raw SSE propagates to backend stream Context.
+	cctx, ccancel := context.WithCancel(context.Background())
+	cReq, _ := http.NewRequestWithContext(cctx, http.MethodPost, "zap+pq://"+addr+"/v1/chat/completions?cancel=1", strings.NewReader(`{"stream":true}`))
+	cResp, err := rt.RoundTrip(cReq)
+	if err != nil {
+		ccancel()
+		t.Fatalf("raw cancel RoundTrip: %v", err)
+	}
+	cbr := bufio.NewReader(cResp.Body)
+	if line, rerr := cbr.ReadString('\n'); rerr != nil || line != "data: {\"delta\":\"hello\"}\n" {
+		_ = cResp.Body.Close()
+		ccancel()
+		t.Fatalf("raw cancel first line = (%q, %v)", line, rerr)
+	}
+	ccancel()
+	_ = cResp.Body.Close()
+	select {
+	case <-rawCancelObserved:
+	case <-time.After(3 * time.Second):
+		t.Fatal("raw SSE backend stream Context was not cancelled after client disconnect")
+	}
+
+	// 6. Two concurrent waves of 32 raw SSE streams reuse the exact same striped Pure-PQ mux
+	// (bounded to DefaultLanes() in wave 1, and ZERO extra handshakes in wave 2).
+	runWave := func(wave int) {
+		var wg sync.WaitGroup
+		for i := 0; i < 32; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				r, _ := http.NewRequest(http.MethodPost, "zap+pq://"+addr+"/v1/chat/completions", strings.NewReader(`{"stream":true}`))
+				rsp, rerr := rt.RoundTrip(r)
+				if rerr != nil {
+					t.Errorf("wave %d concurrent raw SSE %d: %v", wave, idx, rerr)
+					return
+				}
+				b, rerr := io.ReadAll(rsp.Body)
+				_ = rsp.Body.Close()
+				want := "data: {\"delta\":\"hello\"}\n\ndata: {\"delta\":\"world\"}\n\nZAP\x00raw-mid-stream\n\ndata: [DONE]\n\n"
+				if rerr != nil || string(b) != want {
+					t.Errorf("wave %d concurrent raw SSE %d = (%q, %v), want %q", wave, idx, b, rerr, want)
+				}
+			}(i)
+		}
+		wg.Wait()
+	}
+
+	runWave(1)
+	afterWave1 := counted.handshakes.Load()
+	if afterWave1 < 1 || afterWave1 > int64(zaptransport.DefaultLanes()) {
+		t.Fatalf("wave 1 handshakes = %d, want in [1, %d]", afterWave1, zaptransport.DefaultLanes())
+	}
+	runWave(2)
+	if got := counted.handshakes.Load(); got != afterWave1 {
+		t.Fatalf("wave 2 reused mux triggered extra handshakes: got %d, want %d (0 extra)", got, afterWave1)
+	}
+}
