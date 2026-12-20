@@ -125,6 +125,11 @@ func NewWithOptions(ctx context.Context, next http.Handler, cfg dynamic.GatewayE
 	}
 
 	inner := next
+	if cfg.TypedHealthCheck && opts.Ops == nil {
+		// Caller-provided registries keep full control of their route bindings.
+		opts.Ops = gwedge.NewOpRegistry()
+		opts.Ops.Register(http.MethodPost, "/v1/gateway/health", gwedge.HealthCheckAdapter{})
+	}
 	if opts.Ops != nil {
 		inner = wrapOpAdapter(opts.Ops, cfg.MaxBodyBytes, next)
 	}
@@ -149,6 +154,8 @@ func (g *gatewayEdge) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 // decodes the binary ZAP reply back to the client's negotiated Accept format.
 func wrapOpAdapter(ops *gwedge.OpRegistry, maxBody int64, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only the registry can select an operation, including on a route miss.
+		r.Header.Del("X-ZAP-Op")
 		path := "/"
 		if r.URL != nil && r.URL.Path != "" {
 			path = r.URL.Path
@@ -170,7 +177,15 @@ func wrapOpAdapter(ops *gwedge.OpRegistry, maxBody int64, next http.Handler) htt
 		r2.Header.Set("Content-Type", gwedge.ContentTypeZAP)
 		r2.Header.Set("Accept", gwedge.ContentTypeZAP)
 		r2.Header.Set("X-ZAP-Op", adapter.OpID())
-		r2.Body = io.NopCloser(bytes.NewReader(zapPayload))
+		// The client body and its framing no longer describe the outgoing bytes.
+		// Retrying a converted operation must also replay the binary body.
+		r2.Header.Del("Content-Length")
+		r2.Header.Del("Transfer-Encoding")
+		r2.TransferEncoding = nil
+		r2.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(zapPayload)), nil
+		}
+		r2.Body, _ = r2.GetBody()
 		r2.ContentLength = int64(len(zapPayload))
 
 		// If the caller already speaks application/zap, stream/write straight through.

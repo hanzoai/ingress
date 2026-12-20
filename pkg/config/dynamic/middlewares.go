@@ -1099,6 +1099,9 @@ type GoVanityOrg struct {
 // extra network hop: CORS, IAM JWT/JWKS validation, forged identity stripping,
 // and single-charge edge rate limiting.
 type GatewayEdge struct {
+	// TypedHealthCheck converts POST /v1/gateway/health to gateway.v1.Health.Check.
+	// Enable only on a backend serving the matching binary operation.
+	TypedHealthCheck bool `json:"typedHealthCheck,omitempty" toml:"typedHealthCheck,omitempty" yaml:"typedHealthCheck,omitempty" export:"true"`
 	// AuthEnabled toggles IAM JWT verification (default true). Forged identity
 	// headers are always stripped regardless of this setting.
 	AuthEnabled *bool `json:"authEnabled,omitempty" toml:"authEnabled,omitempty" yaml:"authEnabled,omitempty" export:"true"`
