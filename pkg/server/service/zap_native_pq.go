@@ -156,6 +156,7 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 		sess, err := (&handshake.Initiator{
 			Local:    t.wrapPQ.local,
 			Expected: t.wrapPQ.expected,
+			Profile:  handshake.ProfileStrictPQ,
 		}).Run(raw)
 		if err != nil {
 			_ = raw.Close()
