@@ -20,6 +20,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +33,7 @@ import (
 const (
 	typeNameIAM = "IAMAuth"
 
-	defaultIAMIssuer       = "https://hanzo.id"
+	defaultIAMIssuer       = "https://hanzo.ai"
 	defaultIAMCookieName   = "hanzo_iam_session"
 	defaultIAMLoginPath    = "/auth/login"
 	defaultIAMCallbackPath = "/callback"
@@ -72,10 +73,25 @@ var untrustedIdentityHeaders = []string{
 	"X-Hanzo-SuperAdmin",
 }
 
+// iamPlatformIssuers are the platform's two issuer spellings while it moves from hanzo.id
+// to hanzo.ai. An organization's own issuer, https://hanzo.ai/<org>, is neither of them.
+var iamPlatformIssuers = []string{"https://hanzo.ai", "https://hanzo.id"}
+
+// iamTrustedIssuers is every iss a token may carry: the configured issuer and, when that is
+// one of the platform's, the other spelling too, each matched exactly. Keys, authorize and
+// token endpoints still come from the configured issuer.
+func iamTrustedIssuers(configured string) []string {
+	if slices.Contains(iamPlatformIssuers, configured) {
+		return slices.Clone(iamPlatformIssuers)
+	}
+	return []string{configured}
+}
+
 type iamAuth struct {
 	next            http.Handler
 	name            string
 	cfg             dynamic.IAMAuth
+	issuers         []string
 	browserRedirect bool
 	client          *http.Client
 	jwks            *iamJWKSCache
@@ -137,6 +153,7 @@ func NewIAM(ctx context.Context, next http.Handler, config dynamic.IAMAuth, name
 		next:            next,
 		name:            name,
 		cfg:             config,
+		issuers:         iamTrustedIssuers(config.Issuer),
 		browserRedirect: redir,
 		client:          client,
 		jwks:            newIAMJWKSCache(config.JWKSURL, client, 10*time.Minute),
@@ -656,11 +673,8 @@ func (a *iamAuth) verifyToken(ctx context.Context, raw string) (*iamPrincipal, e
 	if nbf, ok := iamClaimInt64(claims, "nbf"); ok && now+leeway < nbf {
 		return nil, errors.New("jwt not yet valid")
 	}
-	if a.cfg.Issuer != "" {
-		iss := strings.TrimRight(iamClaimString(claims, "iss"), "/")
-		if iss != a.cfg.Issuer {
-			return nil, errors.New("jwt issuer mismatch")
-		}
+	if !slices.Contains(a.issuers, iamClaimString(claims, "iss")) {
+		return nil, errors.New("jwt issuer mismatch")
 	}
 	if a.cfg.Audience != "" && !iamClaimHasAud(claims, a.cfg.Audience) {
 		return nil, errors.New("jwt audience mismatch")
@@ -1035,6 +1049,11 @@ func (c *iamJWKSCache) fetch(ctx context.Context) error {
 		if k.Kid != "" {
 			parsed[k.Kid] = pub
 		}
+	}
+	if len(parsed) == 0 && len(parsedPQ) == 0 {
+		// An answer with no usable key is a failed read: the set held stays and ages
+		// toward maxStale instead of being replaced by nothing.
+		return errors.New("jwks holds no usable key")
 	}
 	c.mu.Lock()
 	c.keys = parsed

@@ -84,7 +84,7 @@ type GrpcWeb struct {
 // untrusted incoming identity headers, and injects verified HIP-0026 identity
 // headers upstream.
 type IAMAuth struct {
-	// Issuer is the OIDC issuer URL (default "https://hanzo.id").
+	// Issuer is the OIDC issuer URL (default "https://hanzo.ai").
 	Issuer string `json:"issuer,omitempty" toml:"issuer,omitempty" yaml:"issuer,omitempty" export:"true"`
 	// JWKSURL overrides the JWKS URL (default "<issuer>/v1/iam/.well-known/jwks").
 	JWKSURL string `json:"jwksURL,omitempty" toml:"jwksURL,omitempty" yaml:"jwksURL,omitempty" export:"true"`
