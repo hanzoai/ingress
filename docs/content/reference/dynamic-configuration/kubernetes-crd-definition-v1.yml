@@ -3045,7 +3045,7 @@ spec:
                       __Secure-hanzo_iam_token.
                     type: string
                   issuer:
-                    description: Issuer is the OIDC issuer URL (default "https://hanzo.id").
+                    description: Issuer is the OIDC issuer URL (default "https://hanzo.ai").
                     type: string
                   jwksURL:
                     description: JWKSURL overrides the JWKS URL.
