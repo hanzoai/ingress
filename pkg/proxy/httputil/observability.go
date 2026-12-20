@@ -9,13 +9,13 @@ import (
 	"strings"
 	"time"
 
-	"hanzo.ai/ingress/pkg/middlewares/observability"
-	"hanzo.ai/ingress/pkg/observability/metrics"
-	"hanzo.ai/ingress/pkg/observability/tracing"
 	"go.opentelemetry.io/otel/attribute"
 	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 	"go.opentelemetry.io/otel/semconv/v1.37.0/httpconv"
 	"go.opentelemetry.io/otel/trace"
+	"hanzo.ai/ingress/pkg/middlewares/observability"
+	"hanzo.ai/ingress/pkg/observability/metrics"
+	"hanzo.ai/ingress/pkg/observability/tracing"
 )
 
 type wrapper struct {

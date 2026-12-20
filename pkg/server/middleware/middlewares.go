@@ -8,6 +8,7 @@ import (
 	"reflect"
 
 	"github.com/containous/alice"
+	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/runtime"
 	"hanzo.ai/ingress/pkg/middlewares/addprefix"
 	"hanzo.ai/ingress/pkg/middlewares/auth"
@@ -43,7 +44,6 @@ import (
 	"hanzo.ai/ingress/pkg/middlewares/waf"
 	"hanzo.ai/ingress/pkg/server/provider"
 	"hanzo.ai/ingress/pkg/server/recursion"
-	"github.com/rs/zerolog/log"
 )
 
 // Builder the middleware builder.

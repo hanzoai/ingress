@@ -3,9 +3,9 @@ package cli
 import (
 	"fmt"
 
-	"github.com/rs/zerolog/log"
 	"github.com/hanzoai/ingress-parser/cli"
 	"github.com/hanzoai/ingress-parser/flag"
+	"github.com/rs/zerolog/log"
 )
 
 // FlagLoader loads configuration from flags.

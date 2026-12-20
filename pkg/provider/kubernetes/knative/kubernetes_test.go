@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hanzoai/ingress-parser/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/ingress-parser/types"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/provider/kubernetes/k8s"
 	"k8s.io/apimachinery/pkg/runtime"

@@ -5,10 +5,10 @@ import (
 	"os"
 	"time"
 
+	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/static"
 	"hanzo.ai/ingress/pkg/kms"
 	"hanzo.ai/ingress/pkg/provider/acme"
-	"github.com/rs/zerolog/log"
 )
 
 // The edge's own secrets, and where they come from.

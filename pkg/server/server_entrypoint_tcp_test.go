@@ -13,14 +13,14 @@ import (
 	"testing"
 	"time"
 
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	ptypes "github.com/hanzoai/ingress-parser/types"
+	"golang.org/x/net/http2"
 	"hanzo.ai/ingress/pkg/config/static"
 	"hanzo.ai/ingress/pkg/middlewares/requestdecorator"
 	tcprouter "hanzo.ai/ingress/pkg/server/router/tcp"
 	"hanzo.ai/ingress/pkg/tcp"
-	"golang.org/x/net/http2"
 )
 
 func TestShutdownHijacked(t *testing.T) {

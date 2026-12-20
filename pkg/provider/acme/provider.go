@@ -27,6 +27,7 @@ import (
 	"github.com/go-acme/lego/v4/providers/dns"
 	"github.com/go-acme/lego/v4/registration"
 	ptypes "github.com/hanzoai/ingress-parser/types"
+	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	httpmuxer "hanzo.ai/ingress/pkg/muxer/http"
 	tcpmuxer "hanzo.ai/ingress/pkg/muxer/tcp"
@@ -35,7 +36,6 @@ import (
 	ingresstls "hanzo.ai/ingress/pkg/tls"
 	"hanzo.ai/ingress/pkg/types"
 	"hanzo.ai/ingress/pkg/version"
-	"github.com/rs/zerolog/log"
 )
 
 const resolverSuffix = ".acme"

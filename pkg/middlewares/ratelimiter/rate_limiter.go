@@ -10,11 +10,11 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+	"github.com/vulcand/oxy/v2/utils"
+	"golang.org/x/time/rate"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/middlewares/observability"
-	"github.com/vulcand/oxy/v2/utils"
-	"golang.org/x/time/rate"
 )
 
 const (

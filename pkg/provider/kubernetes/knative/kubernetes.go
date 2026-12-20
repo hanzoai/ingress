@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/mitchellh/hashstructure"
 	"github.com/rs/zerolog/log"
-	ptypes "github.com/hanzoai/ingress-parser/types"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/job"
 	"hanzo.ai/ingress/pkg/observability/logs"
@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	providerName            = "knative"
+	providerName     = "knative"
 	ingressClassName = "ingress.networking.knative.dev"
 )
 

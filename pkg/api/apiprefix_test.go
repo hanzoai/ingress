@@ -7,10 +7,10 @@ import (
 	"testing"
 
 	"github.com/gorilla/mux"
-	"hanzo.ai/ingress/pkg/config/runtime"
-	"hanzo.ai/ingress/pkg/config/static"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"hanzo.ai/ingress/pkg/config/runtime"
+	"hanzo.ai/ingress/pkg/config/static"
 )
 
 // TestNoAPIPrefix pins the admin API under /v1/ingress/. No route the handler

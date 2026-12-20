@@ -6,9 +6,9 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+	"github.com/vulcand/oxy/v2/utils"
 	"hanzo.ai/ingress/pkg/middlewares/capture"
 	"hanzo.ai/ingress/pkg/observability/logs"
-	"github.com/vulcand/oxy/v2/utils"
 )
 
 // FieldApply function hook to add data in accesslog.

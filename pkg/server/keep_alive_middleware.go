@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/rs/zerolog/log"
 	ptypes "github.com/hanzoai/ingress-parser/types"
+	"github.com/rs/zerolog/log"
 )
 
 func newKeepAliveMiddleware(next http.Handler, maxRequests int, maxTime ptypes.Duration) http.Handler {

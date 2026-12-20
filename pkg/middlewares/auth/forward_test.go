@@ -15,11 +15,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"hanzo.ai/ingress/pkg/config/dynamic"
-	"hanzo.ai/ingress/pkg/middlewares/observability"
-	"hanzo.ai/ingress/pkg/observability/tracing"
-	"hanzo.ai/ingress/pkg/proxy/httputil"
-	"hanzo.ai/ingress/pkg/testhelpers"
 	"github.com/vulcand/oxy/v2/forward"
 	"go.opentelemetry.io/contrib/propagators/autoprop"
 	"go.opentelemetry.io/otel"
@@ -27,6 +22,11 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/embedded"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/middlewares/observability"
+	"hanzo.ai/ingress/pkg/observability/tracing"
+	"hanzo.ai/ingress/pkg/proxy/httputil"
+	"hanzo.ai/ingress/pkg/testhelpers"
 )
 
 func TestForwardAuthFail(t *testing.T) {

@@ -8,9 +8,9 @@ import (
 	"net/http"
 	"strings"
 
-	"hanzo.ai/ingress/pkg/proxy/httputil"
 	"github.com/valyala/fasthttp"
 	"golang.org/x/net/http/httpguts"
+	"hanzo.ai/ingress/pkg/proxy/httputil"
 )
 
 // switchProtocolCopier exists so goroutines proxying data back and

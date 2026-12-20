@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	mvccpb "go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"hanzo.ai/ha"
@@ -22,8 +24,6 @@ import (
 	"hanzo.ai/ha/lease"
 	haquasar "hanzo.ai/ha/quasarha"
 	"hanzo.ai/ha/topology"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/safe"
 	"hanzo.ai/ingress/pkg/tcp"
@@ -347,13 +347,13 @@ func TestProvider_DeclarativeStaticConfigAndAutoEntryPoints(t *testing.T) {
 		AutoEntryPoints: true,
 		Listeners: []ListenerConfig{
 			{
-				Name:       "pg-rw",
-				Address:    ":5435",
-				Protocol:   "tcp",
-				Mode:       "pinned_writer",
-				LeaseKey:   CanonicalPGWriterLeaseKey,
-				Domain:     string(haquasar.DomainDataSQL),
-				Probe:      "none",
+				Name:     "pg-rw",
+				Address:  ":5435",
+				Protocol: "tcp",
+				Mode:     "pinned_writer",
+				LeaseKey: CanonicalPGWriterLeaseKey,
+				Domain:   string(haquasar.DomainDataSQL),
+				Probe:    "none",
 			},
 			{
 				Name:       "pg-zap",

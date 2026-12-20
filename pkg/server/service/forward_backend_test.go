@@ -98,7 +98,7 @@ func TestForwardBackendRoundTripper_AIRouteTunnelsOverZAP(t *testing.T) {
 		"http://edge/v1/chat/completions?stream=true", bytes.NewReader([]byte(body)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer test-jwt") // must SURVIVE the hop
-	req.Header.Set(forward.HeaderOrgID, "evil-org")     // spoofed; must be STRIPPED
+	req.Header.Set(forward.HeaderOrgID, "evil-org")    // spoofed; must be STRIPPED
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

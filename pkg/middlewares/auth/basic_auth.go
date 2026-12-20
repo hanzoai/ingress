@@ -8,11 +8,11 @@ import (
 	"strings"
 
 	goauth "github.com/abbot/go-http-auth"
+	"golang.org/x/sync/singleflight"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/middlewares/accesslog"
 	"hanzo.ai/ingress/pkg/middlewares/observability"
-	"golang.org/x/sync/singleflight"
 )
 
 const (

@@ -10,10 +10,10 @@ import (
 	"strings"
 
 	"github.com/andybalholm/brotli"
-	"hanzo.ai/ingress/pkg/config/dynamic"
-	"hanzo.ai/ingress/pkg/middlewares"
 	"github.com/klauspost/compress/gzhttp"
 	"github.com/klauspost/compress/zstd"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/middlewares"
 )
 
 const typeName = "Compress"

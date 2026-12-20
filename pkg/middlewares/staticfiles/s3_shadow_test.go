@@ -19,9 +19,9 @@ import (
 	"strings"
 	"testing"
 
-	"hanzo.ai/ingress/pkg/config/dynamic"
 	s3 "github.com/hanzos3/go"
 	"github.com/hanzos3/go/pkg/credentials"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 const shadowBucket = "cdn"

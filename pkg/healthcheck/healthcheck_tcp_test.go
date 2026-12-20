@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	ptypes "github.com/hanzoai/ingress-parser/types"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	truntime "hanzo.ai/ingress/pkg/config/runtime"
 	"hanzo.ai/ingress/pkg/tcp"
