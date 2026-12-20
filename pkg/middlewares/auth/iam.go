@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"hanzo.ai/authz/edge"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
 )
@@ -43,6 +44,12 @@ const (
 	iamAlgMLDSA65 = "ML-DSA-65"
 	iamKtyAKP     = "AKP"
 )
+
+// iamSessionCookie holds the IAM access token. The browser enforces a __Secure- name
+// (Secure) and, unlike __Host-, lets it carry a Domain, which a session that spans
+// the subdomains of one site needs. A token longer than one cookie is stored in
+// pieces by edge.Cookies and joined by edge.CookieNamed.
+const iamSessionCookie = "__Secure-hanzo_iam_token"
 
 // untrustedIdentityHeaders are ALWAYS stripped from incoming client requests
 // before auth runs so no client can forge identity or SuperAdmin headers.
@@ -159,9 +166,7 @@ func (a *iamAuth) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 	token := iamBearerToken(req.Header.Get("Authorization"))
 	if token == "" {
-		if ck, err := req.Cookie(a.cfg.CookieName); err == nil {
-			token = ck.Value
-		}
+		token = edge.CookieNamed(req.Header, iamSessionCookie)
 	}
 
 	if token != "" {
@@ -414,32 +419,46 @@ func (a *iamAuth) handleCallback(rw http.ResponseWriter, req *http.Request) {
 	if maxAge <= 0 {
 		maxAge = 3600
 	}
-	http.SetCookie(rw, &http.Cookie{
-		Name:     a.cfg.CookieName,
-		Value:    jwtStr,
+	session := a.sessionCookie(maxAge)
+	cookies := edge.Cookies(session, jwtStr, req)
+	if cookies == nil {
+		writeIAMJSONError(rw, http.StatusBadGateway, "IAM token does not fit a session cookie")
+		return
+	}
+	for _, ck := range cookies {
+		http.SetCookie(rw, ck)
+	}
+	http.Redirect(rw, req, next, http.StatusFound)
+}
+
+// sessionCookie is the session cookie's attributes; edge.Cookies adds the name of
+// each piece and its value.
+func (a *iamAuth) sessionCookie(maxAge int) http.Cookie {
+	return http.Cookie{
+		Name:     iamSessionCookie,
 		Path:     "/",
 		Domain:   a.cfg.CookieDomain,
 		MaxAge:   maxAge,
 		HttpOnly: true,
-		Secure:   iamIsSecure(req),
+		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
-	})
-	http.Redirect(rw, req, next, http.StatusFound)
+	}
 }
 
 func (a *iamAuth) handleLogout(rw http.ResponseWriter, req *http.Request) {
-	for _, name := range []string{a.cfg.CookieName, a.cfg.CookieName + "_tx"} {
-		http.SetCookie(rw, &http.Cookie{
-			Name:     name,
-			Value:    "",
-			Path:     "/",
-			Domain:   a.cfg.CookieDomain,
-			MaxAge:   -1,
-			HttpOnly: true,
-			Secure:   iamIsSecure(req),
-			SameSite: http.SameSiteLaxMode,
-		})
+	for _, ck := range edge.Expired(a.sessionCookie(0), req) {
+		http.SetCookie(rw, ck)
 	}
+	http.SetCookie(rw, &http.Cookie{
+		Name:     a.cfg.CookieName + "_tx",
+		Value:    "",
+		Path:     "/",
+		Domain:   a.cfg.CookieDomain,
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   iamIsSecure(req),
+		SameSite: http.SameSiteLaxMode,
+	})
 	if next := req.URL.Query().Get("next"); next != "" {
 		http.Redirect(rw, req, iamSanitizeLocalRedirect(next), http.StatusFound)
 		return
