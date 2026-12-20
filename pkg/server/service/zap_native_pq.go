@@ -21,8 +21,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hanzoai/authz"
 	gwedge "github.com/hanzoai/gateway/v2/edge"
+	"hanzo.ai/authz"
 	zaplib "lux.network/zap"
 	"lux.network/zap/handshake"
 	zaptransport "zap-proto.io/go/transport"
