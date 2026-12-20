@@ -36,7 +36,7 @@ func handleRequest(req api.Request, resp api.Response) (next bool, reqCtx uint32
 		bodyContent, err = os.ReadFile(cfg.File)
 		if err != nil {
 			resp.SetStatusCode(http.StatusInternalServerError)
-			resp.Body().Write([]byte(fmt.Sprintf("error reading file %q: %w", cfg.File, err.Error())))
+			resp.Body().Write([]byte(fmt.Sprintf("error reading file %q: %s", cfg.File, err.Error())))
 			return false, 0
 		}
 	}
