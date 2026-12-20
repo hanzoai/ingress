@@ -23,8 +23,7 @@ require (
 	github.com/golang/protobuf v1.5.4
 	github.com/gorilla/mux v1.8.1
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
-	github.com/hanzoai/authz v1.10.47
-	github.com/hanzoai/gateway/v2 v2.16.30
+	github.com/hanzoai/gateway/v2 v2.16.31
 	github.com/hanzoai/grpc-web v0.16.1
 	github.com/hanzoai/ingress-parser v0.2.3
 	github.com/hanzoai/yaegi v0.16.2

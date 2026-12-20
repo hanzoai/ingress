@@ -25,9 +25,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/authz"
 	gwedge "github.com/hanzoai/gateway/v2/edge"
 	"github.com/valyala/fasthttp"
+	"hanzo.ai/authz"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	gwmiddleware "hanzo.ai/ingress/pkg/middlewares/gateway"
 	zaplib "lux.network/zap"

@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/hanzoai/authz"
 	gwedge "github.com/hanzoai/gateway/v2/edge"
+	"hanzo.ai/authz"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
