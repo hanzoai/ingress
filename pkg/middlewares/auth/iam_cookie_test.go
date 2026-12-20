@@ -227,3 +227,39 @@ func TestIAMAuth_Logout_ExpiresEveryPiece(t *testing.T) {
 		t.Errorf("logout left the transaction cookie set: %v", rec.Result().Cookies())
 	}
 }
+
+// A sibling host can set a cookie whose name only looks like the session cookie, a
+// Unicode space in front of it. The edge reads a name byte for byte, so such a cookie
+// neither stands in for the real one nor adds a piece to it.
+func TestIAMAuth_SessionCookie_LookalikeNamesAreOtherCookies(t *testing.T) {
+	get := func(e *cookieEdge, jar string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://app.hanzo.ai/v1/x", nil)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Cookie", jar)
+		e.mw.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	one, token := newCookieEdge(t, "hanzo.ai", 0)
+	genuine := iamSessionCookie + "=" + token
+	two, _ := newCookieEdge(t, "hanzo.ai", 600)
+	pieces := sessionPieces(two.login(t).Cookies())
+	if len(pieces) != 2 {
+		t.Fatalf("want a token in two pieces, got %d", len(pieces))
+	}
+	for _, fake := range []string{"\u0085", "\u00a0", "\u2000", "\u3000", "\u205f", "\x0b", "\x0c"} {
+		if got := get(one, fake+genuine); got != http.StatusUnauthorized {
+			t.Errorf("%q in front of the name: status %d, want 401", fake, got)
+		}
+		if got := get(one, fake+iamSessionCookie+"=evil; "+genuine); got != http.StatusOK {
+			t.Errorf("%q cookie shadowed the real one: status %d, want 200", fake, got)
+		}
+		if got := get(one, genuine+"; "+fake+iamSessionCookie+".1=evil"); got != http.StatusOK {
+			t.Errorf("%q piece was joined to the token: status %d, want 200", fake, got)
+		}
+		jar := pieces[0].Name + "=" + pieces[0].Value + "; " + fake + pieces[1].Name + "=evil; " + pieces[1].Name + "=" + pieces[1].Value
+		if got := get(two, jar); got != http.StatusOK {
+			t.Errorf("%q piece shadowed the real piece: status %d, want 200", fake, got)
+		}
+	}
+}
