@@ -763,7 +763,11 @@ type iamJWKSCache struct {
 
 	mu        sync.RWMutex
 	keys      map[string]*mldsa.PublicKey
-	fetchedAt time.Time
+	fetchedAt time.Time // the last fetch that succeeded
+	tried     time.Time // the last fetch attempted, whether or not it succeeded
+
+	now      func() time.Time
+	fetching sync.Mutex // one fetch at a time
 }
 
 func newIAMJWKSCache(jwksURL string, client *http.Client, ttl time.Duration) *iamJWKSCache {
@@ -772,20 +776,14 @@ func newIAMJWKSCache(jwksURL string, client *http.Client, ttl time.Duration) *ia
 		client: client,
 		ttl:    ttl,
 		keys:   map[string]*mldsa.PublicKey{},
+		now:    time.Now,
 	}
 }
 
 // key returns the ML-DSA-65 key published under exactly kid, refreshing the set
 // when the cache is stale or does not hold it. It never falls back to another key.
 func (c *iamJWKSCache) key(ctx context.Context, kid string) (*mldsa.PublicKey, error) {
-	c.mu.RLock()
-	k := c.keys[kid]
-	fresh := time.Since(c.fetchedAt) < c.ttl
-	c.mu.RUnlock()
-	if fresh && k != nil {
-		return k, nil
-	}
-	if err := c.refresh(ctx); err != nil {
+	if err := c.ensure(ctx, func() bool { return c.keys[kid] != nil }); err != nil {
 		return nil, err
 	}
 	c.mu.RLock()
@@ -796,7 +794,63 @@ func (c *iamJWKSCache) key(ctx context.Context, kid string) (*mldsa.PublicKey, e
 	return nil, fmt.Errorf("kid %q not found in JWKS", kid)
 }
 
-func (c *iamJWKSCache) refresh(ctx context.Context) error {
+// iamJWKSRefetchFloor is the least time between two fetches of the key set, whether the
+// last one succeeded or not: a failing IdP is asked once per floor, and a token that
+// names a kid the set does not hold makes the cache ask at most that often.
+const iamJWKSRefetchFloor = 10 * time.Second
+
+// maxStale is the oldest a held set may be and still be served: four TTLs, never
+// under an hour. A set older than that has outlived every token it could verify, so a
+// key the IdP removed stops verifying even while the IdP stays down.
+func (c *iamJWKSCache) maxStale() time.Duration { return max(4*c.ttl, time.Hour) }
+
+// ensure refetches the set when it is past the TTL or does not hold what the caller
+// wants (held), at most once per iamJWKSRefetchFloor and one fetch at a time: a caller
+// that finds one running serves the set it holds, and one with no set waits for it. It
+// refuses when no set younger than maxStale is held.
+func (c *iamJWKSCache) ensure(ctx context.Context, held func() bool) error {
+	c.mu.RLock()
+	fetched, tried, ok := c.fetchedAt, c.tried, held()
+	c.mu.RUnlock()
+	var ferr error
+	if now := c.now(); (fetched.IsZero() || now.Sub(fetched) >= c.ttl || !ok) && now.Sub(tried) >= iamJWKSRefetchFloor {
+		if c.fetching.TryLock() {
+			ferr = c.refetch(ctx)
+			c.fetching.Unlock()
+		} else if fetched.IsZero() {
+			c.fetching.Lock()
+			c.fetching.Unlock()
+		}
+	}
+	c.mu.RLock()
+	fetched = c.fetchedAt
+	c.mu.RUnlock()
+	if fetched.IsZero() || c.now().Sub(fetched) >= c.maxStale() {
+		if ferr != nil {
+			return ferr
+		}
+		return errors.New("no current JWKS")
+	}
+	return nil
+}
+
+// refetch fetches the set unless another caller did within the floor. The caller
+// holds c.fetching.
+func (c *iamJWKSCache) refetch(ctx context.Context) error {
+	c.mu.RLock()
+	tried := c.tried
+	c.mu.RUnlock()
+	if c.now().Sub(tried) < iamJWKSRefetchFloor {
+		return nil
+	}
+	err := c.fetch(ctx)
+	c.mu.Lock()
+	c.tried = c.now()
+	c.mu.Unlock()
+	return err
+}
+
+func (c *iamJWKSCache) fetch(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, nil)
 	if err != nil {
 		return err
@@ -839,7 +893,7 @@ func (c *iamJWKSCache) refresh(ctx context.Context) error {
 	}
 	c.mu.Lock()
 	c.keys = parsed
-	c.fetchedAt = time.Now()
+	c.fetchedAt = c.now()
 	c.mu.Unlock()
 	return nil
 }
