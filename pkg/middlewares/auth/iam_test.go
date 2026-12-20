@@ -2,15 +2,9 @@ package auth
 
 import (
 	"context"
-	"crypto"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,44 +15,9 @@ import (
 	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
-func testSignRS256(t *testing.T, priv *rsa.PrivateKey, kid string, claims map[string]any) string {
-	t.Helper()
-	hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": kid})
-	pay, _ := json.Marshal(claims)
-	input := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay)
-	sum := sha256.Sum256([]byte(input))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, sum[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
-}
-
-func testSignES256(t *testing.T, priv *ecdsa.PrivateKey, kid string, claims map[string]any) string {
-	t.Helper()
-	hdr, _ := json.Marshal(map[string]string{"alg": "ES256", "typ": "JWT", "kid": kid})
-	pay, _ := json.Marshal(claims)
-	input := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pay)
-	sum := sha256.Sum256([]byte(input))
-	r, s, err := ecdsa.Sign(rand.Reader, priv, sum[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	sig := make([]byte, 64)
-	r.FillBytes(sig[:32])
-	s.FillBytes(sig[32:])
-	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
-}
-
 func TestIAMAuth_FullOIDCPKCE_JWKS_HeaderInjection_And_SuperAdmin(t *testing.T) {
-	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	userKey := testMLDSAKey(t)
+	rootKey := testMLDSAKey(t)
 
 	var capturedChallenge string
 	var idp *httptest.Server
@@ -66,14 +25,10 @@ func TestIAMAuth_FullOIDCPKCE_JWKS_HeaderInjection_And_SuperAdmin(t *testing.T) 
 		switch r.URL.Path {
 		case "/v1/iam/.well-known/jwks":
 			w.Header().Set("Content-Type", "application/json")
-			n := base64.RawURLEncoding.EncodeToString(rsaPriv.PublicKey.N.Bytes())
-			e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaPriv.PublicKey.E)).Bytes())
-			x := base64.RawURLEncoding.EncodeToString(ecPriv.PublicKey.X.Bytes())
-			y := base64.RawURLEncoding.EncodeToString(ecPriv.PublicKey.Y.Bytes())
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"keys": []map[string]any{
-					{"kty": "RSA", "kid": "rsa-1", "use": "sig", "alg": "RS256", "n": n, "e": e},
-					{"kty": "EC", "kid": "ec-1", "use": "sig", "alg": "ES256", "crv": "P-256", "x": x, "y": y},
+					testAKP("pq-user", userKey.PublicKey()),
+					testAKP("pq-root", rootKey.PublicKey()),
 				},
 			})
 		case "/v1/iam/oauth/token":
@@ -83,7 +38,7 @@ func TestIAMAuth_FullOIDCPKCE_JWKS_HeaderInjection_And_SuperAdmin(t *testing.T) 
 				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
 				return
 			}
-			tok := testSignRS256(t, rsaPriv, "rsa-1", map[string]any{
+			tok := testSignMLDSA65(t, userKey, "pq-user", map[string]any{
 				"iss":                idp.URL,
 				"sub":                "u-100",
 				"preferred_username": "alice",
@@ -218,9 +173,9 @@ func TestIAMAuth_FullOIDCPKCE_JWKS_HeaderInjection_And_SuperAdmin(t *testing.T) 
 			seenHeaders.Get("X-User-IsAdmin"), seenHeaders.Get("X-Hanzo-SuperAdmin"), seenHeaders.Get("X-User-IsOrgAdmin"))
 	}
 
-	// 5. ES256 Bearer token with owner == "admin" grants SuperAdmin.
+	// 5. ML-DSA-65 Bearer token with owner == "admin" grants SuperAdmin.
 	seenHeaders = nil
-	adminJWT := testSignES256(t, ecPriv, "ec-1", map[string]any{
+	adminJWT := testSignMLDSA65(t, rootKey, "pq-root", map[string]any{
 		"iss":                idp.URL,
 		"sub":                "u-root",
 		"preferred_username": "z",
@@ -240,7 +195,7 @@ func TestIAMAuth_FullOIDCPKCE_JWKS_HeaderInjection_And_SuperAdmin(t *testing.T) 
 	}
 
 	// 6. Expired & alg=none JWTs rejected.
-	expJWT := testSignRS256(t, rsaPriv, "rsa-1", map[string]any{
+	expJWT := testSignMLDSA65(t, userKey, "pq-user", map[string]any{
 		"iss": idp.URL,
 		"sub": "u-old",
 		"exp": time.Now().Add(-time.Minute).Unix(),
@@ -286,15 +241,8 @@ func TestIAMAuth_FullOIDCPKCE_JWKS_HeaderInjection_And_SuperAdmin(t *testing.T) 
 }
 
 func TestIAMAuth_AuthenticatedCacheIsolation(t *testing.T) {
-	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("rsa keygen: %v", err)
-	}
-	jwk := map[string]any{
-		"kty": "RSA", "kid": "rsa-iso", "use": "sig", "alg": "RS256",
-		"n": base64.RawURLEncoding.EncodeToString(rsaPriv.N.Bytes()),
-		"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaPriv.E)).Bytes()),
-	}
+	pqKey := testMLDSAKey(t)
+	jwk := testAKP("pq-iso", pqKey.PublicKey())
 	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{jwk}})
@@ -319,7 +267,7 @@ func TestIAMAuth_AuthenticatedCacheIsolation(t *testing.T) {
 	}
 
 	// 1. Authenticated request: public/s-maxage MUST be rewritten to private no-store + Vary: Authorization, Cookie.
-	tok := testSignRS256(t, rsaPriv, "rsa-iso", map[string]any{
+	tok := testSignMLDSA65(t, pqKey, "pq-iso", map[string]any{
 		"iss": idp.URL,
 		"sub": "u-iso",
 		"exp": time.Now().Add(time.Hour).Unix(),

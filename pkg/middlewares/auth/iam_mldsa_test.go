@@ -2,9 +2,13 @@ package auth
 
 import (
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"math/big"
@@ -83,6 +87,9 @@ func testClaims(iss string) map[string]any {
 	return map[string]any{"iss": iss, "sub": "u-1", "owner": "hanzo", "exp": time.Now().Add(time.Hour).Unix()}
 }
 
+// The classical signers exist only to build tokens that must be refused: the
+// signature is genuine, made by a key whose JWK is published in the very set the
+// edge fetches, and it still never verifies.
 func testRSAJWK(t *testing.T, kid string) (*rsa.PrivateKey, map[string]any) {
 	t.Helper()
 	rk, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -96,9 +103,38 @@ func testRSAJWK(t *testing.T, kid string) (*rsa.PrivateKey, map[string]any) {
 	}
 }
 
-func TestIAMAuth_MLDSA65_AcceptedAlongsideClassical(t *testing.T) {
+func testSignRS256(t *testing.T, priv *rsa.PrivateKey, kid string, claims map[string]any) string {
+	t.Helper()
+	hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": kid})
+	pay, _ := json.Marshal(claims)
+	input := testB64.EncodeToString(hdr) + "." + testB64.EncodeToString(pay)
+	sum := sha256.Sum256([]byte(input))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input + "." + testB64.EncodeToString(sig)
+}
+
+func testSignES256(t *testing.T, priv *ecdsa.PrivateKey, kid string, claims map[string]any) string {
+	t.Helper()
+	hdr, _ := json.Marshal(map[string]string{"alg": "ES256", "typ": "JWT", "kid": kid})
+	pay, _ := json.Marshal(claims)
+	input := testB64.EncodeToString(hdr) + "." + testB64.EncodeToString(pay)
+	sum := sha256.Sum256([]byte(input))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := make([]byte, 64)
+	r.FillBytes(sig[:32])
+	s.FillBytes(sig[32:])
+	return input + "." + testB64.EncodeToString(sig)
+}
+
+func TestIAMAuth_MLDSA65_AcceptedWithClassicalKeysInTheSet(t *testing.T) {
 	sk := testMLDSAKey(t)
-	rk, rsaJWK := testRSAJWK(t, "rsa-1")
+	_, rsaJWK := testRSAJWK(t, "rsa-1")
 	iss, status := testEdge(t, []map[string]any{rsaJWK, testAKP("pq-1", sk.PublicKey())})
 
 	pq := testSignMLDSA65(t, sk, "pq-1", testClaims(iss))
@@ -108,8 +144,45 @@ func TestIAMAuth_MLDSA65_AcceptedAlongsideClassical(t *testing.T) {
 	if got := status(pq); got != http.StatusOK {
 		t.Fatalf("ML-DSA-65 bearer: status %d, want 200", got)
 	}
-	if got := status(testSignRS256(t, rk, "rsa-1", testClaims(iss))); got != http.StatusOK {
-		t.Fatalf("classical RS256 bearer: status %d, want 200", got)
+}
+
+// RS256 and ES256 tokens are refused whatever the set publishes: each is signed
+// by the key of a JWK in the set, under the kid that names it, and also under the
+// kid of the ML-DSA-65 key. The other classical algs are refused on the header.
+func TestIAMAuth_ClassicalTokensAndKeys_Refused(t *testing.T) {
+	sk := testMLDSAKey(t)
+	rk, rsaJWK := testRSAJWK(t, "rsa-1")
+	ek, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecJWK := map[string]any{
+		"kty": "EC", "kid": "ec-1", "use": "sig", "alg": "ES256", "crv": "P-256",
+		"x": testB64.EncodeToString(ek.X.Bytes()), "y": testB64.EncodeToString(ek.Y.Bytes()),
+	}
+	iss, status := testEdge(t, []map[string]any{rsaJWK, ecJWK, testAKP("pq-1", sk.PublicKey())})
+	if got := status(testSignMLDSA65(t, sk, "pq-1", testClaims(iss))); got != http.StatusOK {
+		t.Fatalf("control: status %d, want 200", got)
+	}
+
+	cases := map[string]string{
+		"RS256 under its own kid":     testSignRS256(t, rk, "rsa-1", testClaims(iss)),
+		"RS256 under the ML-DSA kid":  testSignRS256(t, rk, "pq-1", testClaims(iss)),
+		"RS256 with no kid":           testSignRS256(t, rk, "", testClaims(iss)),
+		"ES256 under its own kid":     testSignES256(t, ek, "ec-1", testClaims(iss)),
+		"ES256 under the ML-DSA kid":  testSignES256(t, ek, "pq-1", testClaims(iss)),
+		"ML-DSA-65 under the RSA kid": testSignMLDSA65(t, sk, "rsa-1", testClaims(iss)),
+		"ML-DSA-65 under the EC kid":  testSignMLDSA65(t, sk, "ec-1", testClaims(iss)),
+	}
+	pay := testB64.EncodeToString([]byte(`{"iss":"` + iss + `","sub":"u-1","exp":9999999999}`))
+	for _, alg := range []string{"RS384", "RS512", "ES384", "ES512", "PS256", "EdDSA"} {
+		hdr := testB64.EncodeToString([]byte(`{"alg":"` + alg + `","kid":"pq-1","typ":"JWT"}`))
+		cases[alg+" header"] = hdr + "." + pay + "." + testB64.EncodeToString(make([]byte, 64))
+	}
+	for name, tok := range cases {
+		if got := status(tok); got != http.StatusUnauthorized {
+			t.Errorf("%s: status %d, want 401", name, got)
+		}
 	}
 }
 
@@ -150,22 +223,6 @@ func TestIAMAuth_MLDSA65_ForgeriesRefused(t *testing.T) {
 		if got := status(tok); got != http.StatusUnauthorized {
 			t.Errorf("%s: status %d, want 401", name, got)
 		}
-	}
-}
-
-// An RS256 token signed by a key the set does not publish, naming the ML-DSA-65
-// kid, never verifies; nor does an ML-DSA-65 token naming the RSA kid.
-func TestIAMAuth_MLDSA65_NoKeyConfusion(t *testing.T) {
-	sk := testMLDSAKey(t)
-	_, rsaJWK := testRSAJWK(t, "rsa-1")
-	stranger, _ := testRSAJWK(t, "stranger")
-	iss, status := testEdge(t, []map[string]any{rsaJWK, testAKP("pq-1", sk.PublicKey())})
-
-	if got := status(testSignRS256(t, stranger, "pq-1", testClaims(iss))); got != http.StatusUnauthorized {
-		t.Errorf("RS256 token naming the ML-DSA-65 kid: status %d, want 401", got)
-	}
-	if got := status(testSignMLDSA65(t, sk, "rsa-1", testClaims(iss))); got != http.StatusUnauthorized {
-		t.Errorf("ML-DSA-65 token naming the RSA kid: status %d, want 401", got)
 	}
 }
 

@@ -2,22 +2,15 @@ package auth
 
 import (
 	"context"
-	"crypto"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/mldsa"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
-	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
@@ -571,7 +564,11 @@ func iamRandomToken(n int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// ----- Pure-stdlib JWT + JWKS verification (ML-DSA-65, RS256/RS384/RS512, ES256/ES384/ES512) -----
+// ----- Pure-stdlib JWT + JWKS verification: ML-DSA-65 only -----
+//
+// Hanzo IAM signs every token ML-DSA-65 (draft-ietf-cose-dilithium). Nothing else
+// verifies: the alg is checked before any key is read, the kid is required and
+// names exactly one published key, and the set holds AKP keys alone.
 
 func (a *iamAuth) verifyToken(ctx context.Context, raw string) (*iamPrincipal, error) {
 	parts := strings.Split(raw, ".")
@@ -593,30 +590,20 @@ func (a *iamAuth) verifyToken(ctx context.Context, raw string) (*iamPrincipal, e
 		return nil, fmt.Errorf("unsupported jwt alg %q", hdr.Alg)
 	}
 
-	var pub crypto.PublicKey
-	if hdr.Alg == iamAlgMLDSA65 {
-		// A token with no key id is refused, never tried against every key, and
-		// a kid that is not in the set never falls back to another key.
-		if hdr.Kid == "" {
-			return nil, errors.New("jwt names no key id")
-		}
-		pq, err := a.jwks.pqKey(ctx, hdr.Kid)
-		if err != nil {
-			return nil, errors.New("signing key not found")
-		}
-		pub = pq
-	} else {
-		k, err := a.jwks.key(ctx, hdr.Kid)
-		if err != nil || k == nil {
-			return nil, errors.New("signing key not found")
-		}
-		pub = k
+	// A token with no key id is refused, never tried against every key, and a
+	// kid that is not in the set never falls back to another key.
+	if hdr.Kid == "" {
+		return nil, errors.New("jwt names no key id")
+	}
+	pub, err := a.jwks.key(ctx, hdr.Kid)
+	if err != nil {
+		return nil, errors.New("signing key not found")
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
 		return nil, errors.New("invalid jwt signature encoding")
 	}
-	if err := iamVerifySig(hdr.Alg, pub, []byte(parts[0]+"."+parts[1]), sig); err != nil {
+	if err := iamVerifyMLDSA65(pub, []byte(parts[0]+"."+parts[1]), sig); err != nil {
 		return nil, err
 	}
 
@@ -677,22 +664,12 @@ func (a *iamAuth) verifyToken(ctx context.Context, raw string) (*iamPrincipal, e
 	}, nil
 }
 
-func iamAllowedAlg(alg string) bool {
-	switch alg {
-	case iamAlgMLDSA65, "RS256", "RS384", "RS512", "ES256", "ES384", "ES512":
-		return true
-	}
-	return false
-}
+func iamAllowedAlg(alg string) bool { return alg == iamAlgMLDSA65 }
 
 // iamVerifyMLDSA65 is pure FIPS 204 ML-DSA-65 over the JWS signing input with
 // the empty context. The signature is exactly 3309 bytes; any other length is
-// invalid, as is a key of another parameter set.
-func iamVerifyMLDSA65(pub crypto.PublicKey, input, sig []byte) error {
-	pk, ok := pub.(*mldsa.PublicKey)
-	if !ok || pk == nil || pk.Parameters() != mldsa.MLDSA65() {
-		return errors.New("key type mismatch for ML-DSA-65")
-	}
+// invalid.
+func iamVerifyMLDSA65(pk *mldsa.PublicKey, input, sig []byte) error {
 	if len(sig) != mldsa.MLDSA65SignatureSize {
 		return errors.New("invalid ML-DSA-65 signature length")
 	}
@@ -718,48 +695,6 @@ func iamParseAKP(alg, use, pub string) *mldsa.PublicKey {
 		return nil
 	}
 	return pk
-}
-
-func iamVerifySig(alg string, pub crypto.PublicKey, input, sig []byte) error {
-	if alg == iamAlgMLDSA65 {
-		return iamVerifyMLDSA65(pub, input, sig)
-	}
-	var h hash.Hash
-	var ch crypto.Hash
-	switch alg {
-	case "RS256", "ES256":
-		h, ch = sha256.New(), crypto.SHA256
-	case "RS384", "ES384":
-		h, ch = sha512.New384(), crypto.SHA384
-	case "RS512", "ES512":
-		h, ch = sha512.New(), crypto.SHA512
-	default:
-		return errors.New("unsupported alg")
-	}
-	_, _ = h.Write(input)
-	digest := h.Sum(nil)
-
-	if strings.HasPrefix(alg, "RS") {
-		rsaPub, ok := pub.(*rsa.PublicKey)
-		if !ok {
-			return errors.New("key type mismatch for RSA")
-		}
-		return rsa.VerifyPKCS1v15(rsaPub, ch, digest, sig)
-	}
-	ecPub, ok := pub.(*ecdsa.PublicKey)
-	if !ok {
-		return errors.New("key type mismatch for ECDSA")
-	}
-	keySize := (ecPub.Curve.Params().BitSize + 7) / 8
-	if len(sig) != 2*keySize {
-		return errors.New("invalid ECDSA signature length")
-	}
-	r := new(big.Int).SetBytes(sig[:keySize])
-	s := new(big.Int).SetBytes(sig[keySize:])
-	if !ecdsa.Verify(ecPub, digest, r, s) {
-		return errors.New("invalid ECDSA signature")
-	}
-	return nil
 }
 
 func iamClaimString(m map[string]any, k string) string {
@@ -809,9 +744,7 @@ type iamJWKSCache struct {
 	ttl    time.Duration
 
 	mu        sync.RWMutex
-	keys      map[string]crypto.PublicKey
-	pq        map[string]*mldsa.PublicKey
-	single    crypto.PublicKey
+	keys      map[string]*mldsa.PublicKey
 	fetchedAt time.Time
 }
 
@@ -820,16 +753,15 @@ func newIAMJWKSCache(jwksURL string, client *http.Client, ttl time.Duration) *ia
 		url:    jwksURL,
 		client: client,
 		ttl:    ttl,
-		keys:   map[string]crypto.PublicKey{},
-		pq:     map[string]*mldsa.PublicKey{},
+		keys:   map[string]*mldsa.PublicKey{},
 	}
 }
 
-// pqKey returns the ML-DSA-65 key published under exactly kid, refreshing the set
+// key returns the ML-DSA-65 key published under exactly kid, refreshing the set
 // when the cache is stale or does not hold it. It never falls back to another key.
-func (c *iamJWKSCache) pqKey(ctx context.Context, kid string) (*mldsa.PublicKey, error) {
+func (c *iamJWKSCache) key(ctx context.Context, kid string) (*mldsa.PublicKey, error) {
 	c.mu.RLock()
-	k := c.pq[kid]
+	k := c.keys[kid]
 	fresh := time.Since(c.fetchedAt) < c.ttl
 	c.mu.RUnlock()
 	if fresh && k != nil {
@@ -840,45 +772,10 @@ func (c *iamJWKSCache) pqKey(ctx context.Context, kid string) (*mldsa.PublicKey,
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if k := c.pq[kid]; k != nil {
+	if k := c.keys[kid]; k != nil {
 		return k, nil
 	}
 	return nil, fmt.Errorf("kid %q not found in JWKS", kid)
-}
-
-func (c *iamJWKSCache) key(ctx context.Context, kid string) (crypto.PublicKey, error) {
-	c.mu.RLock()
-	fresh := time.Since(c.fetchedAt) < c.ttl
-	var found crypto.PublicKey
-	if fresh {
-		if kid != "" {
-			found = c.keys[kid]
-		} else {
-			found = c.single
-		}
-	}
-	c.mu.RUnlock()
-	if found != nil {
-		return found, nil
-	}
-	if err := c.refresh(ctx); err != nil {
-		return nil, err
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if kid != "" {
-		if k, ok := c.keys[kid]; ok {
-			return k, nil
-		}
-		if len(c.keys) == 1 && c.single != nil {
-			return c.single, nil
-		}
-		return nil, fmt.Errorf("kid %q not found in JWKS", kid)
-	}
-	if c.single != nil {
-		return c.single, nil
-	}
-	return nil, errors.New("no usable key in JWKS")
 }
 
 func (c *iamJWKSCache) refresh(ctx context.Context) error {
@@ -905,82 +802,25 @@ func (c *iamJWKSCache) refresh(ctx context.Context) error {
 			Use string `json:"use"`
 			Kid string `json:"kid"`
 			Pub string `json:"pub"`
-			N   string `json:"n"`
-			E   string `json:"e"`
-			Crv string `json:"crv"`
-			X   string `json:"x"`
-			Y   string `json:"y"`
 		} `json:"keys"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return err
 	}
-	parsed := make(map[string]crypto.PublicKey, len(doc.Keys))
-	parsedPQ := make(map[string]*mldsa.PublicKey, len(doc.Keys))
-	var first crypto.PublicKey
+	// Only an AKP key with a kid is a verification key. Any other entry — an RSA
+	// or EC key, a malformed key, a key with no kid — resolves to no key and is
+	// skipped; it never fails the rest of the set.
+	parsed := make(map[string]*mldsa.PublicKey, len(doc.Keys))
 	for _, k := range doc.Keys {
-		var pub crypto.PublicKey
-		switch k.Kty {
-		case iamKtyAKP:
-			// Never the unnamed or sole-key fallback of the classical keys: a
-			// token verifies under the ML-DSA-65 key its own kid names.
-			if pk := iamParseAKP(k.Alg, k.Use, k.Pub); pk != nil && k.Kid != "" {
-				parsedPQ[k.Kid] = pk
-			}
-			continue
-		case "RSA":
-			nb, err1 := base64.RawURLEncoding.DecodeString(k.N)
-			eb, err2 := base64.RawURLEncoding.DecodeString(k.E)
-			if err1 != nil || err2 != nil || len(nb) == 0 || len(eb) == 0 {
-				continue
-			}
-			eVal := int(new(big.Int).SetBytes(eb).Int64())
-			if eVal <= 0 {
-				continue
-			}
-			pub = &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: eVal}
-		case "EC":
-			var curve elliptic.Curve
-			switch k.Crv {
-			case "P-256":
-				curve = elliptic.P256()
-			case "P-384":
-				curve = elliptic.P384()
-			case "P-521":
-				curve = elliptic.P521()
-			default:
-				continue
-			}
-			xb, err1 := base64.RawURLEncoding.DecodeString(k.X)
-			yb, err2 := base64.RawURLEncoding.DecodeString(k.Y)
-			if err1 != nil || err2 != nil {
-				continue
-			}
-			pub = &ecdsa.PublicKey{
-				Curve: curve,
-				X:     new(big.Int).SetBytes(xb),
-				Y:     new(big.Int).SetBytes(yb),
-			}
-		default:
+		if k.Kty != iamKtyAKP || k.Kid == "" {
 			continue
 		}
-		if first == nil {
-			first = pub
-		}
-		if k.Kid != "" {
-			parsed[k.Kid] = pub
+		if pk := iamParseAKP(k.Alg, k.Use, k.Pub); pk != nil {
+			parsed[k.Kid] = pk
 		}
 	}
 	c.mu.Lock()
 	c.keys = parsed
-	c.pq = parsedPQ
-	if len(parsed) == 1 {
-		for _, k := range parsed {
-			c.single = k
-		}
-	} else {
-		c.single = first
-	}
 	c.fetchedAt = time.Now()
 	c.mu.Unlock()
 	return nil
