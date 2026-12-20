@@ -14,10 +14,10 @@ import (
 	"time"
 
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"hanzo.ai/ingress/pkg/config/dynamic"
-	"hanzo.ai/ingress/pkg/middlewares/retry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/middlewares/retry"
 )
 
 // rollRetry is the Retry the edge puts in front of a backend that rolls: no

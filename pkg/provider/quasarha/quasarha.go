@@ -95,14 +95,14 @@ func DomainForLeaseKey(leaseKey string) haquasar.Domain {
 // ListenerSpec describes one canonical HA Proxy listener absorbed natively by
 // Hanzo Ingress (replacing standalone hanzo-ha-proxy).
 type ListenerSpec struct {
-	Name       string
-	EntryPoint string
-	Address    string
-	Protocol   haingress.Protocol
-	Mode       haingress.RouteMode
-	LeaseKey   string
-	TargetPort int
-	Domain     haquasar.Domain
+	Name          string
+	EntryPoint    string
+	Address       string
+	Protocol      haingress.Protocol
+	Mode          haingress.RouteMode
+	LeaseKey      string
+	TargetPort    int
+	Domain        haquasar.Domain
 	Probe         string
 	BackendPQ     bool
 	BackendPurePQ bool

@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/rs/zerolog/log"
 	ptypes "github.com/hanzoai/ingress-parser/types"
+	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/observability/logs"
 	"hanzo.ai/ingress/pkg/provider"

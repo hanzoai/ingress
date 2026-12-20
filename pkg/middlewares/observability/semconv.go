@@ -10,13 +10,13 @@ import (
 
 	"github.com/containous/alice"
 	"github.com/rs/zerolog/log"
+	"go.opentelemetry.io/otel/attribute"
+	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
+	"go.opentelemetry.io/otel/semconv/v1.37.0/httpconv"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/middlewares/capture"
 	"hanzo.ai/ingress/pkg/observability/logs"
 	"hanzo.ai/ingress/pkg/observability/metrics"
-	"go.opentelemetry.io/otel/attribute"
-	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
-	"go.opentelemetry.io/otel/semconv/v1.37.0/httpconv"
 )
 
 const (

@@ -5,10 +5,10 @@ import (
 	"net/http"
 
 	"github.com/rs/zerolog"
+	oxybuffer "github.com/vulcand/oxy/v2/buffer"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/observability/logs"
-	oxybuffer "github.com/vulcand/oxy/v2/buffer"
 )
 
 const (

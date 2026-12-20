@@ -10,14 +10,14 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/config/static"
 	"hanzo.ai/ingress/pkg/proxy/httputil"
 	"hanzo.ai/ingress/pkg/server/service"
 	"hanzo.ai/ingress/pkg/testhelpers"
 	"hanzo.ai/ingress/pkg/types"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 )
 
 func TestSmartBuilder_Build(t *testing.T) {

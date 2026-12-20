@@ -4,11 +4,11 @@ import (
 	"context"
 	"net/http"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/observability/logs"
 	"hanzo.ai/ingress/pkg/observability/tracing"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 const (

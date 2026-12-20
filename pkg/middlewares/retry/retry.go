@@ -14,15 +14,15 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	"go.opentelemetry.io/otel/attribute"
+	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
+	"go.opentelemetry.io/otel/trace"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/middlewares/observability"
 	"hanzo.ai/ingress/pkg/observability/tracing"
 	"hanzo.ai/ingress/pkg/server/service/loadbalancer/mirror"
 	"hanzo.ai/ingress/pkg/types"
-	"go.opentelemetry.io/otel/attribute"
-	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // Compile time validation that the response writer implements http interfaces correctly.

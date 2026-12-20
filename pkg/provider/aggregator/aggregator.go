@@ -9,8 +9,8 @@ import (
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/config/static"
 	"hanzo.ai/ingress/pkg/provider"
-	"hanzo.ai/ingress/pkg/provider/file"
 	"hanzo.ai/ingress/pkg/provider/builtins"
+	"hanzo.ai/ingress/pkg/provider/file"
 	"hanzo.ai/ingress/pkg/redactor"
 	"hanzo.ai/ingress/pkg/safe"
 )

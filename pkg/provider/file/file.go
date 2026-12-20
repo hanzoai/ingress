@@ -16,8 +16,8 @@ import (
 
 	"github.com/Masterminds/sprig/v3"
 	"github.com/fsnotify/fsnotify"
-	"github.com/rs/zerolog/log"
 	"github.com/hanzoai/ingress-parser/file"
+	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/observability/logs"
 	"hanzo.ai/ingress/pkg/provider"

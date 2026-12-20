@@ -12,13 +12,13 @@ import (
 	"github.com/containous/alice"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"hanzo.ai/ingress/pkg/config/static"
-	otypes "hanzo.ai/ingress/pkg/observability/types"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+	"hanzo.ai/ingress/pkg/config/static"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 )
 
 func Test_safeFullURL(t *testing.T) {

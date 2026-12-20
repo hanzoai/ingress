@@ -8,13 +8,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
 	"github.com/hanzoai/ingress-parser/cli"
 	"github.com/hanzoai/ingress-parser/env"
 	"github.com/hanzoai/ingress-parser/file"
 	"github.com/hanzoai/ingress-parser/flag"
 	"github.com/hanzoai/ingress-parser/parser"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 type DeprecationLoader struct{}

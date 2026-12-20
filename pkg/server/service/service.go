@@ -14,6 +14,7 @@ import (
 
 	"github.com/containous/alice"
 	"github.com/rs/zerolog/log"
+	"google.golang.org/grpc/status"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/config/runtime"
 	"hanzo.ai/ingress/pkg/healthcheck"
@@ -34,7 +35,6 @@ import (
 	"hanzo.ai/ingress/pkg/server/service/loadbalancer/mirror"
 	"hanzo.ai/ingress/pkg/server/service/loadbalancer/p2c"
 	"hanzo.ai/ingress/pkg/server/service/loadbalancer/wrr"
-	"google.golang.org/grpc/status"
 )
 
 // ProxyBuilder builds reverse proxy handlers.

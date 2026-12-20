@@ -14,16 +14,16 @@ import (
 	"time"
 
 	gokitmetrics "github.com/go-kit/kit/metrics"
-	"github.com/rs/zerolog/log"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"hanzo.ai/ingress/pkg/config/dynamic"
-	"hanzo.ai/ingress/pkg/config/runtime"
+	"github.com/rs/zerolog/log"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/config/runtime"
 )
 
 const modeGRPC = "grpc"

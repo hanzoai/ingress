@@ -41,10 +41,10 @@ func TestSettingsWithoutSocket(t *testing.T) {
 				require.NoError(t, err)
 
 				return Settings{Mounts: []string{
-						tempDir,
-					}}, map[string]any{
-						"file": filePath,
-					}
+					tempDir,
+				}}, map[string]any{
+					"file": filePath,
+				}
 			},
 			expected: "content_test",
 		},
@@ -59,10 +59,10 @@ func TestSettingsWithoutSocket(t *testing.T) {
 				require.NoError(t, err)
 
 				return Settings{Mounts: []string{
-						tempDir + ":/tmp",
-					}}, map[string]any{
-						"file": "/tmp/hello.txt",
-					}
+					tempDir + ":/tmp",
+				}}, map[string]any{
+					"file": "/tmp/hello.txt",
+				}
 			},
 			expected: "content_test",
 		},

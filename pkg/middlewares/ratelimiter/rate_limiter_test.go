@@ -12,16 +12,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mailgun/ttlmap"
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/hanzokv/go/v9"
+	"github.com/mailgun/ttlmap"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	ptypes "github.com/hanzoai/ingress-parser/types"
-	"hanzo.ai/ingress/pkg/config/dynamic"
-	"hanzo.ai/ingress/pkg/testhelpers"
 	"github.com/vulcand/oxy/v2/utils"
 	lua "github.com/yuin/gopher-lua"
 	"golang.org/x/time/rate"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/testhelpers"
 )
 
 const delta float64 = 1e-10

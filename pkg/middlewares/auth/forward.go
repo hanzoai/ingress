@@ -13,6 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vulcand/oxy/v2/forward"
+	"github.com/vulcand/oxy/v2/utils"
+	"go.opentelemetry.io/otel/trace"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/middlewares/accesslog"
@@ -21,9 +24,6 @@ import (
 	"hanzo.ai/ingress/pkg/observability/tracing"
 	"hanzo.ai/ingress/pkg/proxy/httputil"
 	"hanzo.ai/ingress/pkg/types"
-	"github.com/vulcand/oxy/v2/forward"
-	"github.com/vulcand/oxy/v2/utils"
-	"go.opentelemetry.io/otel/trace"
 )
 
 const typeNameForward = "ForwardAuth"

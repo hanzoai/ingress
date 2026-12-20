@@ -3,9 +3,9 @@ package headers
 import (
 	"net/http"
 
+	"github.com/unrolled/secure"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
-	"github.com/unrolled/secure"
 )
 
 type secureHeader struct {

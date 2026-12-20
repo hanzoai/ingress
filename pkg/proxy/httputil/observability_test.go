@@ -6,15 +6,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"hanzo.ai/ingress/pkg/middlewares/observability"
-	"hanzo.ai/ingress/pkg/observability/metrics"
-	otypes "hanzo.ai/ingress/pkg/observability/types"
+	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
+	"hanzo.ai/ingress/pkg/middlewares/observability"
+	"hanzo.ai/ingress/pkg/observability/metrics"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 )
 
 func TestObservabilityRoundTripper_metrics(t *testing.T) {

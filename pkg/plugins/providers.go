@@ -8,13 +8,13 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/hanzoai/yaegi/interp"
 	"github.com/mitchellh/mapstructure"
 	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/observability/logs"
 	"hanzo.ai/ingress/pkg/provider"
 	"hanzo.ai/ingress/pkg/safe"
-	"github.com/hanzoai/yaegi/interp"
 )
 
 // PP the interface of a plugin's provider.

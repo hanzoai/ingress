@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"time"
 
-	"hanzo.ai/ingress/pkg/config/dynamic"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 type h2cTransportWrapper struct {

@@ -31,8 +31,8 @@ import (
 	"github.com/stretchr/testify/suite"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/network"
-	"hanzo.ai/ingress/integration/try"
 	"gopkg.in/yaml.v3"
+	"hanzo.ai/ingress/integration/try"
 )
 
 var (

@@ -14,11 +14,11 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
-	"hanzo.ai/ingress/integration/helloworld"
-	"hanzo.ai/ingress/integration/try"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"hanzo.ai/ingress/integration/helloworld"
+	"hanzo.ai/ingress/integration/try"
 )
 
 var (

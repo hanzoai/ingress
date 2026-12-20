@@ -12,9 +12,6 @@ import (
 	"strings"
 
 	"github.com/rs/zerolog/log"
-	"hanzo.ai/ingress/pkg/config/static"
-	"hanzo.ai/ingress/pkg/observability"
-	otypes "hanzo.ai/ingress/pkg/observability/types"
 	"go.opentelemetry.io/contrib/propagators/autoprop"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -22,6 +19,9 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 	"go.opentelemetry.io/otel/trace"
+	"hanzo.ai/ingress/pkg/config/static"
+	"hanzo.ai/ingress/pkg/observability"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 )
 
 // Backend is an abstraction for tracking backend (OpenTelemetry, ...).

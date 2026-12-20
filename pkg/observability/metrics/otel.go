@@ -1,20 +1,16 @@
 package metrics
 
 import (
+	"context"
+	"fmt"
 	luxmetric "lux.network/metric"
 	luxmetricotel "lux.network/metric/otel"
 	"strings"
-	"context"
-	"fmt"
 	"sync"
 	"time"
 
 	"github.com/go-kit/kit/metrics"
 	"github.com/rs/zerolog/log"
-	"hanzo.ai/ingress/pkg/observability"
-	otypes "hanzo.ai/ingress/pkg/observability/types"
-	"hanzo.ai/ingress/pkg/types"
-	"hanzo.ai/ingress/pkg/version"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -22,6 +18,10 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 	"go.opentelemetry.io/otel/semconv/v1.37.0/httpconv"
+	"hanzo.ai/ingress/pkg/observability"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/version"
 )
 
 var (
@@ -268,7 +268,6 @@ func newExporter(config *otypes.OTLP) (sdkmetric.Exporter, error) {
 		AppName:  "ingress",
 	})
 }
-
 
 func newOTLPCounterFrom(meter metric.Meter, name, desc string) *otelCounter {
 	c, _ := meter.Float64Counter(name,

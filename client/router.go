@@ -62,9 +62,9 @@ type TLSConfig struct {
 	// SecretRef points at a KMS-managed cert/key pair (preferred) or a
 	// k8s tls Secret (legacy). One of SecretRef or InlineCert+InlineKey
 	// must be set.
-	SecretRef    string
-	InlineCert   []byte
-	InlineKey    []byte
+	SecretRef  string
+	InlineCert []byte
+	InlineKey  []byte
 	// MinVersion: TLS1.2 | TLS1.3. Empty defaults to TLS1.3.
 	MinVersion string
 	// ALPN is the negotiated-protocol allowlist (h2 | http/1.1 | h3).
@@ -109,10 +109,10 @@ type Middleware struct {
 
 // Status is the data-plane health snapshot.
 type Status struct {
-	Version       string // config version id
-	UpSince       int64  // unix seconds
-	VHostCount    int
-	RouteCount    int
-	ActiveConns   int
-	Ready         bool
+	Version     string // config version id
+	UpSince     int64  // unix seconds
+	VHostCount  int
+	RouteCount  int
+	ActiveConns int
+	Ready       bool
 }

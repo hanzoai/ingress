@@ -7,8 +7,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"hanzo.ai/ingress/pkg/observability/tracing"
 	"go.opentelemetry.io/otel/attribute"
+	"hanzo.ai/ingress/pkg/observability/tracing"
 )
 
 func TestEntryPointMiddleware_tracing(t *testing.T) {

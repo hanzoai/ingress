@@ -10,14 +10,14 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/mitchellh/mapstructure"
-	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
-	"hanzo.ai/ingress/pkg/observability/logs"
 	"github.com/hanzoai/yaegi/interp"
 	"github.com/hanzoai/yaegi/stdlib"
 	"github.com/hanzoai/yaegi/stdlib/syscall"
 	"github.com/hanzoai/yaegi/stdlib/unsafe"
+	"github.com/mitchellh/mapstructure"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
+	"hanzo.ai/ingress/pkg/observability/logs"
 )
 
 type yaegiMiddlewareBuilder struct {

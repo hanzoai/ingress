@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stvp/go-udp-testing"
 	ptypes "github.com/hanzoai/ingress-parser/types"
+	"github.com/stvp/go-udp-testing"
 	otypes "hanzo.ai/ingress/pkg/observability/types"
 )
 

@@ -1,22 +1,22 @@
 package types
 
 import (
-	luxtrace "lux.network/trace"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"strings"
 	"context"
 	"fmt"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"io"
+	luxtrace "lux.network/trace"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
-	ttypes "hanzo.ai/ingress/pkg/types"
-	"hanzo.ai/ingress/pkg/version"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 	"go.opentelemetry.io/otel/trace"
+	ttypes "hanzo.ai/ingress/pkg/types"
+	"hanzo.ai/ingress/pkg/version"
 )
 
 type TracingVerbosity string
@@ -121,7 +121,6 @@ func (c *OTelTracing) setupExporter(serviceName string) (sdktrace.SpanExporter, 
 		serviceName, "",
 	)
 }
-
 
 // tpCloser converts a TraceProvider into an io.Closer.
 type tpCloser struct {

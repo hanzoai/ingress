@@ -15,8 +15,8 @@ import (
 	gorillawebsocket "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"hanzo.ai/ingress/pkg/testhelpers"
 	"golang.org/x/net/websocket"
+	"hanzo.ai/ingress/pkg/testhelpers"
 )
 
 const dialTimeout = time.Second

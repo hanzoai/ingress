@@ -12,13 +12,13 @@ import (
 	"github.com/containous/alice"
 	gokitmetrics "github.com/go-kit/kit/metrics"
 	"github.com/rs/zerolog/log"
+	"google.golang.org/grpc/codes"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/middlewares/capture"
 	"hanzo.ai/ingress/pkg/middlewares/observability"
 	"hanzo.ai/ingress/pkg/middlewares/retry"
 	"hanzo.ai/ingress/pkg/observability/metrics"
 	ingresstls "hanzo.ai/ingress/pkg/tls"
-	"google.golang.org/grpc/codes"
 )
 
 const (

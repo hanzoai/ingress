@@ -19,6 +19,9 @@ import (
 	"github.com/go-acme/lego/v4/challenge"
 	gokitmetrics "github.com/go-kit/kit/metrics"
 	"github.com/hanzoai/ingress-parser/cli"
+	"github.com/rs/zerolog/log"
+	"github.com/sirupsen/logrus"
+	"github.com/spiffe/go-spiffe/v2/workloadapi"
 	"hanzo.ai/ingress/cmd"
 	cmdConfig "hanzo.ai/ingress/cmd/config"
 	"hanzo.ai/ingress/cmd/healthcheck"
@@ -46,9 +49,6 @@ import (
 	"hanzo.ai/ingress/pkg/tcp"
 	ingresstls "hanzo.ai/ingress/pkg/tls"
 	"hanzo.ai/ingress/pkg/version"
-	"github.com/rs/zerolog/log"
-	"github.com/sirupsen/logrus"
-	"github.com/spiffe/go-spiffe/v2/workloadapi"
 )
 
 func main() {
