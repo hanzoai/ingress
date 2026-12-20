@@ -284,11 +284,9 @@ func TestInvalidMaxTLSVersions(t *testing.T) {
 		require.NoError(t, err)
 
 		srv.TLS = &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MaxVersion:   tls.VersionTLS12,
-			CipherSuites: []uint16{
-				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			},
+			Certificates:     []tls.Certificate{cert},
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
 		}
 		srv.StartTLS()
 
@@ -523,7 +521,7 @@ func TestEmptyCipherSuites(t *testing.T) {
 	_, err = client.Get(srv.URL)
 	require.Error(t, err)
 
-	assert.ErrorContains(t, err, "remote error: tls: handshake failure")
+	assert.ErrorContains(t, err, "remote error: tls: protocol version not supported")
 }
 
 func TestMTLS(t *testing.T) {

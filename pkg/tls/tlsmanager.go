@@ -493,9 +493,11 @@ func buildTLSConfig(tlsOption Options) (*tls.Config, error) {
 		}
 	}
 
-	// Set the minimum TLS version if set in the config
+	// Set the minimum TLS version if set in the config; default to TLS 1.3 (never classical TLS 1.2).
 	if minConst, exists := MinVersion[tlsOption.MinVersion]; exists {
 		conf.MinVersion = minConst
+	} else if tlsOption.MinVersion == "" {
+		conf.MinVersion = tls.VersionTLS13
 	}
 
 	// Set the maximum TLS version if set in the config TOML
