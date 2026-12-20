@@ -285,13 +285,10 @@ func (f *forwardBackendRoundTripper) peer() *forwardPeer {
 // learning its NodeID for the Forwarder.Peer. NoDiscovery is set: the edge
 // reaches the gateway by its configured address, not via mDNS.
 func (f *forwardBackendRoundTripper) dial() *forwardPeer {
-	tlsCfg := f.tlsConfig
-	if tlsCfg != nil {
-		tlsCfg = tlsCfg.Clone()
-		if tlsCfg.ServerName == "" && !tlsCfg.InsecureSkipVerify {
-			if host, _, err := net.SplitHostPort(f.gwAddr); err == nil && host != "" {
-				tlsCfg.ServerName = host
-			}
+	tlsCfg := zaptransport.PurePQTLSConfig(f.tlsConfig)
+	if tlsCfg.ServerName == "" && !tlsCfg.InsecureSkipVerify {
+		if host, _, err := net.SplitHostPort(f.gwAddr); err == nil && host != "" {
+			tlsCfg.ServerName = host
 		}
 	}
 	node := zaplib.NewNode(zaplib.NodeConfig{

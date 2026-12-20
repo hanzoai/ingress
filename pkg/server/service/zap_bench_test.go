@@ -79,7 +79,11 @@ func startNativeZeroJSONZapServer(
 		defer wg.Done()
 		c := raw
 		if pqID != nil {
-			sess, err := (&handshake.Responder{Local: pqID}).Run(raw)
+			sess, err := (&handshake.Responder{
+				Local:       pqID,
+				Profile:     handshake.ProfileStrictPQ,
+				ReplayCache: handshake.NewReplayCache(),
+			}).Run(raw)
 			if err != nil {
 				_ = raw.Close()
 				return
