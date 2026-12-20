@@ -190,6 +190,29 @@ func tuneZapTCP(nc net.Conn) {
 	_ = tc.SetWriteBuffer(zapTCPBufBytes)
 }
 
+func (t *zapStreamTransport) dialPurePQStreamLane(ctx context.Context, cfg *tls.Config) (zaptransport.Conn, error) {
+	raw, err := (&net.Dialer{Timeout: t.dialTimeout, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", t.addr)
+	if err != nil {
+		return nil, err
+	}
+	tuneZapTCP(raw)
+	tc := tls.Client(raw, cfg)
+	if err := tc.HandshakeContext(ctx); err != nil {
+		_ = tc.Close()
+		return nil, err
+	}
+	st := tc.ConnectionState()
+	if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
+		_ = tc.Close()
+		return nil, err
+	}
+	if st.NegotiatedProtocol != ZapStreamALPN {
+		_ = tc.Close()
+		return nil, fmt.Errorf("zap-backend: negotiated ALPN %q, want %q", st.NegotiatedProtocol, ZapStreamALPN)
+	}
+	return zaptransport.NewConn(tc, nil), nil
+}
+
 func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context) (zaptransport.Conn, *pqZapTransport, error) {
 	dialCtx := ctx
 	var cancel context.CancelFunc
@@ -232,7 +255,7 @@ func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context) (zaptranspo
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
-				conns[idx], errs[idx] = zaptransport.DialContextPurePQ(dialCtx, "tcp", t.addr, strictCfg)
+				conns[idx], errs[idx] = t.dialPurePQStreamLane(dialCtx, strictCfg)
 			}(i)
 		}
 		wg.Wait()
@@ -375,6 +398,7 @@ func (t *zapStreamTransport) doMux(ctx context.Context, conn zaptransport.Conn, 
 	resp := fastToHTTPResponse(fresp, req)
 	// Signal completion and let pump drain trailing EOF so muxConn deletes
 	// this stream entry cleanly without leaking map slots.
+	pump.releaseTimer()
 	pump.cancel()
 	return resp, nil
 }
@@ -382,6 +406,32 @@ func (t *zapStreamTransport) doMux(ctx context.Context, conn zaptransport.Conn, 
 type streamRecvResult struct {
 	data []byte
 	err  error
+}
+
+// zapTimerPool recycles stopped timers across stream reads so streaming chunks
+// never allocate a new time.Timer per frame.
+var zapTimerPool sync.Pool
+
+func acquireZapTimer(d time.Duration) *time.Timer {
+	if v := zapTimerPool.Get(); v != nil {
+		t := v.(*time.Timer)
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+func releaseZapTimer(t *time.Timer) {
+	if t == nil {
+		return
+	}
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	zapTimerPool.Put(t)
 }
 
 // streamPump adapts blocking zaptransport.Stream.Recv onto a channel so callers
@@ -392,12 +442,13 @@ type streamPump struct {
 	ch        chan streamRecvResult
 	abort     chan struct{}
 	abortOnce sync.Once
+	timer     *time.Timer
 }
 
 func newStreamPump(s zaptransport.Stream) *streamPump {
 	p := &streamPump{
 		stream: s,
-		ch:     make(chan streamRecvResult, 1),
+		ch:     make(chan streamRecvResult, 8),
 		abort:  make(chan struct{}),
 	}
 	go p.run()
@@ -434,16 +485,58 @@ func (p *streamPump) cancel() {
 	})
 }
 
+func (p *streamPump) stopTimer() {
+	if p.timer == nil {
+		return
+	}
+	if !p.timer.Stop() {
+		select {
+		case <-p.timer.C:
+		default:
+		}
+	}
+}
+
+func (p *streamPump) releaseTimer() {
+	if p.timer != nil {
+		releaseZapTimer(p.timer)
+		p.timer = nil
+	}
+}
+
 func (p *streamPump) next(ctx context.Context, readTimeout time.Duration) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, context.Cause(ctx)
 	}
-	var timer <-chan time.Time
-	var t *time.Timer
+	// Fast path: avoid arming/disarming the read timer when a chunk is already buffered.
+	select {
+	case res, ok := <-p.ch:
+		if !ok {
+			p.releaseTimer()
+			return nil, io.EOF
+		}
+		if res.err != nil {
+			p.releaseTimer()
+		}
+		return res.data, res.err
+	case <-p.abort:
+		p.releaseTimer()
+		if err := ctx.Err(); err != nil {
+			return nil, context.Cause(ctx)
+		}
+		return nil, io.ErrClosedPipe
+	default:
+	}
+
+	var timerCh <-chan time.Time
 	if readTimeout > 0 {
-		t = time.NewTimer(readTimeout)
-		defer t.Stop()
-		timer = t.C
+		if p.timer == nil {
+			p.timer = acquireZapTimer(readTimeout)
+		} else {
+			p.timer.Reset(readTimeout)
+		}
+		timerCh = p.timer.C
+		defer p.stopTimer()
 	}
 	select {
 	case res, ok := <-p.ch:
@@ -459,7 +552,7 @@ func (p *streamPump) next(ctx context.Context, readTimeout time.Duration) ([]byt
 	case <-ctx.Done():
 		p.cancel()
 		return nil, context.Cause(ctx)
-	case <-timer:
+	case <-timerCh:
 		p.cancel()
 		return nil, fmt.Errorf("zap-backend: stream read timeout after %s", readTimeout)
 	}
@@ -525,6 +618,7 @@ func (b *zapMuxStreamBody) Read(p []byte) (int, error) {
 		frame, err := b.pump.next(b.ctx, b.readTimeout)
 		if err != nil {
 			b.eof = true
+			b.pump.releaseTimer()
 			b.pump.cancel()
 			if errors.Is(err, io.EOF) {
 				if b.mode == zapMuxBodyFramed {
