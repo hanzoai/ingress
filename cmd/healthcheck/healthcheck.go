@@ -1,10 +1,13 @@
 package healthcheck
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/hanzoai/ingress-parser/cli"
@@ -61,22 +64,37 @@ func Do(staticConfiguration static.Configuration) (*http.Response, error) {
 		return nil, fmt.Errorf("ping: missing %s entry point", ep)
 	}
 
-	client := &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			Proxy: nil,
-		},
+	tr := &http.Transport{
+		Proxy: nil,
 	}
 	protocol := "http"
 
-	// TODO Handle TLS on ping etc...
-	// if pingEntryPoint.TLS != nil {
-	// 	protocol = "https"
-	// 	tr := &http.Transport{
-	// 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	// 	}
-	// 	client.Transport = tr
-	// }
+	if pingEntryPoint.HTTP.TLS != nil {
+		protocol = "https"
+		tlsCfg := &tls.Config{
+			MinVersion: tls.VersionTLS13,
+		}
+		if caFile := strings.TrimSpace(os.Getenv("INGRESS_PING_CA_FILE")); caFile != "" {
+			pemBytes, err := os.ReadFile(caFile)
+			if err != nil {
+				return nil, fmt.Errorf("ping: read INGRESS_PING_CA_FILE: %w", err)
+			}
+			pool, err := x509.SystemCertPool()
+			if err != nil || pool == nil {
+				pool = x509.NewCertPool()
+			}
+			if !pool.AppendCertsFromPEM(pemBytes) {
+				return nil, errors.New("ping: INGRESS_PING_CA_FILE contains no valid PEM certificates")
+			}
+			tlsCfg.RootCAs = pool
+		}
+		tr.TLSClientConfig = tlsCfg
+	}
+
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: tr,
+	}
 
 	path := "/"
 
