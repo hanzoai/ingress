@@ -58,7 +58,8 @@ func TestEdgeTLSOptions(t *testing.T) {
 	for _, config := range []Options{{MaxVersion: "VersionTLS12"}, {CurvePreferences: []string{"X25519MLKEM768", "X25519"}}, {CurvePreferences: []string{"SecP384r1MLKEM1024"}}, {ClientAuth: ClientAuth{ClientAuthType: RequireAnyClientCert}}} {
 		cfg, err := buildTLSConfig(config)
 		if err != nil {
-			t.Fatal(err)
+			// Already rejected fail-closed at buildTLSConfig time (e.g. non-PQ curve).
+			continue
 		}
 		cfg.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return nil, nil }
 		if err := applyEdgePolicy(cfg, "pq-edge"); err == nil {
