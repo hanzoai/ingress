@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -36,6 +37,11 @@ const (
 	defaultIAMCallbackPath = "/callback"
 	defaultIAMLogoutPath   = "/auth/logout"
 	defaultIAMScopes       = "openid profile email"
+
+	// ML-DSA-65 as registered JOSE (draft-ietf-cose-dilithium): the JWS alg of an
+	// IAM token and the JWK alg and key type of the key that verifies it.
+	iamAlgMLDSA65 = "ML-DSA-65"
+	iamKtyAKP     = "AKP"
 )
 
 // untrustedIdentityHeaders are ALWAYS stripped from incoming client requests
@@ -565,7 +571,7 @@ func iamRandomToken(n int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-// ----- Pure-stdlib JWT + JWKS verification (RS256/RS384/RS512, ES256/ES384/ES512) -----
+// ----- Pure-stdlib JWT + JWKS verification (ML-DSA-65, RS256/RS384/RS512, ES256/ES384/ES512) -----
 
 func (a *iamAuth) verifyToken(ctx context.Context, raw string) (*iamPrincipal, error) {
 	parts := strings.Split(raw, ".")
@@ -587,9 +593,24 @@ func (a *iamAuth) verifyToken(ctx context.Context, raw string) (*iamPrincipal, e
 		return nil, fmt.Errorf("unsupported jwt alg %q", hdr.Alg)
 	}
 
-	pub, err := a.jwks.key(ctx, hdr.Kid)
-	if err != nil || pub == nil {
-		return nil, errors.New("signing key not found")
+	var pub crypto.PublicKey
+	if hdr.Alg == iamAlgMLDSA65 {
+		// A token with no key id is refused, never tried against every key, and
+		// a kid that is not in the set never falls back to another key.
+		if hdr.Kid == "" {
+			return nil, errors.New("jwt names no key id")
+		}
+		pq, err := a.jwks.pqKey(ctx, hdr.Kid)
+		if err != nil {
+			return nil, errors.New("signing key not found")
+		}
+		pub = pq
+	} else {
+		k, err := a.jwks.key(ctx, hdr.Kid)
+		if err != nil || k == nil {
+			return nil, errors.New("signing key not found")
+		}
+		pub = k
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
@@ -658,13 +679,51 @@ func (a *iamAuth) verifyToken(ctx context.Context, raw string) (*iamPrincipal, e
 
 func iamAllowedAlg(alg string) bool {
 	switch alg {
-	case "RS256", "RS384", "RS512", "ES256", "ES384", "ES512":
+	case iamAlgMLDSA65, "RS256", "RS384", "RS512", "ES256", "ES384", "ES512":
 		return true
 	}
 	return false
 }
 
+// iamVerifyMLDSA65 is pure FIPS 204 ML-DSA-65 over the JWS signing input with
+// the empty context. The signature is exactly 3309 bytes; any other length is
+// invalid, as is a key of another parameter set.
+func iamVerifyMLDSA65(pub crypto.PublicKey, input, sig []byte) error {
+	pk, ok := pub.(*mldsa.PublicKey)
+	if !ok || pk == nil || pk.Parameters() != mldsa.MLDSA65() {
+		return errors.New("key type mismatch for ML-DSA-65")
+	}
+	if len(sig) != mldsa.MLDSA65SignatureSize {
+		return errors.New("invalid ML-DSA-65 signature length")
+	}
+	if mldsa.Verify(pk, input, sig, nil) != nil {
+		return errors.New("invalid ML-DSA-65 signature")
+	}
+	return nil
+}
+
+// iamParseAKP reads an AKP JWK as a verification key: alg exactly "ML-DSA-65",
+// use "sig" or absent, and pub a base64url (unpadded) 1952-byte ML-DSA-65 public
+// key. Anything else is no key.
+func iamParseAKP(alg, use, pub string) *mldsa.PublicKey {
+	if alg != iamAlgMLDSA65 || (use != "" && use != "sig") {
+		return nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(pub)
+	if err != nil || len(raw) != mldsa.MLDSA65PublicKeySize {
+		return nil
+	}
+	pk, err := mldsa.NewPublicKey(mldsa.MLDSA65(), raw)
+	if err != nil {
+		return nil
+	}
+	return pk
+}
+
 func iamVerifySig(alg string, pub crypto.PublicKey, input, sig []byte) error {
+	if alg == iamAlgMLDSA65 {
+		return iamVerifyMLDSA65(pub, input, sig)
+	}
 	var h hash.Hash
 	var ch crypto.Hash
 	switch alg {
@@ -751,6 +810,7 @@ type iamJWKSCache struct {
 
 	mu        sync.RWMutex
 	keys      map[string]crypto.PublicKey
+	pq        map[string]*mldsa.PublicKey
 	single    crypto.PublicKey
 	fetchedAt time.Time
 }
@@ -761,7 +821,29 @@ func newIAMJWKSCache(jwksURL string, client *http.Client, ttl time.Duration) *ia
 		client: client,
 		ttl:    ttl,
 		keys:   map[string]crypto.PublicKey{},
+		pq:     map[string]*mldsa.PublicKey{},
 	}
+}
+
+// pqKey returns the ML-DSA-65 key published under exactly kid, refreshing the set
+// when the cache is stale or does not hold it. It never falls back to another key.
+func (c *iamJWKSCache) pqKey(ctx context.Context, kid string) (*mldsa.PublicKey, error) {
+	c.mu.RLock()
+	k := c.pq[kid]
+	fresh := time.Since(c.fetchedAt) < c.ttl
+	c.mu.RUnlock()
+	if fresh && k != nil {
+		return k, nil
+	}
+	if err := c.refresh(ctx); err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if k := c.pq[kid]; k != nil {
+		return k, nil
+	}
+	return nil, fmt.Errorf("kid %q not found in JWKS", kid)
 }
 
 func (c *iamJWKSCache) key(ctx context.Context, kid string) (crypto.PublicKey, error) {
@@ -819,7 +901,10 @@ func (c *iamJWKSCache) refresh(ctx context.Context) error {
 	var doc struct {
 		Keys []struct {
 			Kty string `json:"kty"`
+			Alg string `json:"alg"`
+			Use string `json:"use"`
 			Kid string `json:"kid"`
+			Pub string `json:"pub"`
 			N   string `json:"n"`
 			E   string `json:"e"`
 			Crv string `json:"crv"`
@@ -831,10 +916,18 @@ func (c *iamJWKSCache) refresh(ctx context.Context) error {
 		return err
 	}
 	parsed := make(map[string]crypto.PublicKey, len(doc.Keys))
+	parsedPQ := make(map[string]*mldsa.PublicKey, len(doc.Keys))
 	var first crypto.PublicKey
 	for _, k := range doc.Keys {
 		var pub crypto.PublicKey
 		switch k.Kty {
+		case iamKtyAKP:
+			// Never the unnamed or sole-key fallback of the classical keys: a
+			// token verifies under the ML-DSA-65 key its own kid names.
+			if pk := iamParseAKP(k.Alg, k.Use, k.Pub); pk != nil && k.Kid != "" {
+				parsedPQ[k.Kid] = pk
+			}
+			continue
 		case "RSA":
 			nb, err1 := base64.RawURLEncoding.DecodeString(k.N)
 			eb, err2 := base64.RawURLEncoding.DecodeString(k.E)
@@ -880,6 +973,7 @@ func (c *iamJWKSCache) refresh(ctx context.Context) error {
 	}
 	c.mu.Lock()
 	c.keys = parsed
+	c.pq = parsedPQ
 	if len(parsed) == 1 {
 		for _, k := range parsed {
 			c.single = k
