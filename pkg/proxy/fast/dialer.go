@@ -64,7 +64,10 @@ func newDialer(cfg dialerConfig, tlsConfig *tls.Config) dialer {
 			}
 
 			if cfg.TLS {
-				c := &tls.Config{}
+				c := &tls.Config{
+					MinVersion:       tls.VersionTLS13,
+					CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+				}
 				if tlsConfig != nil {
 					c = tlsConfig.Clone()
 				}
@@ -146,7 +149,10 @@ func newDialer(cfg dialerConfig, tlsConfig *tls.Config) dialer {
 				return nil, errors.New(statusText)
 			}
 
-			c := &tls.Config{}
+			c := &tls.Config{
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+			}
 			if tlsConfig != nil {
 				c = tlsConfig.Clone()
 			}

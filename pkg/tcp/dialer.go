@@ -233,9 +233,15 @@ func (d *DialerManager) Build(config *dynamic.TCPServersLoadBalancer, isTLS bool
 
 		if purePQ {
 			tlsConfig = zaptransport.PurePQTLSConfig(tlsConfig)
-		} else if requirePQ {
+		} else {
+			requirePQ = true
 			tlsConfig = zaptransport.PQTLSConfig(tlsConfig)
 		}
+	} else if isTLS {
+		// Strict post-quantum TLS 1.3 is the unconditional out-of-the-box default
+		// for all TLS TCP backend dials (zero opt-in flags required).
+		requirePQ = true
+		tlsConfig = zaptransport.PQTLSConfig(nil)
 	}
 
 	dialer := tcpDialer{

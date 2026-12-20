@@ -213,6 +213,17 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 			}
 		}
 
+		var curvePreferences []tls.CurveID
+		if minVersion == 0 && maxVersion == 0 {
+			minVersion = tls.VersionTLS13
+			curvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+		} else if minVersion == 0 && maxVersion >= tls.VersionTLS13 {
+			minVersion = tls.VersionTLS13
+			curvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+		} else if minVersion >= tls.VersionTLS13 {
+			curvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+		}
+
 		config = &tls.Config{
 			ServerName:         cfg.ServerName,
 			InsecureSkipVerify: cfg.InsecureSkipVerify,
@@ -221,6 +232,7 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 			CipherSuites:       cipherSuites,
 			MinVersion:         minVersion,
 			MaxVersion:         maxVersion,
+			CurvePreferences:   curvePreferences,
 		}
 
 		if cfg.PeerCertURI != "" {
@@ -228,6 +240,16 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 				return ingresstls.VerifyPeerCertificate(cfg.PeerCertURI, config, rawCerts)
 			}
 		}
+	} else if config == nil {
+		// Strict post-quantum TLS 1.3 is the unconditional out-of-the-box default
+		// for default/unconfigured HTTP backend transports.
+		config = &tls.Config{
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+		}
+	} else {
+		config.MinVersion = tls.VersionTLS13
+		config.CurvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
 	}
 
 	return config, nil
