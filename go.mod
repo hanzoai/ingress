@@ -89,6 +89,7 @@ require (
 	google.golang.org/grpc v1.81.1
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 	gopkg.in/yaml.v3 v3.0.1
+	hanzo.ai/authz v1.10.58
 	hanzo.ai/ha v1.1.4
 	hanzo.ai/ingress/dynamic/ext v0.0.0-00010101000000-000000000000
 	k8s.io/api v0.35.0

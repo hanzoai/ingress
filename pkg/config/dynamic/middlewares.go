@@ -102,7 +102,7 @@ type IAMAuth struct {
 	Audience string `json:"audience,omitempty" toml:"audience,omitempty" yaml:"audience,omitempty" export:"true"`
 	// Scopes defaults to "openid profile email".
 	Scopes string `json:"scopes,omitempty" toml:"scopes,omitempty" yaml:"scopes,omitempty" export:"true"`
-	// CookieName is the HttpOnly session cookie name (default "hanzo_iam_session").
+	// CookieName is the name of the login transaction cookie, <name>_tx (default "hanzo_iam_session"). The session cookie is __Secure-hanzo_iam_token.
 	CookieName string `json:"cookieName,omitempty" toml:"cookieName,omitempty" yaml:"cookieName,omitempty" export:"true"`
 	// CookieDomain optionally sets the Domain attribute on session cookies.
 	CookieDomain string `json:"cookieDomain,omitempty" toml:"cookieDomain,omitempty" yaml:"cookieDomain,omitempty" export:"true"`

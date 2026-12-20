@@ -1051,8 +1051,9 @@ spec:
                       cookies.
                     type: string
                   cookieName:
-                    description: CookieName is the HttpOnly session cookie name (default
-                      "hanzo_iam_session").
+                    description: CookieName is the name of the login transaction cookie,
+                      <name>_tx (default "hanzo_iam_session"). The session cookie is
+                      __Secure-hanzo_iam_token.
                     type: string
                   issuer:
                     description: Issuer is the OIDC issuer URL (default "https://hanzo.id").

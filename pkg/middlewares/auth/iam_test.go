@@ -140,13 +140,13 @@ func TestIAMAuth_FullOIDCPKCE_JWKS_HeaderInjection_And_SuperAdmin(t *testing.T) 
 	if cbRec.Code != http.StatusFound || cbRec.Header().Get("Location") != "/dashboard" {
 		t.Fatalf("/callback failed: %d loc=%q body=%s", cbRec.Code, cbRec.Header().Get("Location"), cbRec.Body.String())
 	}
-	var sessionCookie *http.Cookie
+	var session []*http.Cookie
 	for _, ck := range cbRec.Result().Cookies() {
-		if ck.Name == defaultIAMCookieName && ck.Value != "" {
-			sessionCookie = ck
+		if strings.HasPrefix(ck.Name, iamSessionCookie) && ck.Value != "" {
+			session = append(session, ck)
 		}
 	}
-	if sessionCookie == nil || !sessionCookie.HttpOnly || !sessionCookie.Secure {
+	if len(session) == 0 || !session[0].HttpOnly || !session[0].Secure {
 		t.Fatalf("expected Secure HttpOnly session cookie, got %v", cbRec.Result().Cookies())
 	}
 
@@ -154,7 +154,9 @@ func TestIAMAuth_FullOIDCPKCE_JWKS_HeaderInjection_And_SuperAdmin(t *testing.T) 
 	seenHeaders = nil
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "https://flow.hanzo.ai/dashboard", nil)
-	req.AddCookie(sessionCookie)
+	for _, ck := range session {
+		req.AddCookie(ck)
+	}
 	req.Header.Set("X-User-IsAdmin", "true")
 	req.Header.Set("X-Hanzo-SuperAdmin", "true")
 	mw.ServeHTTP(rec, req)
@@ -221,14 +223,16 @@ func TestIAMAuth_FullOIDCPKCE_JWKS_HeaderInjection_And_SuperAdmin(t *testing.T) 
 	// 7. Logout clears session cookie.
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "https://flow.hanzo.ai/auth/logout", nil)
-	req.AddCookie(sessionCookie)
+	for _, ck := range session {
+		req.AddCookie(ck)
+	}
 	mw.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("logout status = %d, want 200", rec.Code)
 	}
 	cleared := false
 	for _, ck := range rec.Result().Cookies() {
-		if ck.Name == defaultIAMCookieName && ck.MaxAge < 0 {
+		if ck.Name == iamSessionCookie && ck.MaxAge < 0 {
 			cleared = true
 		}
 	}
