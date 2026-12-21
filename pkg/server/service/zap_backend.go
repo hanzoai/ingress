@@ -39,6 +39,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 	"github.com/valyala/fasthttp"
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	"hanzo.ai/ingress/pkg/types"
 	zaptransport "zap-proto.io/go/transport"
 	zaphttp "zap-proto.io/http"
@@ -167,21 +168,41 @@ func IsZapScheme(scheme string) bool {
 }
 
 func isZapStreamScheme(scheme string) bool {
-	return strings.EqualFold(scheme, zapScheme) ||
-		strings.EqualFold(scheme, zapsScheme) ||
-		strings.EqualFold(scheme, zapPQScheme) ||
-		strings.EqualFold(scheme, zapPurePQScheme) ||
-		strings.EqualFold(scheme, zapTLSScheme)
+	base := stripZTSchemeToken(scheme)
+	return strings.EqualFold(base, zapScheme) ||
+		strings.EqualFold(base, zapsScheme) ||
+		strings.EqualFold(base, zapPQScheme) ||
+		strings.EqualFold(base, zapPurePQScheme) ||
+		strings.EqualFold(base, zapTLSScheme)
 }
 
 func isZapNativeScheme(scheme string) bool {
-	return strings.EqualFold(scheme, zapNativeScheme) || strings.EqualFold(scheme, zapNativePQScheme)
+	base := stripZTSchemeToken(scheme)
+	return strings.EqualFold(base, zapNativeScheme) || strings.EqualFold(base, zapNativePQScheme)
+}
+
+func stripZTSchemeToken(scheme string) string {
+	lower := strings.ToLower(strings.TrimSpace(scheme))
+	if !strings.Contains(lower, "+zt") && !strings.HasPrefix(lower, "zt+") {
+		return lower
+	}
+	parts := strings.Split(lower, "+")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" && p != "zt" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, "+")
 }
 
 func parseZapBackendSpec(raw string) (addr string, isPQ, isPurePQ, isNative bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", false, false, false
+	}
+	if normalized := ingressfabric.NormalizeHTTPURL(s); normalized != s {
+		s = normalized
 	}
 	lower := strings.ToLower(s)
 	switch {
@@ -570,22 +591,16 @@ func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error)
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
 		if host, _, err := net.SplitHostPort(t.addr); err == nil && host != "" {
 			cfg.ServerName = host
+		} else if host := strings.TrimSpace(t.addr); host != "" {
+			cfg.ServerName = host
 		}
 	}
 
-	d := tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: t.dialTimeout},
-		Config:    cfg,
-	}
-	raw, err := d.DialContext(ctx, "tcp", t.addr)
+	raw, err := ingressfabric.DialTCP(ctx, t.dialTimeout, t.addr)
 	if err != nil {
 		return nil, err
 	}
-	tc, ok := raw.(*tls.Conn)
-	if !ok {
-		_ = raw.Close()
-		return nil, errors.New("zap-backend: expected *tls.Conn from Pure-PQ dialer")
-	}
+	tc := tls.Client(raw, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
 		_ = tc.Close()
 		return nil, err
@@ -927,6 +942,14 @@ func readZapFrameInto(r *bufio.Reader, buf []byte) ([]byte, error) {
 // if URL.Host is empty (defensive; this is not expected in practice).
 func backendAddr(req *http.Request) string {
 	if req.URL != nil && req.URL.Host != "" {
+		if req.URL.Scheme != "" && strings.Contains(strings.ToLower(req.URL.Scheme), "zt") {
+			if svc, ok := ingressfabric.ServiceName(req.URL.String()); ok {
+				if port := req.URL.Port(); port != "" {
+					return net.JoinHostPort(svc+".zt", port)
+				}
+				return svc + ".zt"
+			}
+		}
 		return req.URL.Host
 	}
 	return req.Host

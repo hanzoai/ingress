@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/tls"
 	"net"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 	"hanzo.ai/ingress/pkg/config/dynamic"
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 )
 
 type h2cTransportWrapper struct {
@@ -35,8 +37,8 @@ func newSmartRoundTripper(transport *http.Transport, forwardingTimeouts *dynamic
 
 	transportH2C := &h2cTransportWrapper{
 		Transport: &http2.Transport{
-			DialTLS: func(network, addr string, cfg *tls.Config) (net.Conn, error) {
-				return net.Dial(network, addr)
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				return ingressfabric.DialContext(ctx, network, addr, nil)
 			},
 			AllowHTTP: true,
 		},

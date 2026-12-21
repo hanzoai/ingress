@@ -8,7 +8,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/hanzoai/authz"
 	gwedge "github.com/hanzoai/gateway/v2/edge"
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	zaplib "lux.network/zap"
 	"lux.network/zap/handshake"
 	zaptransport "zap-proto.io/go/transport"
@@ -143,8 +143,7 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 	t.mu.Unlock()
 
 	if t.wrapPQ != nil {
-		d := net.Dialer{Timeout: t.dialTimeout}
-		raw, err := d.DialContext(ctx, "tcp", t.addr)
+		raw, err := ingressfabric.DialTCP(ctx, t.dialTimeout, t.addr)
 		if err != nil {
 			return nil, err
 		}
@@ -175,22 +174,16 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
 		if host, _, err := net.SplitHostPort(t.addr); err == nil && host != "" {
 			cfg.ServerName = host
+		} else if host := strings.TrimSpace(t.addr); host != "" {
+			cfg.ServerName = host
 		}
 	}
 
-	d := tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: t.dialTimeout},
-		Config:    cfg,
-	}
-	raw, err := d.DialContext(ctx, "tcp", t.addr)
+	raw, err := ingressfabric.DialTCP(ctx, t.dialTimeout, t.addr)
 	if err != nil {
 		return nil, err
 	}
-	tc, ok := raw.(*tls.Conn)
-	if !ok {
-		_ = raw.Close()
-		return nil, errors.New("zap-native: expected *tls.Conn from Pure-PQ dialer")
-	}
+	tc := tls.Client(raw, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
 		_ = tc.Close()
 		return nil, err

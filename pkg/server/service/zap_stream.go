@@ -13,10 +13,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/valyala/fasthttp"
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	zaptransport "zap-proto.io/go/transport"
 	zaphttp "zap-proto.io/http"
 )
@@ -85,6 +87,8 @@ func (t *zapStreamTransport) purePQConfig(requireStreamALPN bool) *tls.Config {
 	cfg.NextProtos = []string{ZapStreamALPN}
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
 		if host, _, err := net.SplitHostPort(t.addr); err == nil && host != "" {
+			cfg.ServerName = host
+		} else if host := strings.TrimSpace(t.addr); host != "" {
 			cfg.ServerName = host
 		}
 	}
@@ -191,7 +195,7 @@ func tuneZapTCP(nc net.Conn) {
 }
 
 func (t *zapStreamTransport) dialPurePQStreamLane(ctx context.Context, cfg *tls.Config) (zaptransport.Conn, error) {
-	raw, err := (&net.Dialer{Timeout: t.dialTimeout, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", t.addr)
+	raw, err := ingressfabric.DialTCP(ctx, t.dialTimeout, t.addr)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +226,7 @@ func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context) (zaptranspo
 	}
 
 	cfg := t.purePQConfig(false)
-	raw0, err := (&net.Dialer{Timeout: t.dialTimeout, KeepAlive: 30 * time.Second}).DialContext(dialCtx, "tcp", t.addr)
+	raw0, err := ingressfabric.DialTCP(dialCtx, t.dialTimeout, t.addr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("zap-backend: pure-pq dial %s: %w", t.addr, err)
 	}

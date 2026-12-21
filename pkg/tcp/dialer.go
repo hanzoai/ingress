@@ -18,6 +18,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"github.com/spiffe/go-spiffe/v2/svid/x509svid"
 	"hanzo.ai/ingress/pkg/config/dynamic"
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	ingresstls "hanzo.ai/ingress/pkg/tls"
 	"hanzo.ai/ingress/pkg/types"
 	zaptransport "zap-proto.io/go/transport"
@@ -57,7 +58,7 @@ func (d tcpDialer) Dial(network, addr string, clientConn ClientConn) (net.Conn, 
 
 // DialContext dials a network connection and optionally sends a PROXY protocol header, with context.
 func (d tcpDialer) DialContext(ctx context.Context, network, addr string, clientConn ClientConn) (net.Conn, error) {
-	conn, err := d.dialer.DialContext(ctx, network, addr)
+	conn, err := ingressfabric.DialContext(ctx, network, addr, d.dialer.DialContext)
 	if err != nil {
 		return nil, err
 	}
