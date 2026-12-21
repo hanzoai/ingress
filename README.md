@@ -4,10 +4,9 @@
 
 [![Open in Hanzo](https://hanzo.app/badges/open-in-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/ingress&ref=main&action=open) [![Edit with Hanzo](https://hanzo.app/badges/edit-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/ingress&ref=main&action=edit) [![Deploy with Hanzo](https://hanzo.app/badges/deploy-with-hanzo.svg)](https://hanzo.app/dev/open?repo=github.com/hanzoai/ingress&ref=main&action=deploy)
 
-[![CI](https://github.com/hanzoai/ingress/actions/workflows/ci.yml/badge.svg)](https://github.com/hanzoai/ingress/actions/workflows/ci.yml)
-[![Go](https://img.shields.io/badge/go-1.25-00ADD8.svg)](https://go.dev/)
+[![Go](https://img.shields.io/badge/go-1.27.1-00ADD8.svg)](https://go.dev/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.md)
-[![GHCR](https://img.shields.io/badge/ghcr.io-hanzoai%2Fingress-blue)](https://ghcr.io/hanzoai/ingress)
+[![OCI](https://img.shields.io/badge/oci-hanzoai%2Fingress-blue)](https://oci.hanzo.ai/hanzoai/ingress)
 
 Cloud-native L7 reverse proxy and load balancer for Hanzo AI infrastructure. Kubernetes-native with automatic TLS, dynamic configuration, and zero-downtime reloads.
 
@@ -53,11 +52,12 @@ Deployed on the `hanzo-k8s` cluster as the default IngressClass (`ingress`), it 
 
 ## Container Images
 
+Published by `hanzo.yml` (`.hanzo/workflows/cicd.yml`) to `ghcr.io/hanzoai/ingress` and mirrored to `oci.hanzo.ai/hanzoai/ingress`. Pin an immutable digest in `hanzoai/universe` (`infra/k8s/ingress/deployment.yaml`) — never deploy floating tags.
+
 | Tag | Description |
 |-----|-------------|
-| `ghcr.io/hanzoai/ingress:latest` | Stable release, production-ready |
-| `ghcr.io/hanzoai/ingress:experimental-master` | Latest master build, unstable |
-| `ghcr.io/hanzoai/ingress:vX.Y.Z` | Pinned release version |
+| `oci.hanzo.ai/hanzoai/ingress:vX.Y.Z` | Pinned semver release (pin by `@sha256:...` in universe) |
+| `oci.hanzo.ai/hanzoai/ingress:sha-<sha7>-amd64` | Commit-pinned main build |
 
 ## Quick Start
 
@@ -96,12 +96,38 @@ curl -sL https://github.com/hanzoai/ingress/releases/download/v1.7.36/hanzo-ingr
   --providers.kubernetesingress=true
 ```
 
-### Build from Source
+### Build & Run Locally (Zero Mandatory Env Vars)
 
 ```bash
-make build
-./hanzo-ingress --configFile=config.toml
+git clone https://git.hanzo.ai/hanzoai/ingress.git   # canonical Factory (mirror: github.com/hanzoai/ingress)
+cd ingress
+
+make build       # GOEXPERIMENT=jsonv2 CGO_ENABLED=0 -> ./dist/<os>/<arch>/hanzo-ingress
+make test        # fast Go unit tests (matches hanzo.yml CI)
+make check       # go vet on core packages
+make fmt         # gofmt -s -l -w
 ```
+
+Run locally on an unprivileged loopback port with zero environment variables,
+no Kubernetes cluster, and no KMS required:
+
+```bash
+./dist/$(go env GOOS)/$(go env GOARCH)/hanzo-ingress \
+  --entrypoints.web.address=127.0.0.1:8080 \
+  --ping=true \
+  --ping.entryPoint=web
+
+curl http://127.0.0.1:8080/ping   # -> OK
+```
+
+Or with a config file:
+
+```bash
+./dist/$(go env GOOS)/$(go env GOARCH)/hanzo-ingress --configFile=config.toml
+```
+
+To also bundle the React dashboard into `webui/static/` before compiling the
+binary, run `make build-with-webui` (uses local `pnpm` if installed, or Docker).
 
 ## Architecture
 
@@ -256,43 +282,19 @@ spec:
 
 ## Production Deployment
 
-Hanzo Ingress runs on the `hanzo-k8s` DOKS cluster (`24.199.76.156`) as the sole ingress controller for all Hanzo services.
+The workload Deployment and Service are declared in `hanzoai/universe` (`infra/k8s/ingress/`, pinned by immutable image digest) and reconciled by `cd.hanzo.ai`. Cluster-level prerequisites live in `k8s/hanzo/` (RBAC, default `IngressClass`, `security-headers` Middleware).
 
-| Property | Value |
-|----------|-------|
-| **Image** | `ghcr.io/hanzoai/ingress:latest` |
-| **Replicas** | 2 |
-| **Namespace** | `hanzo` |
-| **Network** | hostNetwork (direct port binding) |
-| **Ports** | 80 (HTTP), 443 (HTTPS) |
-| **Service type** | LoadBalancer |
-| **Health check** | `GET /ping` on port 80 |
-| **Liveness probe** | HTTP `/ping`, 5s initial, 10s interval |
-| **Readiness probe** | HTTP `/ping`, 3s initial, 5s interval |
-| **Resources** | 100m-1000m CPU, 128Mi-512Mi memory |
-| **Security** | `NET_BIND_SERVICE` capability, all others dropped |
+TLS defaults enforce strict post-quantum TLS 1.3 (`MLKEM1024`, `X25519MLKEM768`; zero classical EC curves).
 
-### Deploy / Update
-
-The image tag is pinned in `hanzoai/universe` and rolled by the operator. The
-manifests here are the cluster-level objects only:
+### Deploy / Verify
 
 ```bash
-kubectl --context do-sfo3-hanzo-k8s apply -f k8s/hanzo/
-
-# Verify pods
-kubectl --context do-sfo3-hanzo-k8s -n hanzo get pods -l app.kubernetes.io/name=ingress
-
-# Check service
-kubectl --context do-sfo3-hanzo-k8s -n hanzo get svc hanzo-ingress
-
-# View logs
-kubectl --context do-sfo3-hanzo-k8s -n hanzo logs -l app=hanzo-ingress --tail=100 -f
+kubectl apply -f k8s/hanzo/
+kubectl -n hanzo get pods -l app.kubernetes.io/name=ingress
+kubectl -n hanzo logs -l app.kubernetes.io/name=ingress --tail=100 -f
 ```
 
-### Routed Domains (hanzo-k8s)
-
-All domains below resolve through Cloudflare to this ingress instance:
+### Routed Domains
 
 | Domain | Backend Service |
 |--------|-----------------|
@@ -300,7 +302,7 @@ All domains below resolve through Cloudflare to this ingress instance:
 | `api.hanzo.ai`, `llm.hanzo.ai` | Hanzo Gateway |
 | `hanzo.id` | IAM |
 | `kms.hanzo.ai` | KMS |
-| `platform.hanzo.ai` | Platform (Dokploy) |
+| `platform.hanzo.ai` | Platform |
 | `console.hanzo.ai` | Console |
 | `cloud.hanzo.ai` | Cloud |
 
@@ -370,11 +372,10 @@ internal/               # Core routing, middleware, provider logic
 pkg/                    # Public packages and configuration types
 webui/                  # Built-in dashboard (React)
 k8s/
-  hanzo/                # Production K8s manifests
+  hanzo/                # Cluster-level K8s manifests (Deployment lives in hanzoai/universe)
     rbac.yaml           # ServiceAccount + ClusterRole
     ingressclass.yaml   # IngressClass "ingress" (default)
-    deployment.yaml     # 2-replica Deployment
-    service.yaml        # LoadBalancer Service
+    middlewares.yaml    # security-headers Middleware CRD
 integration/            # Integration test suite
 contrib/                # Community contributed configs
 docs/                   # Extended documentation
@@ -424,4 +425,4 @@ proxy core is theirs.
 
 ## Hanzo HA & Quasar Consensus architecture
 
-Hanzo Ingress (`hanzoai/ingress`) is the unified L4/L7 traffic plane with native Quasar consensus-backed writer pinning and protocol-aware failover coordinated by Hanzo HA (`hanzoai/ha`, backed by `github.com/luxfi/consensus/protocol/quasar`). The standalone `hanzo-ha-proxy` is transitional and is being retired and absorbed into `hanzoai/ingress` once parity tests pass. Rendezvous hashing in `hanzoai/ha` proposes placement preferences only; Quasar/Kine coordination provides fenced writer ownership. Routing and health checks never grant writer authority; the storage mutation boundary enforces fencing. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md) and [HIP-0520](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0520-serving-topology.md).
+Hanzo Ingress (`hanzoai/ingress`) is the unified L4/L7 traffic plane with native Quasar consensus-backed writer pinning and protocol-aware failover coordinated by Hanzo HA (`hanzo.ai/ha`, backed by `lux.network/consensus/protocol/quasar`). The standalone `hanzo-ha-proxy` is transitional and is being retired and absorbed into `hanzoai/ingress` once parity tests pass. Rendezvous hashing in `hanzo.ai/ha` proposes placement preferences only; Quasar/Kine coordination provides fenced writer ownership. Routing and health checks never grant writer authority; the storage mutation boundary enforces fencing. See [HIP-0125](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0125-consensus-plugin-placement-platform.md) and [HIP-0520](https://github.com/hanzoai/hips/blob/main/HIPs/hip-0520-serving-topology.md).

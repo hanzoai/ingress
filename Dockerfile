@@ -12,7 +12,7 @@ COPY webui/ ./
 RUN pnpm build
 
 # ---- Stage 2: Build Go binary ----
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS builder
+FROM --platform=$BUILDPLATFORM ghcr.io/hanzoai/mirror/golang:1.27.1-alpine@sha256:cf6fca6641884b8433441b2b0652976f975e1d0fdd26d177eaaf8596087f3125 AS builder
 # go.mod pins the toolchain. The golang base image sets GOTOOLCHAIN=local,
 # which turns a `go` directive newer than the image into a hard build
 # failure instead of a download.
@@ -25,21 +25,8 @@ ARG TARGETARCH
 ARG VERSION=v0.1.0
 
 WORKDIR /src
-# hanzoai/* is private, so it is fetched via authenticated git, bypassing the
-# public proxy. gh_token is the shared docker-build.yml BuildKit secret; no-op
-# when absent (local/dev).
-#
-# zap-proto/* is NOT private — the repos are public and proxy.golang.org serves
-# them. Listing it here sent go to direct git for a module the proxy already
-# had, and that path is the fragile one:
-#
-#   reading github.com/zap-proto/go/go.mod at revision v1.3.0: git ls-remote …
-#   fatal: unable to access 'https://github.com/zap-proto/go/': SSL: certificate
-#   subject name 'dotcom.glb' does not match target hostname 'github.com'
-#
-# GOPRIVATE names what is actually private. Anything public goes through the
-# proxy, which is faster and checksum-verified.
-ENV GOPRIVATE=hanzo.ai/*,zap-proto.io/*,github.com/hanzoai/*,github.com/luxfi/*
+# All module dependencies (hanzo.ai/*, lux.network/*, zap-proto.io/*,
+# github.com/hanzoai/*) are served checksum-verified from proxy.golang.org.
 # Copy go.mod, go.sum, and the local replace target first for layer caching.
 COPY go.mod go.sum ./
 COPY pkg/config/dynamic/ext/ ./pkg/config/dynamic/ext/

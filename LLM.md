@@ -1,16 +1,17 @@
 # Hanzo Ingress
 
 ## Overview
-Go module: github.com/hanzoai/ingress/v3
-
-## Tech Stack
-- **Language**: Go
+Go module: `hanzo.ai/ingress` (Go 1.27.1, `GOEXPERIMENT=jsonv2`). Strict PQ TLS 1.3 default (`MLKEM1024`, `X25519MLKEM768`, zero classical EC curves). Zero mandatory environment variables for local execution.
 
 ## Build & Run
 ```bash
-go build ./...
-go test ./...
+make build       # GOEXPERIMENT=jsonv2 CGO_ENABLED=0 -> ./dist/<os>/<arch>/hanzo-ingress
+make test        # fast local Go test suite (matches hanzo.yml CI)
+make check       # go vet on core packages
+make fmt         # gofmt -s -l -w
 ```
+
+`webui/static/DONT-EDIT-FILES-IN-THIS-DIRECTORY.md` satisfies `//go:embed static` so bare `go build ./cmd/ingress` and `go test` work without Docker/Node. Run `make build-with-webui` (or `make generate-webui`) to embed the full React dashboard.
 
 ## Structure
 ```
@@ -134,30 +135,11 @@ Each of these differs from the name upstream uses, so a config, dashboard
 or scrape rule written against upstream will silently no-op here. That is
 the intended behaviour: there is one name for each of these, and it is ours.
 
-### Pre-existing build/test issues (not caused by rebrand)
-- `webui/embed.go` `//go:embed static` fails until the dashboard assets
-  are built (`make generate-webui`); `go build ./...` therefore needs the
-  webui built first, or build the subset
-  `go build $(go list ./... | grep -v /webui)`.
-- `pkg/muxer/http/Test_addRoute/Host_IPv6`: Go 1.26 broke IPv6 URL parsing
-- `pkg/middlewares/ratelimiter`: Timing-sensitive tests, flaky
-- `pkg/provider/kubernetes/crd` tests HANG (`TestClientIgnoresHelmOwnedSecrets`
-  first, then every loader test) until the package timeout, on untouched main —
-  measured in a clean worktree. The 132 fixtures now declare `hanzo.ai/v1alpha1`,
-  which register.go registers; what still names the old group is the generated
-  fake clientset (`generated/clientset/versioned/typed/hanzoai/v1alpha1/fake/
-  fake_traefikio_client.go`), so the informer waits on a GVR the fake tracker
-  never serves. The fix is `script/code-gen.sh`'s gen_client step, which also
-  carries the header churn above; land the two together. Not in `hanzo.yml`'s
-  test list, so it stops no build.
-- Codegen header drift: `script/code-gen.sh` rewrites 118 generated files
-  with the header from `boilerplate.go.tmpl` (`2020-2025 Traefik Labs;
-  2025-2026 Hanzo AI Inc`) where the committed files read `2020-2026 Hanzo
-  AI Inc`. The template is the correct one — MIT keeps the upstream notice —
-  so the committed headers want restoring in a commit of their own; until
-  then a wholesale run is noise. Its gen_helpers pass also truncates
-  `kubernetes-crd-definition-v1.yml` to empty if the controller-gen step is
-  skipped, so run the steps by hand, in order.
+### Known Build/Test Caveats
+- `pkg/muxer/http/Test_addRoute/Host_IPv6`: Go 1.26+ IPv6 URL parsing behavior.
+- `pkg/middlewares/ratelimiter`: Timing-sensitive tests.
+- `pkg/provider/kubernetes/crd`: Generated fake clientset still references old group; not in `hanzo.yml` test list.
+- `script/code-gen.sh`: Run steps in order; `gen_helpers` truncates `kubernetes-crd-definition-v1.yml` if `controller-gen` is skipped.
 
 ## Admin API lives at `/v1/ingress/*`
 
@@ -270,7 +252,7 @@ a sanctions control that read as configured. All three carry `geoBlock` and
 `waf` now; `TestEveryMiddlewareFieldSurvivesADeepCopy` is the gate, and it
 fails when either copy is removed.
 
-## Header Passthrough Behavior (2026-04-13)
+## Header Passthrough Behavior
 
 The ingress controller correctly passes through ALL backend response headers.
 Both the `httputil.ReverseProxy` path and the fast proxy path copy response
