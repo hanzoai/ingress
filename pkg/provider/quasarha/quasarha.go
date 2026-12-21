@@ -585,6 +585,23 @@ func ProbeDatastore(addr string) bool {
 	return ProbeDatastoreWithTimeout(addr, 1200*time.Millisecond)
 }
 
+// probeTransport is shared across periodic QuasarHA HTTP probes so every
+// 2s poll reuses pooled keep-alive sockets instead of allocating a fresh
+// http.Client/Transport pair.
+var probeTransport = &http.Transport{
+	MaxIdleConns:        16,
+	MaxIdleConnsPerHost: 4,
+	IdleConnTimeout:     30 * time.Second,
+	DisableCompression:  true,
+}
+
+func probeHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: probeTransport,
+	}
+}
+
 // ProbeDatastoreWithTimeout runs ProbeDatastore with a custom timeout.
 func ProbeDatastoreWithTimeout(addr string, timeout time.Duration) bool {
 	u := strings.TrimSpace(addr)
@@ -595,8 +612,7 @@ func ProbeDatastoreWithTimeout(addr string, timeout time.Duration) bool {
 		u = "http://" + u
 	}
 	u = strings.TrimRight(u, "/") + "/ping"
-	client := &http.Client{Timeout: timeout}
-	resp, err := client.Get(u)
+	resp, err := probeHTTPClient(timeout).Get(u)
 	if err != nil {
 		return false
 	}
@@ -631,8 +647,7 @@ func ProbeS3MasterWithTimeout(addr string, timeout time.Duration) bool {
 	if err == nil && (port == "9000" || port == "") {
 		target = net.JoinHostPort(host, "9333")
 	}
-	client := &http.Client{Timeout: timeout}
-	resp, err := client.Get("http://" + target + "/cluster/status")
+	resp, err := probeHTTPClient(timeout).Get("http://" + target + "/cluster/status")
 	if err != nil {
 		return false
 	}
