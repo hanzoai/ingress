@@ -8,10 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/patrickmn/go-cache"
 	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/safe"
+	"hanzo.ai/ttl"
 )
+
+const certCacheMaxEntries = 4096
 
 // CertificateData holds runtime data for runtime TLS certificate handling.
 type CertificateData struct {
@@ -23,7 +25,7 @@ type CertificateData struct {
 type CertificateStore struct {
 	DynamicCerts       *safe.Safe
 	DefaultCertificate *CertificateData
-	CertCache          *cache.Cache
+	CertCache          *ttl.Cache[string, *CertificateData]
 
 	ocspStapler *ocspStapler
 }
@@ -35,7 +37,7 @@ func NewCertificateStore(ocspStapler *ocspStapler) *CertificateStore {
 
 	return &CertificateStore{
 		DynamicCerts: &dynamicCerts,
-		CertCache:    cache.New(1*time.Hour, 10*time.Minute),
+		CertCache:    ttl.New[string, *CertificateData](certCacheMaxEntries, 1*time.Hour),
 		ocspStapler:  ocspStapler,
 	}
 }
@@ -86,8 +88,7 @@ func (c *CertificateStore) GetBestCertificate(clientHello *tls.ClientHelloInfo) 
 		serverName = strings.TrimSpace(host)
 	}
 
-	if cert, ok := c.CertCache.Get(serverName); ok {
-		certificateData := cert.(*CertificateData)
+	if certificateData, ok := c.CertCache.Get(serverName); ok {
 		if c.ocspStapler != nil && certificateData.Hash != "" {
 			if staple, ok := c.ocspStapler.GetStaple(certificateData.Hash); ok {
 				// We are updating the OCSPStaple of the certificate without any synchronization
@@ -120,7 +121,7 @@ func (c *CertificateStore) GetBestCertificate(clientHello *tls.ClientHelloInfo) 
 
 		// cache best match
 		certificateData := matchedCerts[keys[len(keys)-1]]
-		c.CertCache.SetDefault(serverName, certificateData)
+		c.CertCache.Set(serverName, certificateData)
 
 		if c.ocspStapler != nil && certificateData.Hash != "" {
 			if staple, ok := c.ocspStapler.GetStaple(certificateData.Hash); ok {
@@ -146,13 +147,13 @@ func (c *CertificateStore) GetCertificate(domains []string) *CertificateData {
 	domainsKey := strings.Join(domains, ",")
 
 	if cert, ok := c.CertCache.Get(domainsKey); ok {
-		return cert.(*CertificateData)
+		return cert
 	}
 
 	if c.DynamicCerts != nil && c.DynamicCerts.Get() != nil {
 		for certDomains, cert := range c.DynamicCerts.Get().(map[string]*CertificateData) {
 			if domainsKey == certDomains {
-				c.CertCache.SetDefault(domainsKey, cert)
+				c.CertCache.Set(domainsKey, cert)
 				return cert
 			}
 
@@ -166,7 +167,7 @@ func (c *CertificateStore) GetCertificate(domains []string) *CertificateData {
 			}
 
 			if len(matchedDomains) == len(domains) {
-				c.CertCache.SetDefault(domainsKey, cert)
+				c.CertCache.Set(domainsKey, cert)
 				return cert
 			}
 		}
@@ -178,7 +179,7 @@ func (c *CertificateStore) GetCertificate(domains []string) *CertificateData {
 // ResetCache clears the cache in the store.
 func (c *CertificateStore) ResetCache() {
 	if c.CertCache != nil {
-		c.CertCache.Flush()
+		c.CertCache.Clear()
 	}
 }
 

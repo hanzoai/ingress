@@ -10,8 +10,10 @@ import (
 	"io/fs"
 	"math/bits"
 	"mime"
+	"os"
 	"path"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,8 +23,12 @@ import (
 )
 
 const (
-	// cacheBytes bounds the objects the process holds, across every site.
-	cacheBytes = 256 << 20
+	// defaultCacheBytes bounds the objects the process holds across every site
+	// when INGRESS_STATIC_CACHE_MB is unset. Kept compact (64 MiB) so a stateless
+	// ingress pod stays lean under GOMEMLIMIT/GOGC.
+	defaultCacheBytes = 64 << 20
+	minCacheBytes     = 8 << 20
+	maxCacheBytes     = 1024 << 20
 	// missBytes bounds the absences it holds, apart from the objects, so a flood
 	// of requests for paths that do not exist cannot push a single object out.
 	missBytes = 4 << 20
@@ -39,10 +45,29 @@ const (
 	brotliQuality = 5
 )
 
+func staticCacheBytes() int64 {
+	raw := strings.TrimSpace(os.Getenv("INGRESS_STATIC_CACHE_MB"))
+	if raw == "" {
+		return defaultCacheBytes
+	}
+	mb, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || mb <= 0 {
+		return defaultCacheBytes
+	}
+	b := mb << 20
+	if b < minCacheBytes {
+		return minCacheBytes
+	}
+	if b > maxCacheBytes {
+		return maxCacheBytes
+	}
+	return b
+}
+
 // objects is the cache every object-store root in the process shares: one bound
 // for the process, and a configuration reload, which rebuilds every middleware,
 // keeps what it holds.
-var objects = newObjectCache(cacheBytes, missBytes, cacheObjectMax, storeConns, cacheFresh)
+var objects = newObjectCache(staticCacheBytes(), missBytes, cacheObjectMax, storeConns, cacheFresh)
 
 // objectCache holds objects as last read from the store, least recently used
 // first out. An entry checked within fresh is served from memory; an older one
