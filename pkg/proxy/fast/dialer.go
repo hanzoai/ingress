@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"golang.org/x/net/proxy"
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 )
 
 const (
@@ -170,19 +171,55 @@ func newDialer(cfg dialerConfig, tlsConfig *tls.Config) dialer {
 }
 
 func buildDialer(cfg dialerConfig, tlsConfig *tls.Config, isTLS bool) dialer {
-	dialer := &net.Dialer{
+	netDialer := &net.Dialer{
 		Timeout:   cfg.DialTimeout,
 		KeepAlive: cfg.DialKeepAlive,
 	}
 
+	base := dialerFunc(func(network, addr string) (net.Conn, error) {
+		ctx := context.Background()
+		var cancel context.CancelFunc
+		if cfg.DialTimeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, cfg.DialTimeout)
+			defer cancel()
+		}
+		return ingressfabric.DialContext(ctx, network, addr, netDialer.DialContext)
+	})
+
 	if !isTLS {
-		return dialer
+		return base
 	}
 
-	return &tls.Dialer{
-		NetDialer: dialer,
-		Config:    tlsConfig,
-	}
+	return dialerFunc(func(network, addr string) (net.Conn, error) {
+		raw, err := base.Dial(network, addr)
+		if err != nil {
+			return nil, err
+		}
+		c := &tls.Config{
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+		}
+		if tlsConfig != nil {
+			c = tlsConfig.Clone()
+		}
+		if c.ServerName == "" && !c.InsecureSkipVerify {
+			if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
+				c.ServerName = host
+			}
+		}
+		tc := tls.Client(raw, c)
+		ctx := context.Background()
+		var cancel context.CancelFunc
+		if cfg.DialTimeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, cfg.DialTimeout)
+			defer cancel()
+		}
+		if err := tc.HandshakeContext(ctx); err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		return tc, nil
+	})
 }
 
 func addrFromURL(u *url.URL) string {

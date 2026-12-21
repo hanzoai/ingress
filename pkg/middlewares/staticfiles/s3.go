@@ -17,6 +17,7 @@ import (
 
 	s3 "github.com/hanzos3/go"
 	"github.com/hanzos3/go/pkg/credentials"
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 )
 
 const (
@@ -345,7 +346,7 @@ func newObjectFS(root string) (*s3FS, error) {
 	// ones; reads fail over across the list.
 	var members []objectStore
 	for _, ep := range strings.Split(endpoint, ",") {
-		ep = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(ep), "https://"), "http://")
+		ep = ingressfabric.NormalizeS3Endpoint(ep)
 		if ep == "" {
 			continue
 		}
@@ -386,6 +387,7 @@ func clientFor(endpoint, region, accessKey, secretKey string, secure bool) (*s3.
 		return nil, err
 	}
 	tr.MaxIdleConnsPerHost = storeConns
+	tr.DialContext = ingressfabric.WrapDialContext(tr.DialContext)
 	c, err := s3.New(endpoint, &s3.Options{
 		Creds:        credentials.NewStaticV4(accessKey, secretKey, ""),
 		Secure:       secure,
