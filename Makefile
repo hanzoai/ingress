@@ -14,6 +14,10 @@ DATE := $(shell date -u '+%Y-%m-%d_%I:%M:%S%p')
 GOOS := $(shell go env GOOS)
 GOARCH := $(shell go env GOARCH)
 GOGC ?=
+GOEXPERIMENT ?= jsonv2
+
+# Fast, reliable Go test packages run by `make test` and `hanzo.yml` CI.
+TEST_PKGS := . ./cmd/... ./pkg/api/... ./pkg/config/static/... ./pkg/kms/... ./pkg/provider/acme/... ./pkg/tls/... ./pkg/middlewares/staticfiles/... ./pkg/middlewares/govanity/... ./pkg/middlewares/gateway/...
 
 LINT_EXECUTABLES = misspell shellcheck
 
@@ -46,13 +50,13 @@ clean-webui:
 	printf 'For more information see `webui/readme.md`' > webui/static/DONT-EDIT-FILES-IN-THIS-DIRECTORY.md
 
 webui/static/index.html:
-	$(MAKE) build-webui-image
-	# Run only the production build, NOT `build:prod` (which chains
-	# test+tsc+lint). Tests live in .github/workflows/test-unit.yaml;
-	# coupling them to the image build means every npm flake takes
-	# the image build with it. Decoupled image build / test pipeline.
-	docker run --rm -v "$(PWD)/webui/static":'/src/webui/static' hanzo-ingress-webui pnpm build
-	docker run --rm -v "$(PWD)/webui/static":'/src/webui/static' hanzo-ingress-webui chown -R $(shell id -u):$(shell id -g) ./static
+	@if command -v pnpm >/dev/null 2>&1; then \
+		( cd webui && pnpm install --frozen-lockfile && pnpm build ); \
+	else \
+		$(MAKE) build-webui-image; \
+		docker run --rm -v "$(PWD)/webui/static":'/src/webui/static' hanzo-ingress-webui pnpm build; \
+		docker run --rm -v "$(PWD)/webui/static":'/src/webui/static' hanzo-ingress-webui chown -R $(shell id -u):$(shell id -g) ./static; \
+	fi
 	printf 'For more information see `webui/readme.md`' > webui/static/DONT-EDIT-FILES-IN-THIS-DIRECTORY.md
 
 .PHONY: generate-webui
@@ -65,14 +69,18 @@ generate:
 	go generate
 
 .PHONY: build
-#? build: Build the binary (alias for `binary`)
+#? build: Build the binary (alias for `binary`; uses existing webui/static without requiring Docker)
 build: binary
+
+.PHONY: build-with-webui
+#? build-with-webui: Build the WebUI bundle and the binary
+build-with-webui: generate-webui binary
 
 .PHONY: binary
 #? binary: Build the binary
-binary: generate-webui dist
+binary: dist
 	@echo SHA: $(VERSION) $(CODENAME) $(DATE)
-	CGO_ENABLED=0 GOGC=${GOGC} GOOS=${GOOS} GOARCH=${GOARCH} go build ${FLAGS[*]} -ldflags "-s -w \
+	GOEXPERIMENT=$(GOEXPERIMENT) CGO_ENABLED=0 GOGC=${GOGC} GOOS=${GOOS} GOARCH=${GOARCH} go build ${FLAGS[*]} -ldflags "-s -w \
     -X hanzo.ai/ingress/pkg/version.Version=$(VERSION) \
     -X hanzo.ai/ingress/pkg/version.Codename=$(CODENAME) \
     -X hanzo.ai/ingress/pkg/version.BuildDate=$(DATE)" \
@@ -100,8 +108,18 @@ crossbinary-default: generate generate-webui
 	$(CURDIR)/script/crossbinary-default.sh
 
 .PHONY: test
-#? test: Run the unit and integration tests
-test: test-ui-unit test-unit test-integration
+#? test: Run the fast local Go test suite (matches hanzo.yml CI)
+test:
+	GOEXPERIMENT=$(GOEXPERIMENT) GOOS=$(GOOS) GOARCH=$(GOARCH) go test $(TESTFLAGS) $(TEST_PKGS)
+
+.PHONY: test-all
+#? test-all: Run the webui, full unit, and integration tests
+test-all: test-ui-unit test-unit test-integration
+
+.PHONY: check
+#? check: Run go vet on core packages
+check:
+	GOEXPERIMENT=$(GOEXPERIMENT) go vet $(TEST_PKGS)
 
 .PHONY: test-unit
 #? test-unit: Run the unit tests

@@ -1,8 +1,7 @@
 # Canonical caller — all real config lives in /hanzo.yml.
 #
 # Builds and pushes the ingress image on ci.hanzo.ai's own act_runner pool
-# (git-runner, on git.hanzo.ai) and mirrors it to registry.hanzo.ai. There is no
-# ARC in this fleet.
+# (git-runner, on git.hanzo.ai) and mirrors it to oci.hanzo.ai/hanzoai/ingress.
 #
 # @v1, not @v2: hanzoai/ci is tagged v1.0.32..v1.0.35 plus a bare floating `v2`
 # that points at the SAME commit as v1.0.35 — an alias, not a second major.
@@ -26,7 +25,7 @@ jobs:
       packages: write
       id-token: write
     with:
-      # spark (arm64) is the runner git.hanzo.ai has; amd64 is cross-built
+      # dgx (arm64) is the runner git.hanzo.ai has; amd64 is cross-built
       # there through binfmt.
       runner: '["linux-arm64"]'
     secrets: inherit
