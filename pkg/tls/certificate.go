@@ -13,19 +13,13 @@ import (
 )
 
 var (
-	// MinVersion Map of allowed TLS minimum versions.
+	// MinVersion Map of allowed TLS minimum versions (strict TLS 1.3 only).
 	MinVersion = map[string]uint16{
-		`VersionTLS10`: tls.VersionTLS10,
-		`VersionTLS11`: tls.VersionTLS11,
-		`VersionTLS12`: tls.VersionTLS12,
 		`VersionTLS13`: tls.VersionTLS13,
 	}
 
-	// MaxVersion Map of allowed TLS maximum versions.
+	// MaxVersion Map of allowed TLS maximum versions (strict TLS 1.3 only).
 	MaxVersion = map[string]uint16{
-		`VersionTLS10`: tls.VersionTLS10,
-		`VersionTLS11`: tls.VersionTLS11,
-		`VersionTLS12`: tls.VersionTLS12,
 		`VersionTLS13`: tls.VersionTLS13,
 	}
 

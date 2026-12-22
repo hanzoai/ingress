@@ -64,7 +64,12 @@ func newHTTP3Server(ctx context.Context, name string, config *static.EntryPoint,
 		Addr:      config.GetAddress(),
 		Port:      config.HTTP3.AdvertisedPort,
 		Handler:   httpsServer.Server.(*http.Server).Handler,
-		TLSConfig: &tls.Config{GetConfigForClient: h3.getGetConfigForClient},
+		TLSConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			MaxVersion:         tls.VersionTLS13,
+			CurvePreferences:   []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+			GetConfigForClient: h3.getGetConfigForClient,
+		},
 		QUICConfig: &quic.Config{
 			Allow0RTT: false,
 		},

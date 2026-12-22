@@ -34,7 +34,7 @@ var DefaultTLSOptions = Options{
 	// ensure http2 enabled
 	ALPNProtocols: []string{"h2", "http/1.1", tlsalpn01.ACMETLS1Protocol},
 	MinVersion:    "VersionTLS13",
-	CipherSuites:  getCipherSuites(),
+	MaxVersion:    "VersionTLS13",
 	// Strict post-quantum TLS 1.3 key exchange only (zero EC/P-256/P-384/classical fallback).
 	CurvePreferences: []string{"MLKEM1024", "X25519MLKEM768"},
 }
@@ -43,17 +43,8 @@ var DefaultTLSOptions = Options{
 var StrictPQTLSOptions = Options{
 	ALPNProtocols:    []string{"h2", "http/1.1"},
 	MinVersion:       "VersionTLS13",
-	CipherSuites:     getCipherSuites(),
+	MaxVersion:       "VersionTLS13",
 	CurvePreferences: []string{"MLKEM1024", "X25519MLKEM768"},
-}
-
-func getCipherSuites() []string {
-	gsc := tls.CipherSuites()
-	ciphers := make([]string, len(gsc))
-	for idx, cs := range gsc {
-		ciphers[idx] = cs.Name
-	}
-	return ciphers
 }
 
 // OCSPConfig contains the OCSP configuration.
@@ -493,33 +484,22 @@ func buildTLSConfig(tlsOption Options) (*tls.Config, error) {
 		}
 	}
 
-	// Set the minimum TLS version if set in the config; default to TLS 1.3 (never classical TLS 1.2).
-	if minConst, exists := MinVersion[tlsOption.MinVersion]; exists {
-		conf.MinVersion = minConst
-	} else if tlsOption.MinVersion == "" {
-		conf.MinVersion = tls.VersionTLS13
-	}
-
-	// Set the maximum TLS version if set in the config TOML
-	if maxConst, exists := MaxVersion[tlsOption.MaxVersion]; exists {
-		conf.MaxVersion = maxConst
-	}
-
-	// Set the list of CipherSuites if set in the config
-	if tlsOption.CipherSuites != nil {
-		// if our list of CipherSuites is defined in the entryPoint config, we can re-initialize the suites list as empty
-		conf.CipherSuites = make([]uint16, 0)
-		for _, cipher := range tlsOption.CipherSuites {
-			if cipherConst, exists := CipherSuites[cipher]; exists {
-				conf.CipherSuites = append(conf.CipherSuites, cipherConst)
-			} else {
-				// CipherSuite listed in the toml does not exist in our listed
-				return nil, fmt.Errorf("invalid CipherSuite: %s", cipher)
-			}
+	// Strict TLS 1.3 only: reject any explicit legacy TLS version configuration.
+	if tlsOption.MinVersion != "" {
+		if _, exists := MinVersion[tlsOption.MinVersion]; !exists {
+			return nil, fmt.Errorf("unsupported TLS minimum version %q: only VersionTLS13 is allowed", tlsOption.MinVersion)
 		}
 	}
+	if tlsOption.MaxVersion != "" {
+		if _, exists := MaxVersion[tlsOption.MaxVersion]; !exists {
+			return nil, fmt.Errorf("unsupported TLS maximum version %q: only VersionTLS13 is allowed", tlsOption.MaxVersion)
+		}
+	}
+	conf.MinVersion = tls.VersionTLS13
+	conf.MaxVersion = tls.VersionTLS13
+	conf.CipherSuites = nil
 
-	// Empty lists must never restore Go's built-in P-256 group choices.
+	// Empty lists must never restore Go's built-in classical group choices.
 	curves := tlsOption.CurvePreferences
 	if len(curves) == 0 {
 		curves = DefaultTLSOptions.CurvePreferences
@@ -529,7 +509,7 @@ func buildTLSConfig(tlsOption Options) (*tls.Config, error) {
 	}
 	for _, curve := range curves {
 		id, ok := CurveIDs[curve]
-		if !ok || id == tls.CurveP256 || id == tls.SecP256r1MLKEM768 {
+		if !ok {
 			return nil, fmt.Errorf("invalid CurveID in curvePreferences: %s", curve)
 		}
 		conf.CurvePreferences = append(conf.CurvePreferences, id)

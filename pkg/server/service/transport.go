@@ -175,54 +175,16 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 			return nil, errors.New("TLS and SPIFFE configuration cannot be defined at the same time")
 		}
 
-		cipherSuites := make([]uint16, 0)
-		if cfg.CipherSuites != nil {
-			for _, cipher := range cfg.CipherSuites {
-				if cipherID, exists := ingresstls.CipherSuites[cipher]; exists {
-					cipherSuites = append(cipherSuites, cipherID)
-				} else {
-					log.Error().Msgf("Invalid cipher: %v, falling back to default CipherSuite.", cipher)
-					cipherSuites = nil
-					break
-				}
-			}
-		}
-
-		var minVersion uint16
 		if cfg.MinVersion != "" {
-			if value, exists := ingresstls.MinVersion[cfg.MinVersion]; exists {
-				minVersion = value
-			} else {
+			if _, exists := ingresstls.MinVersion[cfg.MinVersion]; !exists {
 				log.Error().Msgf("Invalid TLS minimum version: %s", cfg.MinVersion)
 			}
 		}
 
-		var maxVersion uint16
 		if cfg.MaxVersion != "" {
-			if value, exists := ingresstls.MaxVersion[cfg.MaxVersion]; exists {
-				maxVersion = value
-			} else {
+			if _, exists := ingresstls.MaxVersion[cfg.MaxVersion]; !exists {
 				log.Error().Msgf("Invalid TLS maximum version: %s", cfg.MaxVersion)
 			}
-		}
-
-		if cfg.MinVersion != "" && cfg.MaxVersion != "" {
-			if minVersion >= maxVersion {
-				log.Error().Msgf("CipherSuite MinVersion, %s, above or equal to the MaxVersion, %s. Falling back to default MaxVersion and MinVersion", cfg.MinVersion, cfg.MaxVersion)
-				minVersion = tls.VersionTLS12
-				maxVersion = 0
-			}
-		}
-
-		var curvePreferences []tls.CurveID
-		if minVersion == 0 && maxVersion == 0 {
-			minVersion = tls.VersionTLS13
-			curvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
-		} else if minVersion == 0 && maxVersion >= tls.VersionTLS13 {
-			minVersion = tls.VersionTLS13
-			curvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
-		} else if minVersion >= tls.VersionTLS13 {
-			curvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
 		}
 
 		config = &tls.Config{
@@ -230,10 +192,9 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 			InsecureSkipVerify: cfg.InsecureSkipVerify,
 			RootCAs:            createRootCACertPool(cfg.RootCAs),
 			Certificates:       cfg.Certificates.GetCertificates(),
-			CipherSuites:       cipherSuites,
-			MinVersion:         minVersion,
-			MaxVersion:         maxVersion,
-			CurvePreferences:   curvePreferences,
+			MinVersion:         tls.VersionTLS13,
+			MaxVersion:         tls.VersionTLS13,
+			CurvePreferences:   []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
 		}
 
 		if cfg.PeerCertURI != "" {
@@ -246,10 +207,13 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 		// for default/unconfigured HTTP backend transports.
 		config = &tls.Config{
 			MinVersion:       tls.VersionTLS13,
+			MaxVersion:       tls.VersionTLS13,
 			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
 		}
 	} else {
 		config.MinVersion = tls.VersionTLS13
+		config.MaxVersion = tls.VersionTLS13
+		config.CipherSuites = nil
 		config.CurvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
 	}
 
