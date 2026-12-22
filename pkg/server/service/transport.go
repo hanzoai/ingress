@@ -312,6 +312,20 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 		transport.DialContext = customDialContext(dialCtx, cfg.ForwardingTimeouts)
 	}
 
+	// Ensure HTTPS backends always receive ALPN even when DialContext is set.
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	} else {
+		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+	}
+	if cfg.DisableHTTP2 {
+		if len(transport.TLSClientConfig.NextProtos) == 0 {
+			transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		}
+	} else {
+		transport.ForceAttemptHTTP2 = true
+	}
+
 	// Return directly HTTP/1.1 transport when HTTP/2 is disabled
 	if cfg.DisableHTTP2 {
 		return newZapEdgeRoundTripper(&kerberosRoundTripper{
