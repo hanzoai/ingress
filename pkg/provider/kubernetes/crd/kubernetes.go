@@ -434,48 +434,20 @@ func (p *Provider) loadConfigurationFromCRD(ctx context.Context, client Client) 
 			})
 		}
 
-		var cipherSuites []string
-		if serversTransport.Spec.CipherSuites != nil {
-			for _, cipher := range serversTransport.Spec.CipherSuites {
-				if _, exists := tls.CipherSuites[cipher]; exists {
-					cipherSuites = append(cipherSuites, cipher)
-				} else {
-					logger.Error().Msgf("cipher suite not supported: %s, falling back to default CipherSuite.", cipher)
-					cipherSuites = nil
-					break
-				}
-			}
-		}
-
-		var minVersion string
-		var minVersionID uint16
 		if serversTransport.Spec.MinVersion != "" {
-			if id, exists := tls.MinVersion[serversTransport.Spec.MinVersion]; exists {
-				minVersion = serversTransport.Spec.MinVersion
-				minVersionID = id
-			} else {
+			if _, exists := tls.MinVersion[serversTransport.Spec.MinVersion]; !exists {
 				logger.Error().Msgf("invalid TLS minimum version: %s", serversTransport.Spec.MinVersion)
 			}
 		}
 
-		var maxVersion string
-		var maxVersionID uint16
 		if serversTransport.Spec.MaxVersion != "" {
-			if id, exists := tls.MaxVersion[serversTransport.Spec.MaxVersion]; exists {
-				maxVersion = serversTransport.Spec.MaxVersion
-				maxVersionID = id
-			} else {
+			if _, exists := tls.MaxVersion[serversTransport.Spec.MaxVersion]; !exists {
 				logger.Error().Msgf("invalid TLS maximum version: %s", serversTransport.Spec.MaxVersion)
 			}
 		}
 
-		if serversTransport.Spec.MinVersion != "" && serversTransport.Spec.MaxVersion != "" {
-			if minVersionID >= maxVersionID {
-				log.Error().Msgf("CipherSuite MinVersion, %s, above or equal to the MaxVersion, %s. Falling back to default MaxVersion and MinVersion", serversTransport.Spec.MinVersion, serversTransport.Spec.MaxVersion)
-				minVersion = "VersionTLS12"
-				maxVersion = ""
-			}
-		}
+		minVersion := "VersionTLS13"
+		maxVersion := "VersionTLS13"
 
 		forwardingTimeout := &dynamic.ForwardingTimeouts{}
 		forwardingTimeout.SetDefaults()
@@ -523,7 +495,6 @@ func (p *Provider) loadConfigurationFromCRD(ctx context.Context, client Client) 
 			InsecureSkipVerify:  serversTransport.Spec.InsecureSkipVerify,
 			RootCAs:             rootCAs,
 			Certificates:        certs,
-			CipherSuites:        cipherSuites,
 			MinVersion:          minVersion,
 			MaxVersion:          maxVersion,
 			DisableHTTP2:        serversTransport.Spec.DisableHTTP2,
