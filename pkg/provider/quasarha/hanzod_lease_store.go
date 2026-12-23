@@ -48,6 +48,10 @@ type hanzodLeaseStore struct {
 	mu     sync.Mutex
 	idx    int
 	corrID atomic.Uint32
+
+	connMu   sync.Mutex
+	conn     net.Conn
+	connAddr string
 }
 
 var _ lease.Store = (*hanzodLeaseStore)(nil)
@@ -174,39 +178,65 @@ func (s *hanzodLeaseStore) Get(ctx context.Context, key string) (lease.Record, e
 	return lease.Record{}, fmt.Errorf("%w: %v", lease.ErrQuorumLost, lastErr)
 }
 
-func (s *hanzodLeaseStore) doSingleGet(ctx context.Context, addr string, payload []byte) (zapLeaseWireResp, error) {
+func (s *hanzodLeaseStore) closeConnLocked() {
+	if s.conn != nil {
+		_ = s.conn.Close()
+		s.conn = nil
+		s.connAddr = ""
+	}
+}
+
+func (s *hanzodLeaseStore) Close() error {
+	s.connMu.Lock()
+	s.closeConnLocked()
+	s.connMu.Unlock()
+	return nil
+}
+
+func (s *hanzodLeaseStore) dialConnLocked(ctx context.Context, addr string) (net.Conn, error) {
 	deadline := time.Now().Add(s.timeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
 	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: s.timeout},
+		NetDialer: &net.Dialer{Timeout: s.timeout, KeepAlive: 30 * time.Second},
 		Config:    s.tlsCfg.Clone(),
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return zapLeaseWireResp{}, fmt.Errorf("dial Pure-PQ ZAP: %w", err)
+		return nil, fmt.Errorf("dial Pure-PQ ZAP: %w", err)
 	}
-	defer conn.Close()
 	_ = conn.SetDeadline(deadline)
-
 	if err := writeLEFrame(conn, encodeZAPNodeIDHandshake(s.nodeID)); err != nil {
-		return zapLeaseWireResp{}, fmt.Errorf("write ZAP handshake: %w", err)
+		_ = conn.Close()
+		return nil, fmt.Errorf("write ZAP handshake: %w", err)
 	}
 	peerHS, err := readLEFrame(conn)
 	if err != nil {
-		return zapLeaseWireResp{}, fmt.Errorf("read ZAP handshake: %w", err)
+		_ = conn.Close()
+		return nil, fmt.Errorf("read ZAP handshake: %w", err)
 	}
 	if _, ok := decodeZAPNodeIDHandshake(peerHS); !ok {
-		return zapLeaseWireResp{}, errors.New("invalid ZAP peer handshake")
+		_ = conn.Close()
+		return nil, errors.New("invalid ZAP peer handshake")
 	}
+	_ = conn.SetDeadline(time.Time{})
+	return conn, nil
+}
+
+func (s *hanzodLeaseStore) exchangeGetLocked(ctx context.Context, conn net.Conn, payload []byte) (zapLeaseWireResp, error) {
+	deadline := time.Now().Add(s.timeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = conn.SetDeadline(deadline)
+	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 
 	corrID := s.corrID.Add(1)
 	frame := wrapZAPCorrelated(corrID, zapReqFlagReq, encodeZAPRaw(zapOpLeaseGet, payload))
 	if err := writeLEFrame(conn, frame); err != nil {
 		return zapLeaseWireResp{}, fmt.Errorf("write ZAP lease get: %w", err)
 	}
-
 	for {
 		raw, err := readLEFrame(conn)
 		if err != nil {
@@ -218,17 +248,46 @@ func (s *hanzodLeaseStore) doSingleGet(ctx context.Context, addr string, payload
 		}
 		op, rpay, ok := decodeZAPRaw(inner)
 		if !ok {
-			return zapLeaseWireResp{}, errors.New("malformed ZAP response frame")
+			return zapLeaseWireResp{}, errors.New("malformed ZAP frame")
 		}
 		if op != zapOpLeaseGetResp {
 			return zapLeaseWireResp{}, fmt.Errorf("unexpected ZAP resp op 0x%x (want 0x%x)", op, zapOpLeaseGetResp)
 		}
 		parsed, ok := decodeZAPLeaseResp(rpay)
 		if !ok {
-			return zapLeaseWireResp{}, errors.New("malformed binary lease response")
+			return zapLeaseWireResp{}, errors.New("malformed binary lease resp")
 		}
 		return parsed, nil
 	}
+}
+
+func (s *hanzodLeaseStore) doSingleGet(ctx context.Context, addr string, payload []byte) (zapLeaseWireResp, error) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		reused := false
+		if s.conn == nil || s.connAddr != addr {
+			s.closeConnLocked()
+			conn, err := s.dialConnLocked(ctx, addr)
+			if err != nil {
+				return zapLeaseWireResp{}, err
+			}
+			s.conn = conn
+			s.connAddr = addr
+		} else {
+			reused = true
+		}
+		resp, err := s.exchangeGetLocked(ctx, s.conn, payload)
+		if err == nil {
+			return resp, nil
+		}
+		s.closeConnLocked()
+		if !reused || ctx.Err() != nil {
+			return zapLeaseWireResp{}, err
+		}
+	}
+	return zapLeaseWireResp{}, errors.New("zap lease get failed after reconnect")
 }
 
 func (s *hanzodLeaseStore) Create(context.Context, string, lease.WriterLease) (bool, lease.Record, error) {
