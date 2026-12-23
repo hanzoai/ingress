@@ -127,9 +127,11 @@ func TestProxyFromEnvironment(t *testing.T) {
 		t.Run(test.desc, func(t *testing.T) {
 			var backendServer *httptest.Server
 			if test.tls {
-				backendServer = httptest.NewTLSServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+				backendServer = httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 					_, _ = rw.Write([]byte("backendTLS"))
 				}))
+				backendServer.TLS = &tls.Config{CurvePreferences: []tls.CurveID{tls.MLKEM1024}}
+				backendServer.StartTLS()
 			} else {
 				backendServer = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 					_, _ = rw.Write([]byte("backend"))
@@ -219,7 +221,9 @@ func TestProxyFromEnvironment(t *testing.T) {
 				proxyURL = proxyServer.URL
 
 			case proxyHTTPS:
-				proxyServer := httptest.NewTLSServer(proxyHandler)
+				proxyServer := httptest.NewUnstartedServer(proxyHandler)
+				proxyServer.TLS = &tls.Config{CurvePreferences: []tls.CurveID{tls.MLKEM1024}}
+				proxyServer.StartTLS()
 				t.Cleanup(proxyServer.Close)
 
 				proxyURL = proxyServer.URL
