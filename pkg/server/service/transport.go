@@ -217,12 +217,14 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 		var curvePreferences []tls.CurveID
 		if minVersion == 0 && maxVersion == 0 {
 			minVersion = tls.VersionTLS13
-			curvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+			maxVersion = tls.VersionTLS13
+			curvePreferences = []tls.CurveID{tls.MLKEM1024}
 		} else if minVersion == 0 && maxVersion >= tls.VersionTLS13 {
 			minVersion = tls.VersionTLS13
-			curvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+			maxVersion = tls.VersionTLS13
+			curvePreferences = []tls.CurveID{tls.MLKEM1024}
 		} else if minVersion >= tls.VersionTLS13 {
-			curvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+			curvePreferences = []tls.CurveID{tls.MLKEM1024}
 		}
 
 		config = &tls.Config{
@@ -246,11 +248,13 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 		// for default/unconfigured HTTP backend transports.
 		config = &tls.Config{
 			MinVersion:       tls.VersionTLS13,
-			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024},
 		}
 	} else {
 		config.MinVersion = tls.VersionTLS13
-		config.CurvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+		config.MaxVersion = tls.VersionTLS13
+		config.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
 	}
 
 	return config, nil
@@ -346,6 +350,20 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 		transport.ResponseHeaderTimeout = time.Duration(cfg.ForwardingTimeouts.ResponseHeaderTimeout)
 		transport.IdleConnTimeout = time.Duration(cfg.ForwardingTimeouts.IdleConnTimeout)
 		transport.DialContext = customDialContext(dialCtx, cfg.ForwardingTimeouts)
+	}
+
+	// Ensure HTTPS backends always receive ALPN even when DialContext is set.
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	} else {
+		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+	}
+	if cfg.DisableHTTP2 {
+		if len(transport.TLSClientConfig.NextProtos) == 0 {
+			transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		}
+	} else {
+		transport.ForceAttemptHTTP2 = true
 	}
 
 	// Return directly HTTP/1.1 transport when HTTP/2 is disabled

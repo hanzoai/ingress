@@ -22,7 +22,7 @@ func TestTransportDefaultStrictPQOutOfBox(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, defaultCfg)
 	assert.Equal(t, uint16(tls.VersionTLS13), defaultCfg.MinVersion)
-	assert.Equal(t, []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}, defaultCfg.CurvePreferences)
+	assert.Equal(t, []tls.CurveID{tls.MLKEM1024}, defaultCfg.CurvePreferences)
 
 	cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
 	require.NoError(t, err)
@@ -37,6 +37,17 @@ func TestTransportDefaultStrictPQOutOfBox(t *testing.T) {
 	}
 	pqSrv.StartTLS()
 	defer pqSrv.Close()
+
+	hybridSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		rw.WriteHeader(http.StatusOK)
+	}))
+	hybridSrv.TLS = &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	}
+	hybridSrv.StartTLS()
+	defer hybridSrv.Close()
 
 	classicalSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		rw.WriteHeader(http.StatusOK)
@@ -65,7 +76,13 @@ func TestTransportDefaultStrictPQOutOfBox(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, tls.MLKEM1024, resp.TLS.CurveID)
 
-	// Classical-only backend fails closed out of the box.
+	// Hybrid-only and classical-only backends both fail closed out of the box.
+	resp, err = client.Get(hybridSrv.URL)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err)
+
 	resp, err = client.Get(classicalSrv.URL)
 	if resp != nil {
 		_ = resp.Body.Close()
