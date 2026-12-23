@@ -14,8 +14,10 @@ import (
 
 	"github.com/containous/alice"
 	"github.com/rs/zerolog/log"
+	"google.golang.org/grpc/status"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/config/runtime"
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	"hanzo.ai/ingress/pkg/healthcheck"
 	"hanzo.ai/ingress/pkg/middlewares/accesslog"
 	metricsMiddle "hanzo.ai/ingress/pkg/middlewares/metrics"
@@ -34,7 +36,6 @@ import (
 	"hanzo.ai/ingress/pkg/server/service/loadbalancer/mirror"
 	"hanzo.ai/ingress/pkg/server/service/loadbalancer/p2c"
 	"hanzo.ai/ingress/pkg/server/service/loadbalancer/wrr"
-	"google.golang.org/grpc/status"
 )
 
 // ProxyBuilder builds reverse proxy handlers.
@@ -459,7 +460,7 @@ func (m *Manager) getLoadBalancerServiceHandler(ctx context.Context, serviceName
 	healthCheckTargets := make(map[string]*url.URL)
 
 	for i, server := range shuffle(service.Servers, m.rand) {
-		target, err := url.Parse(server.URL)
+		target, err := url.Parse(ingressfabric.NormalizeHTTPURL(server.URL))
 		if err != nil {
 			return nil, fmt.Errorf("error parsing server URL %s: %w", server.URL, err)
 		}

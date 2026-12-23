@@ -10,13 +10,13 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
-	"github.com/rs/zerolog/log"
 	"github.com/hanzoai/ingress-parser/flag"
 	"github.com/hanzoai/ingress-parser/generator"
+	"github.com/rs/zerolog/log"
+	"gopkg.in/yaml.v3"
 	"hanzo.ai/ingress/cmd"
 	"hanzo.ai/ingress/pkg/collector/hydratation"
 	"hanzo.ai/ingress/pkg/config/dynamic"
-	"gopkg.in/yaml.v3"
 )
 
 var commentGenerated = `## CODE GENERATED AUTOMATICALLY

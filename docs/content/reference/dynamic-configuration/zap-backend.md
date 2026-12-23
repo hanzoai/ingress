@@ -1,68 +1,52 @@
 ---
-title: "ZAP-HTTP Backend Transport"
-description: "Use github.com/zap-proto/http for the ingress→backend hop on selected services."
+title: "Pure-PQ ZAP Backend Transport"
+description: "Route internal Hanzo backends over unconditional Pure-PQ mTLS 1.3 ZAP (ALPN zap-stream/1)."
 ---
 
-# ZAP-HTTP Backend Transport
+# Pure-PQ ZAP Backend Transport
 
-The ingress controller can dial selected backend services using
-[`github.com/zap-proto/http`](https://github.com/zap-proto/http) instead
-of `net/http`. External TLS termination is unchanged; only the
-in-cluster hop changes wire format.
+The ingress controller dials internal Hanzo backends (such as `hanzo-cloud:9653`)
+unconditionally over **Pure-PQ mTLS 1.3 ZAP** (`ML-KEM-1024` + FIPS 204 `ML-DSA`
+certificates) using `zap-proto.io/go` striped multiplexing on ALPN `"zap-stream/1"`.
+External client-facing HTTPS/TLS 1.3 (`X25519MLKEM768` / `MLKEM1024`) is unchanged.
 
-## Enable
+## Route configuration (first-class URL schemes)
 
-Set the `INGRESS_ZAP_BACKENDS` environment variable on the ingress pod
-to a comma-separated list of `host:port` targets that should use
-ZAP-HTTP. Any backend whose `host:port` is **not** in the list keeps
-using the standard HTTP/HTTPS transport — the change is purely additive.
+Point any backend service URL at `zap+pq://` or `zap://` (no `INGRESS_ZAP_BACKENDS`
+environment variable required):
 
 ```yaml
-env:
-  - name: INGRESS_ZAP_BACKENDS
-    value: "gateway.hanzo.svc.cluster.local:8080,iam.hanzo.svc.cluster.local:8000"
+http:
+  services:
+    cloud:
+      loadBalancer:
+        passHostHeader: true
+        responseForwarding:
+          flushInterval: "-1"
+        servers:
+          - url: "zap+pq://cloud.hanzo.svc.cluster.local:9653"
 ```
 
-When `INGRESS_ZAP_BACKENDS` is unset or empty, the controller behaves
-identically to a build without this feature.
+Legacy host:port allowlisting via `INGRESS_ZAP_BACKENDS` continues to work and
+likewise dials unconditionally over Pure-PQ mTLS 1.3.
 
-## IngressRoute example
+## Pure-PQ mTLS credentials
 
-No CRD field changes. The IngressRoute simply points at the host:port
-that appears in the allowlist; the controller swaps the transport based
-on the backend address.
+Credentials are resolved in order:
 
-```yaml
-apiVersion: hanzo.ai/v1alpha1
-kind: IngressRoute
-metadata:
-  name: gateway
-  namespace: hanzo
-spec:
-  entryPoints:
-    - websecure
-  routes:
-    - match: Host(`api.hanzo.ai`)
-      kind: Rule
-      services:
-        - name: gateway
-          port: 8080
-  tls:
-    secretName: hanzo-ai-tls
-```
+1. `INGRESS_ZAP_TLS_CA`, `INGRESS_ZAP_TLS_CERT`, `INGRESS_ZAP_TLS_KEY` (and optional `INGRESS_ZAP_TLS_SERVER_NAME`)
+2. `HANZO_ZAP_TLS_CA`, `HANZO_ZAP_TLS_CERT`, `HANZO_ZAP_TLS_KEY` (and optional `HANZO_ZAP_TLS_SERVER_NAME`)
+3. `HANZO_PQ_TLS_DIR` (or `/etc/hanzo/pq-tls` when `ca.crt`, `tls.crt`, and `tls.key` are mounted)
+4. `ServersTransport` TLS certificates / RootCAs
 
-If the resolved upstream for the `gateway` service is
-`gateway.hanzo.svc.cluster.local:8080` and that address is in
-`INGRESS_ZAP_BACKENDS`, the ingress will dial it via ZAP-HTTP.
+## Security invariants
 
-## Notes
-
-- The wire format is `github.com/zap-proto/http` v0.1: length-prefixed
-  Cap'n Proto frames over TCP. v0.2 will add the X-Wing PQ KEM
-  handshake.
-- The backend service must speak ZAP-HTTP (use `zaphttp.ListenAndServe`
-  or `zaphttp.Server`). A regular `net/http` server will not negotiate.
-- HTTP/2, HTTP/3, and WebSocket are not supported on ZAP-routed
-  backends; v0.2 of zap-http will add streaming and pooling.
-- The lookup is by `host:port` of the resolved upstream (the value of
-  `req.URL.Host` at transport time), not by the public-facing domain.
+- Pure-PQ TLS 1.3 (`MLKEM1024` + `ML-DSA`) is unconditional with zero opt-in toggles.
+- Classical TLS (`X25519`, `P-256`, RSA/ECDSA/Ed25519 certs), hybrid `X25519MLKEM768`,
+  and plaintext backends are rejected fail-closed.
+- Connections are multiplexed across `zap-proto.io/go/transport.DefaultLanes()`
+  striped lanes with singleflight dialing (bounded to stripe count, zero per-request
+  re-handshakes).
+- SSE / chunked streams deliver `FrameResponseHead` + incremental `FrameData` chunks
+  immediately with `FrameEnd` drain and per-stream context cancellation.
+- WebSocket / HTTP protocol upgrades bypass ZAP framing via the wrapped transport.

@@ -13,9 +13,9 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	otypes "hanzo.ai/ingress/pkg/observability/types"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/otel/trace"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 )
 
 func TestLog(t *testing.T) {

@@ -22,9 +22,6 @@ import (
 
 	"github.com/containous/alice"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"hanzo.ai/ingress/pkg/middlewares/capture"
-	"hanzo.ai/ingress/pkg/middlewares/observability"
-	otypes "hanzo.ai/ingress/pkg/observability/types"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,6 +30,9 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/embedded"
+	"hanzo.ai/ingress/pkg/middlewares/capture"
+	"hanzo.ai/ingress/pkg/middlewares/observability"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
 )
 
 const delta float64 = 1e-10

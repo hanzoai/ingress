@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	ptypes "github.com/hanzoai/ingress-parser/types"
-	otypes "hanzo.ai/ingress/pkg/observability/types"
-	"hanzo.ai/ingress/pkg/version"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/otel/attribute"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/version"
 )
 
 func TestOpenTelemetry_labels(t *testing.T) {

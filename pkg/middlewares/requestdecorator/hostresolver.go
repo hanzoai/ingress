@@ -7,12 +7,15 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/patrickmn/go-cache"
 	"github.com/rs/zerolog/log"
+	"hanzo.ai/ttl"
 )
+
+const hostResolverCacheMaxEntries = 4096
 
 type cnameResolv struct {
 	TTL    time.Duration
@@ -30,21 +33,21 @@ type Resolver struct {
 	CnameFlattening bool
 	ResolvConfig    string
 	ResolvDepth     int
-	cache           *cache.Cache
+	cacheOnce       sync.Once
+	cache           *ttl.Cache[string, string]
 }
 
 // CNAMEFlatten check if CNAME record exists, flatten if possible.
 func (hr *Resolver) CNAMEFlatten(ctx context.Context, host string) string {
-	if hr.cache == nil {
-		hr.cache = cache.New(30*time.Minute, 5*time.Minute)
-	}
+	hr.cacheOnce.Do(func() {
+		hr.cache = ttl.New[string, string](hostResolverCacheMaxEntries, 30*time.Minute)
+	})
 
 	result := host
 	request := host
 
-	value, found := hr.cache.Get(host)
-	if found {
-		return value.(string)
+	if value, found := hr.cache.Get(host); found {
+		return value
 	}
 
 	logger := log.Ctx(ctx)
@@ -66,7 +69,7 @@ func (hr *Resolver) CNAMEFlatten(ctx context.Context, host string) string {
 		request = resolv.Record
 	}
 
-	hr.cache.Set(host, result, cacheDuration)
+	hr.cache.SetWithTTL(host, result, cacheDuration)
 
 	return result
 }

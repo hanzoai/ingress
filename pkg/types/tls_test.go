@@ -1,6 +1,7 @@
 package types
 
 import (
+	"crypto/tls"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -114,6 +115,8 @@ func TestClientTLS_CreateTLSConfig(t *testing.T) {
 
 			assert.Len(t, tlsConfig.Certificates, test.wantCertLen)
 			assert.Equal(t, test.clientTLS.InsecureSkipVerify, tlsConfig.InsecureSkipVerify)
+			assert.Equal(t, uint16(tls.VersionTLS13), tlsConfig.MinVersion)
+			assert.Equal(t, []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}, tlsConfig.CurvePreferences)
 
 			if test.wantCALen > 0 {
 				assert.Len(t, tlsConfig.RootCAs.Subjects(), test.wantCALen)

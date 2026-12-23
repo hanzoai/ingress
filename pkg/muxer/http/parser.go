@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"hanzo.ai/ingress/pkg/rules"
 	"github.com/vulcand/predicate"
+	"hanzo.ai/ingress/pkg/rules"
 )
 
 type SyntaxParser struct {

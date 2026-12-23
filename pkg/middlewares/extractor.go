@@ -7,8 +7,8 @@ import (
 	"net/http"
 
 	"github.com/rs/zerolog/log"
-	"hanzo.ai/ingress/pkg/config/dynamic"
 	"github.com/vulcand/oxy/v2/utils"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 // GetSourceExtractor returns the SourceExtractor function corresponding to the given sourceMatcher.

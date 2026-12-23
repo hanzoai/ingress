@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"sync"
 
-	"hanzo.ai/ingress/pkg/observability/metrics"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog/log"
+	"hanzo.ai/ingress/pkg/observability/metrics"
 
 	"hanzo.ai/ingress/pkg/observability/logs"
 )

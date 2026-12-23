@@ -16,17 +16,17 @@ import (
 	"time"
 
 	"github.com/containous/alice"
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/rs/zerolog/log"
 	"github.com/sirupsen/logrus"
-	ptypes "github.com/hanzoai/ingress-parser/types"
+	"go.opentelemetry.io/contrib/bridges/otellogrus"
+	"go.opentelemetry.io/otel/trace"
 	"hanzo.ai/ingress/pkg/middlewares/capture"
 	"hanzo.ai/ingress/pkg/middlewares/observability"
 	"hanzo.ai/ingress/pkg/observability/logs"
 	otypes "hanzo.ai/ingress/pkg/observability/types"
 	ingresstls "hanzo.ai/ingress/pkg/tls"
 	"hanzo.ai/ingress/pkg/types"
-	"go.opentelemetry.io/contrib/bridges/otellogrus"
-	"go.opentelemetry.io/otel/trace"
 )
 
 type key string

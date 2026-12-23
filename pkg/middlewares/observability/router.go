@@ -5,12 +5,12 @@ import (
 	"net/http"
 
 	"github.com/containous/alice"
-	"hanzo.ai/ingress/pkg/middlewares"
-	"hanzo.ai/ingress/pkg/observability/logs"
-	"hanzo.ai/ingress/pkg/observability/tracing"
 	"go.opentelemetry.io/otel/attribute"
 	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 	"go.opentelemetry.io/otel/trace"
+	"hanzo.ai/ingress/pkg/middlewares"
+	"hanzo.ai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/observability/tracing"
 )
 
 const (

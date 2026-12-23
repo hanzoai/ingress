@@ -8,9 +8,9 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/net/http/httpguts"
 	"hanzo.ai/ingress/pkg/ip"
 	"hanzo.ai/ingress/pkg/proxy/httputil"
-	"golang.org/x/net/http/httpguts"
 )
 
 const (

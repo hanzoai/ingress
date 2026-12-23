@@ -6,11 +6,11 @@ import (
 	"strconv"
 	"time"
 
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/hanzokv/go/v9"
 	"github.com/rs/zerolog"
-	ptypes "github.com/hanzoai/ingress-parser/types"
-	"hanzo.ai/ingress/pkg/config/dynamic"
 	"golang.org/x/time/rate"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 const kvPrefix = "rate:"

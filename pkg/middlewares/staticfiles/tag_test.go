@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/ingress/pkg/config/dynamic"
 	"golang.org/x/net/html"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 const testKey = "pk-0123456789abcdefXYZ_-"

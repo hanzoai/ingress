@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"net"
@@ -13,9 +14,10 @@ import (
 
 	zaplib "lux.network/zap"
 	"lux.network/zap/forward"
+	zaptransport "zap-proto.io/go/transport"
 )
 
-// pickFreePort returns an OS-assigned free TCP port. Mirrors luxfi/zap's
+// pickFreePort returns an OS-assigned free TCP port. Mirrors lux.network/zap's
 // forward test helper so node ports never collide across parallel tests.
 func pickFreePort(t *testing.T) int {
 	t.Helper()
@@ -43,8 +45,29 @@ func pickFreePort(t *testing.T) int {
 //
 // A non-matching route is served by the wrapped (next) transport, untouched.
 func TestForwardBackendRoundTripper_AIRouteTunnelsOverZAP(t *testing.T) {
+	_, cliCertFile, cliKeyFile, caPool, srvPair := genZapMLDSA65PKI(t, t.TempDir())
+	cliPair, err := tls.LoadX509KeyPair(cliCertFile, cliKeyFile)
+	if err != nil {
+		t.Fatalf("load client keypair: %v", err)
+	}
+	srvTLS := zaptransport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{srvPair},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	cliTLS := zaptransport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{cliPair},
+		RootCAs:      caPool,
+		ServerName:   "127.0.0.1",
+	})
+
 	bePort := pickFreePort(t)
-	backend := zaplib.NewNode(zaplib.NodeConfig{NodeID: "gateway-relay", Port: bePort, NoDiscovery: true})
+	backend := zaplib.NewNode(zaplib.NodeConfig{
+		NodeID:      "gateway-relay",
+		Port:        bePort,
+		NoDiscovery: true,
+		TLS:         srvTLS,
+	})
 	if err := backend.Start(); err != nil {
 		t.Fatalf("backend.Start: %v", err)
 	}
@@ -87,9 +110,10 @@ func TestForwardBackendRoundTripper_AIRouteTunnelsOverZAP(t *testing.T) {
 	// edge node and ConnectDirectID's the backend (the gateway-relay peer),
 	// exercising the real peer()/dial()/cache path.
 	rt := &forwardBackendRoundTripper{
-		next:     next,
-		gwAddr:   "127.0.0.1:" + strconv.Itoa(bePort),
-		prefixes: []string{"/v1/chat", "/v1/completions", "/v1/models"},
+		next:      next,
+		gwAddr:    "127.0.0.1:" + strconv.Itoa(bePort),
+		prefixes:  []string{"/v1/chat", "/v1/completions", "/v1/models"},
+		tlsConfig: cliTLS,
 	}
 
 	// --- Matched AI route: must tunnel over ZAP to the terminal. ---
@@ -98,7 +122,7 @@ func TestForwardBackendRoundTripper_AIRouteTunnelsOverZAP(t *testing.T) {
 		"http://edge/v1/chat/completions?stream=true", bytes.NewReader([]byte(body)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer test-jwt") // must SURVIVE the hop
-	req.Header.Set(forward.HeaderOrgID, "evil-org")     // spoofed; must be STRIPPED
+	req.Header.Set(forward.HeaderOrgID, "evil-org")    // spoofed; must be STRIPPED
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -181,6 +205,81 @@ func TestForwardBackendRoundTripper_AIRouteTunnelsOverZAP(t *testing.T) {
 	}
 }
 
+func TestForwardBackendRoundTripper_RejectsPlaintextAndHybrid(t *testing.T) {
+	_, cliCertFile, cliKeyFile, caPool, srvPair := genZapMLDSA65PKI(t, t.TempDir())
+	cliPair, err := tls.LoadX509KeyPair(cliCertFile, cliKeyFile)
+	if err != nil {
+		t.Fatalf("load client keypair: %v", err)
+	}
+	cliTLS := &tls.Config{
+		Certificates: []tls.Certificate{cliPair},
+		RootCAs:      caPool,
+		ServerName:   "127.0.0.1",
+	}
+
+	// 1. Plaintext ZAP forward relay MUST be rejected fail-closed even if tlsConfig is nil.
+	plainPort := pickFreePort(t)
+	plainNode := zaplib.NewNode(zaplib.NodeConfig{
+		NodeID:      "gateway-plain",
+		Port:        plainPort,
+		NoDiscovery: true,
+	})
+	if err := plainNode.Start(); err != nil {
+		t.Fatalf("plainNode.Start: %v", err)
+	}
+	t.Cleanup(plainNode.Stop)
+	forward.Serve(plainNode, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	rtPlain := &forwardBackendRoundTripper{
+		next:     &sentinelRT{},
+		gwAddr:   "127.0.0.1:" + strconv.Itoa(plainPort),
+		prefixes: []string{"/v1/chat"},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://edge/v1/chat/completions", bytes.NewReader([]byte("{}")))
+	if resp, err := rtPlain.RoundTrip(req); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected plaintext forward relay to be rejected fail-closed")
+	}
+
+	// 2. Hybrid X25519MLKEM768-only forward relay MUST be rejected fail-closed (MLKEM1024 only).
+	hybridPort := pickFreePort(t)
+	hybridNode := zaplib.NewNode(zaplib.NodeConfig{
+		NodeID:      "gateway-hybrid",
+		Port:        hybridPort,
+		NoDiscovery: true,
+		TLS: &tls.Config{
+			Certificates:     []tls.Certificate{srvPair},
+			ClientCAs:        caPool,
+			ClientAuth:       tls.RequireAndVerifyClientCert,
+			MinVersion:       tls.VersionTLS13,
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+		},
+	})
+	if err := hybridNode.Start(); err != nil {
+		t.Fatalf("hybridNode.Start: %v", err)
+	}
+	t.Cleanup(hybridNode.Stop)
+	forward.Serve(hybridNode, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	rtHybrid := &forwardBackendRoundTripper{
+		next:      &sentinelRT{},
+		gwAddr:    "127.0.0.1:" + strconv.Itoa(hybridPort),
+		prefixes:  []string{"/v1/chat"},
+		tlsConfig: cliTLS,
+	}
+	if resp, err := rtHybrid.RoundTrip(req); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected hybrid X25519MLKEM768-only forward relay to be rejected fail-closed")
+	}
+}
+
 // TestForwardBackend_DefaultOff proves the additive-only guarantee: with
 // neither env set, both the per-leg constructor and the composed edge seam
 // return the wrapped transport UNCHANGED (zero behavior change, opt-in). The
@@ -213,14 +312,27 @@ func TestForwardBackend_DefaultOff(t *testing.T) {
 		}
 	})
 
-	t.Run("composed edge seam, both env empty", func(t *testing.T) {
-		// With both ZAP legs' env empty, newZapEdgeRoundTripper must be a pure
-		// pass-through: forward leg returns next, zap-backend leg returns next.
+	t.Run("composed edge seam, both env empty passes HTTP through", func(t *testing.T) {
+		// With both ZAP legs' env empty, forward leg is inert and ordinary HTTP
+		// requests pass directly through to next unchanged (while zap:// and
+		// zap+pq:// URLs remain first-class).
 		t.Setenv(forwardZapAddrEnv, "")
 		t.Setenv(forwardRoutesEnv, "")
 		t.Setenv(zapBackendEnv, "")
-		if got := newZapEdgeRoundTripper(next); got != next {
-			t.Fatal("both ZAP legs disabled: edge seam must return next unchanged")
+		var hit bool
+		pass := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hit = true
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+		})
+		got := newZapEdgeRoundTripper(pass)
+		req, _ := http.NewRequest(http.MethodGet, "http://example.internal/ok", nil)
+		resp, err := got.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("http passthrough failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if !hit {
+			t.Fatal("composed edge seam must pass non-ZAP HTTP requests straight through to next")
 		}
 	})
 }

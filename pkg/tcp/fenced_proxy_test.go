@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"hanzo.ai/ha"
 	haingress "hanzo.ai/ha/ingress"
 	"hanzo.ai/ha/quasarha"
 	"hanzo.ai/ha/topology"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
@@ -370,4 +370,3 @@ func TestFencedProxy_LiveExpiresAtFuncTracksLeaseRenewal(t *testing.T) {
 	dialOnce()
 	assert.Equal(t, int32(1), dialed.Load(), "expired live expiry must fail closed")
 }
-

@@ -12,10 +12,10 @@ import (
 
 	gokitmetrics "github.com/go-kit/kit/metrics"
 	"github.com/stretchr/testify/assert"
-	"hanzo.ai/ingress/pkg/config/dynamic"
-	"hanzo.ai/ingress/pkg/testhelpers"
 	"google.golang.org/grpc"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/testhelpers"
 )
 
 type StartTestServer interface {

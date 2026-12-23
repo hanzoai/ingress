@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	otellog "go.opentelemetry.io/otel/log"
 	"hanzo.ai/ingress/pkg/observability"
 	"hanzo.ai/ingress/pkg/observability/types"
-	otellog "go.opentelemetry.io/otel/log"
 )
 
 // SetupOTelLogger sets up the OpenTelemetry logger.

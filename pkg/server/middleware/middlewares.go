@@ -8,6 +8,7 @@ import (
 	"reflect"
 
 	"github.com/containous/alice"
+	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/runtime"
 	"hanzo.ai/ingress/pkg/middlewares/addprefix"
 	"hanzo.ai/ingress/pkg/middlewares/auth"
@@ -18,6 +19,7 @@ import (
 	"hanzo.ai/ingress/pkg/middlewares/contenttype"
 	"hanzo.ai/ingress/pkg/middlewares/customerrors"
 	"hanzo.ai/ingress/pkg/middlewares/encodedcharacters"
+	"hanzo.ai/ingress/pkg/middlewares/gateway"
 	"hanzo.ai/ingress/pkg/middlewares/gatewayapi/headermodifier"
 	gapiredirect "hanzo.ai/ingress/pkg/middlewares/gatewayapi/redirect"
 	"hanzo.ai/ingress/pkg/middlewares/gatewayapi/urlrewrite"
@@ -42,7 +44,6 @@ import (
 	"hanzo.ai/ingress/pkg/middlewares/waf"
 	"hanzo.ai/ingress/pkg/server/provider"
 	"hanzo.ai/ingress/pkg/server/recursion"
-	"github.com/rs/zerolog/log"
 )
 
 // Builder the middleware builder.
@@ -294,6 +295,16 @@ func (b *Builder) buildConstructor(ctx context.Context, middlewareName string) (
 		}
 		middleware = func(next http.Handler) (http.Handler, error) {
 			return govanity.New(ctx, next, *config.GoVanity, middlewareName)
+		}
+	}
+
+	// GatewayEdge — composable stateless Hanzo Gateway boundary (CORS, IAM JWT, single-charge rate limit).
+	if config.GatewayEdge != nil {
+		if middleware != nil {
+			return nil, badConf
+		}
+		middleware = func(next http.Handler) (http.Handler, error) {
+			return gateway.New(ctx, next, *config.GatewayEdge, middlewareName)
 		}
 	}
 

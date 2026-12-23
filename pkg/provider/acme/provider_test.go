@@ -132,7 +132,7 @@ func TestGetUncheckedCertificates(t *testing.T) {
 			desc:    "all domains already managed by ACME",
 			domains: []string{"ingress.wtf", "foo.ingress.test"},
 			resolvingDomains: map[string]struct{}{
-				"ingress.wtf":     {},
+				"ingress.wtf":      {},
 				"foo.ingress.test": {},
 			},
 			expectedDomains: []string{},
@@ -158,7 +158,7 @@ func TestGetUncheckedCertificates(t *testing.T) {
 			domains: []string{"ingress.wtf", "bar.ingress.test", "foo.ingress.test", "acme.wtf"},
 			resolvingDomains: map[string]struct{}{
 				"*.ingress.test": {},
-				"ingress.wtf":   {},
+				"ingress.wtf":    {},
 			},
 			expectedDomains: []string{"acme.wtf"},
 		},

@@ -6,9 +6,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"hanzo.ai/ingress/pkg/config/dynamic"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 // statusCounter records every WriteHeader the client-facing writer receives.

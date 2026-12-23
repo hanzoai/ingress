@@ -7,8 +7,8 @@ import (
 	"net"
 	"syscall"
 
-	"hanzo.ai/ingress/pkg/config/static"
 	"golang.org/x/sys/unix"
+	"hanzo.ai/ingress/pkg/config/static"
 )
 
 // newListenConfig creates a new net.ListenConfig for the given configuration of

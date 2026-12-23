@@ -12,6 +12,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/runtime"
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	"hanzo.ai/ingress/pkg/healthcheck"
 	"hanzo.ai/ingress/pkg/observability/logs"
 	"hanzo.ai/ingress/pkg/server/provider"
@@ -73,11 +74,12 @@ func (m *Manager) BuildTCP(rootCtx context.Context, serviceName string) (tcp.Han
 		uniqHealthCheckTargets := make(map[string]healthcheck.TCPHealthCheckTarget, len(conf.LoadBalancer.Servers))
 
 		for index, server := range shuffle(conf.LoadBalancer.Servers, m.rand) {
+			addr := ingressfabric.NormalizeTCPAddress(server.Address)
 			srvLogger := logger.With().
 				Int(logs.ServerIndex, index).
-				Str("serverAddress", server.Address).Logger()
+				Str("serverAddress", addr).Logger()
 
-			if _, _, err := net.SplitHostPort(server.Address); err != nil {
+			if _, _, err := net.SplitHostPort(addr); err != nil {
 				srvLogger.Error().Err(err).Msg("Failed to split host port")
 				continue
 			}
@@ -87,20 +89,20 @@ func (m *Manager) BuildTCP(rootCtx context.Context, serviceName string) (tcp.Han
 				return nil, err
 			}
 
-			handler, err := tcp.NewProxy(server.Address, dialer)
+			handler, err := tcp.NewProxy(addr, dialer)
 			if err != nil {
 				srvLogger.Error().Err(err).Msg("Failed to create server")
 				continue
 			}
 
 			handler.ForRoute(serviceQualifiedName)
-			loadBalancer.Add(server.Address, handler, nil)
+			loadBalancer.Add(addr, handler, nil)
 
 			// Servers are considered UP by default.
-			conf.UpdateServerStatus(server.Address, runtime.StatusUp)
+			conf.UpdateServerStatus(addr, runtime.StatusUp)
 
-			uniqHealthCheckTargets[server.Address] = healthcheck.TCPHealthCheckTarget{
-				Address: server.Address,
+			uniqHealthCheckTargets[addr] = healthcheck.TCPHealthCheckTarget{
+				Address: addr,
 				TLS:     server.TLS,
 				Dialer:  dialer,
 			}

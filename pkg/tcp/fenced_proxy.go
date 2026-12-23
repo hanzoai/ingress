@@ -4,10 +4,10 @@ import (
 	"errors"
 	"time"
 
+	"github.com/rs/zerolog/log"
 	"hanzo.ai/ha"
 	haingress "hanzo.ai/ha/ingress"
 	"hanzo.ai/ha/quasarha"
-	"github.com/rs/zerolog/log"
 )
 
 // FencedProxyOptions configures optional Quasar certificate, lease expiry, and

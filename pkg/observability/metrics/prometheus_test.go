@@ -7,12 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/ingress/pkg/config/dynamic"
-	otypes "hanzo.ai/ingress/pkg/observability/types"
-	th "hanzo.ai/ingress/pkg/testhelpers"
 	stdprometheus "github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	otypes "hanzo.ai/ingress/pkg/observability/types"
+	th "hanzo.ai/ingress/pkg/testhelpers"
 )
 
 func TestRegisterPromState(t *testing.T) {

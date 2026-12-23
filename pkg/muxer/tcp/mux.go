@@ -7,10 +7,10 @@ import (
 	"strings"
 
 	"github.com/rs/zerolog/log"
+	"github.com/vulcand/predicate"
 	"hanzo.ai/ingress/pkg/rules"
 	"hanzo.ai/ingress/pkg/tcp"
 	"hanzo.ai/ingress/pkg/types"
-	"github.com/vulcand/predicate"
 )
 
 // ConnData contains TCP connection metadata.

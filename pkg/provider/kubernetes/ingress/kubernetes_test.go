@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	ptypes "github.com/hanzoai/ingress-parser/types"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares/requestdecorator"
 	ingresshttp "hanzo.ai/ingress/pkg/muxer/http"

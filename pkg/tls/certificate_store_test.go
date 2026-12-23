@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/patrickmn/go-cache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"hanzo.ai/ingress/pkg/safe"
+	"hanzo.ai/ttl"
 )
 
 func TestGetBestCertificate(t *testing.T) {
@@ -68,7 +68,7 @@ func TestGetBestCertificate(t *testing.T) {
 
 			store := &CertificateStore{
 				DynamicCerts: safe.New(dynamicMap),
-				CertCache:    cache.New(1*time.Hour, 10*time.Minute),
+				CertCache:    ttl.New[string, *CertificateData](certCacheMaxEntries, 1*time.Hour),
 			}
 
 			var expected *tls.Certificate

@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
+	"github.com/hanzoai/yaegi/interp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/yaegi/interp"
 )
 
 // TestNewInterpreter_SyscallErrorCase - Tests the security gate logic

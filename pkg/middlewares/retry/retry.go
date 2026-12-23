@@ -13,16 +13,16 @@ import (
 	"net/http/httptrace"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
+	"go.opentelemetry.io/otel/attribute"
+	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
+	"go.opentelemetry.io/otel/trace"
+	"hanzo.ai/backoff"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/middlewares/observability"
 	"hanzo.ai/ingress/pkg/observability/tracing"
 	"hanzo.ai/ingress/pkg/server/service/loadbalancer/mirror"
 	"hanzo.ai/ingress/pkg/types"
-	"go.opentelemetry.io/otel/attribute"
-	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // Compile time validation that the response writer implements http interfaces correctly.
@@ -233,15 +233,31 @@ func (r *retry) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return fmt.Errorf("attempt %d failed", attempts-1)
 	}
 
-	backOff := backoff.WithContext(r.newBackOff(), req.Context())
-
-	notify := func(err error, d time.Duration) {
-		logger.Debug().Msgf("New attempt %d for request: %v", attempts, req.URL)
-
-		r.listener.Retried(req, attempts)
+	policy, hasBackoff := r.backoffPolicy()
+	var err error
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			if hasBackoff {
+				if sleepErr := policy.Sleep(req.Context(), attempt-1); sleepErr != nil {
+					err = sleepErr
+					break
+				}
+			} else if ctxErr := req.Context().Err(); ctxErr != nil {
+				err = ctxErr
+				break
+			}
+			logger.Debug().Msgf("New attempt %d for request: %v", attempts, req.URL)
+			r.listener.Retried(req, attempts)
+		}
+		err = operation()
+		if err == nil {
+			break
+		}
+		if req.Context().Err() != nil {
+			err = req.Context().Err()
+			break
+		}
 	}
-
-	err := backoff.RetryNotify(operation, backOff, notify)
 	if err != nil {
 		logger.Debug().Err(err).Msg("Final retry attempt failed")
 	}
@@ -251,22 +267,19 @@ func (r *retry) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	}
 }
 
-func (r *retry) newBackOff() backoff.BackOff {
+func (r *retry) backoffPolicy() (backoff.Policy, bool) {
 	if r.attempts < 2 || r.initialInterval <= 0 {
-		return &backoff.ZeroBackOff{}
+		return backoff.Policy{}, false
 	}
 
-	b := backoff.NewExponentialBackOff()
-	b.InitialInterval = r.initialInterval
-
-	// calculate the multiplier for the given number of attempts
-	// so that applying the multiplier for the given number of attempts will not exceed 2 times the initial interval
-	// it allows to control the progression along the attempts
-	b.Multiplier = math.Pow(2, 1/float64(r.attempts-1))
-
-	// according to docs, b.Reset() must be called before using
-	b.Reset()
-	return b
+	// Calculate the multiplier for the given number of attempts
+	// so that applying the multiplier does not exceed 2x the initial interval.
+	return backoff.Policy{
+		Initial: r.initialInterval,
+		Max:     r.initialInterval * 2,
+		Factor:  math.Pow(2, 1/float64(r.attempts-1)),
+		Jitter:  0.5,
+	}, true
 }
 
 func newResponseWriter(rw http.ResponseWriter, statusCodeRanges types.HTTPCodeRanges, remainAttempts bool, start time.Time, timeout time.Duration) *responseWriter {

@@ -32,8 +32,8 @@ import (
 	time "time"
 
 	versioned "hanzo.ai/ingress/pkg/provider/kubernetes/crd/generated/clientset/versioned"
-	internalinterfaces "hanzo.ai/ingress/pkg/provider/kubernetes/crd/generated/informers/externalversions/internalinterfaces"
 	hanzoai "hanzo.ai/ingress/pkg/provider/kubernetes/crd/generated/informers/externalversions/hanzoai"
+	internalinterfaces "hanzo.ai/ingress/pkg/provider/kubernetes/crd/generated/informers/externalversions/internalinterfaces"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"

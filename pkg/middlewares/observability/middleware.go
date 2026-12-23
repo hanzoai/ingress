@@ -6,10 +6,10 @@ import (
 
 	"github.com/containous/alice"
 	"github.com/rs/zerolog/log"
-	"hanzo.ai/ingress/pkg/observability/logs"
-	"hanzo.ai/ingress/pkg/observability/tracing"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"hanzo.ai/ingress/pkg/observability/logs"
+	"hanzo.ai/ingress/pkg/observability/tracing"
 )
 
 // Traceable embeds tracing information.

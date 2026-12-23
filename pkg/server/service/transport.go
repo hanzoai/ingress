@@ -20,6 +20,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
 	"github.com/spiffe/go-spiffe/v2/svid/x509svid"
 	"hanzo.ai/ingress/pkg/config/dynamic"
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	ingresstls "hanzo.ai/ingress/pkg/tls"
 	"hanzo.ai/ingress/pkg/types"
 )
@@ -79,7 +80,7 @@ func (t *TransportManager) Update(newConfigs map[string]*dynamic.ServersTranspor
 		t.roundTrippers[configName], err = t.createRoundTripper(newConfig, tlsConfig)
 		if err != nil {
 			log.Error().Err(err).Msgf("Could not configure HTTP Transport %s, fallback on default transport", configName)
-			t.roundTrippers[configName] = newZapEdgeRoundTripper(http.DefaultTransport)
+			t.roundTrippers[configName] = newZapEdgeRoundTripper(http.DefaultTransport, tlsConfig)
 		}
 	}
 
@@ -99,7 +100,7 @@ func (t *TransportManager) Update(newConfigs map[string]*dynamic.ServersTranspor
 		t.roundTrippers[newConfigName], err = t.createRoundTripper(newConfig, tlsConfig)
 		if err != nil {
 			log.Error().Err(err).Msgf("Could not configure HTTP Transport %s, fallback on default transport", newConfigName)
-			t.roundTrippers[newConfigName] = newZapEdgeRoundTripper(http.DefaultTransport)
+			t.roundTrippers[newConfigName] = newZapEdgeRoundTripper(http.DefaultTransport, tlsConfig)
 		}
 	}
 
@@ -213,6 +214,19 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 			}
 		}
 
+		var curvePreferences []tls.CurveID
+		if minVersion == 0 && maxVersion == 0 {
+			minVersion = tls.VersionTLS13
+			maxVersion = tls.VersionTLS13
+			curvePreferences = []tls.CurveID{tls.MLKEM1024}
+		} else if minVersion == 0 && maxVersion >= tls.VersionTLS13 {
+			minVersion = tls.VersionTLS13
+			maxVersion = tls.VersionTLS13
+			curvePreferences = []tls.CurveID{tls.MLKEM1024}
+		} else if minVersion >= tls.VersionTLS13 {
+			curvePreferences = []tls.CurveID{tls.MLKEM1024}
+		}
+
 		config = &tls.Config{
 			ServerName:         cfg.ServerName,
 			InsecureSkipVerify: cfg.InsecureSkipVerify,
@@ -221,6 +235,7 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 			CipherSuites:       cipherSuites,
 			MinVersion:         minVersion,
 			MaxVersion:         maxVersion,
+			CurvePreferences:   curvePreferences,
 		}
 
 		if cfg.PeerCertURI != "" {
@@ -228,6 +243,18 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 				return ingresstls.VerifyPeerCertificate(cfg.PeerCertURI, config, rawCerts)
 			}
 		}
+	} else if config == nil {
+		// Strict post-quantum TLS 1.3 is the unconditional out-of-the-box default
+		// for default/unconfigured HTTP backend transports.
+		config = &tls.Config{
+			MinVersion:       tls.VersionTLS13,
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+		}
+	} else {
+		config.MinVersion = tls.VersionTLS13
+		config.MaxVersion = tls.VersionTLS13
+		config.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
 	}
 
 	return config, nil
@@ -270,11 +297,11 @@ func (c connWithTimeouts) Write(b []byte) (n int, err error) {
 	return n, nil
 }
 
-func customDialContext(d *net.Dialer, cfg *dynamic.ForwardingTimeouts) func(ctx context.Context, network string, address string) (net.Conn, error) {
+func customDialContext(dialFn func(context.Context, string, string) (net.Conn, error), cfg *dynamic.ForwardingTimeouts) func(ctx context.Context, network string, address string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		conn, err := d.DialContext(ctx, network, address)
+		conn, err := dialFn(ctx, network, address)
 
-		if cfg.ReadTimeout <= 0 && cfg.WriteTimeout <= 0 {
+		if err != nil || (cfg.ReadTimeout <= 0 && cfg.WriteTimeout <= 0) {
 			return conn, err
 		}
 
@@ -305,9 +332,11 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 		dialer.Timeout = time.Duration(cfg.ForwardingTimeouts.DialTimeout)
 	}
 
+	dialCtx := ingressfabric.WrapDialContext(dialer.DialContext)
+
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dialer.DialContext,
+		DialContext:           dialCtx,
 		MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
@@ -320,7 +349,21 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 	if cfg.ForwardingTimeouts != nil {
 		transport.ResponseHeaderTimeout = time.Duration(cfg.ForwardingTimeouts.ResponseHeaderTimeout)
 		transport.IdleConnTimeout = time.Duration(cfg.ForwardingTimeouts.IdleConnTimeout)
-		transport.DialContext = customDialContext(dialer, cfg.ForwardingTimeouts)
+		transport.DialContext = customDialContext(dialCtx, cfg.ForwardingTimeouts)
+	}
+
+	// Ensure HTTPS backends always receive ALPN even when DialContext is set.
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	} else {
+		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+	}
+	if cfg.DisableHTTP2 {
+		if len(transport.TLSClientConfig.NextProtos) == 0 {
+			transport.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		}
+	} else {
+		transport.ForceAttemptHTTP2 = true
 	}
 
 	// Return directly HTTP/1.1 transport when HTTP/2 is disabled
@@ -330,7 +373,7 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 			new: func() http.RoundTripper {
 				return transport.Clone()
 			},
-		}), nil
+		}, tlsConfig), nil
 	}
 
 	rt, err := newSmartRoundTripper(transport, cfg.ForwardingTimeouts)
@@ -342,7 +385,7 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 		new: func() http.RoundTripper {
 			return rt.Clone()
 		},
-	}), nil
+	}, tlsConfig), nil
 }
 
 type stickyRoundTripper struct {
