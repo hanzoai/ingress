@@ -7,16 +7,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"math/big"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
-	hakine "hanzo.ai/ha/kine"
 	"hanzo.ai/ha/lease"
 )
 
@@ -29,7 +26,7 @@ func makeIngressPurePQPKI(t *testing.T) (srvTLS, cliTLS *tls.Config) {
 	now := time.Now().Add(-time.Minute)
 	caTmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "ingress-pq-test-ca"},
+		Subject:               pkix.Name{CommonName: "ingress-pq-zap-ca"},
 		NotBefore:             now,
 		NotAfter:              now.Add(time.Hour),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
@@ -44,9 +41,6 @@ func makeIngressPurePQPKI(t *testing.T) (srvTLS, cliTLS *tls.Config) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	roots := x509.NewCertPool()
-	roots.AddCert(caCert)
-
 	makeLeaf := func(cn string, serial int64) tls.Certificate {
 		k, err := mldsa.GenerateKey(mldsa.MLDSA65())
 		if err != nil {
@@ -68,7 +62,8 @@ func makeIngressPurePQPKI(t *testing.T) (srvTLS, cliTLS *tls.Config) {
 		}
 		return tls.Certificate{Certificate: [][]byte{der, caDER}, PrivateKey: k}
 	}
-
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
 	srvTLS = &tls.Config{
 		MinVersion:       tls.VersionTLS13,
 		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
@@ -79,51 +74,112 @@ func makeIngressPurePQPKI(t *testing.T) (srvTLS, cliTLS *tls.Config) {
 	cliTLS = &tls.Config{
 		MinVersion:       tls.VersionTLS13,
 		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
-		Certificates:     []tls.Certificate{makeLeaf("edge-ingress", 3)},
+		Certificates:     []tls.Certificate{makeLeaf("ingress", 3)},
 		RootCAs:          roots,
 		ServerName:       "hanzo-pq-zap.internal",
 	}
 	return srvTLS, cliTLS
 }
 
-func TestHanzodLeaseStorePurePQMTLSInProvider(t *testing.T) {
-	// PurePQ without TLS config MUST fail closed.
-	if _, err := newHanzodLeaseStore([]string{"https://127.0.0.1:9183"}, nil, "", true, true); !errors.Is(err, hakine.ErrPQConfigRequired) {
-		t.Fatalf("expected ErrPQConfigRequired, got %v", err)
+func encodeTestIngressLeaseResp(ok, exists bool, errCode uint8, modRev int64, val []byte, errMsg string) []byte {
+	out := make([]byte, 1+1+1+8+4+len(val)+2+len(errMsg))
+	if ok {
+		out[0] = 1
+	}
+	if exists {
+		out[1] = 1
+	}
+	out[2] = errCode
+	binary.LittleEndian.PutUint64(out[3:11], uint64(modRev))
+	binary.LittleEndian.PutUint32(out[11:15], uint32(len(val)))
+	copy(out[15:15+len(val)], val)
+	pos := 15 + len(val)
+	binary.LittleEndian.PutUint16(out[pos:pos+2], uint16(len(errMsg)))
+	copy(out[pos+2:], errMsg)
+	return out
+}
+
+func TestHanzodLeaseStorePurePQZAP(t *testing.T) {
+	if _, err := newHanzodLeaseStore([]string{"zap+pq://127.0.0.1:9182"}, nil, "", true, true); err == nil {
+		t.Fatal("expected fail-closed error when TLS config is nil")
+	}
+	if got := normalizeZAPLeaseEndpoint("https://10.0.0.19:9183/v1/ha"); got != "10.0.0.19:9182" {
+		t.Fatalf("normalizeZAPLeaseEndpoint mismatch: got %q", got)
+	}
+	if got := normalizeZAPLeaseEndpoint("zap+pq://10.0.0.57:9182"); got != "10.0.0.57:9182" {
+		t.Fatalf("normalizeZAPLeaseEndpoint mismatch: got %q", got)
 	}
 
 	srvTLS, cliTLS := makeIngressPurePQPKI(t)
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/ha/leases", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"exists":  true,
-			"mod_rev": 42,
-			"key":     "/hanzo/ha/pg/writer",
-			"value": lease.WriterLease{
-				Key:       "/hanzo/ha/pg/writer",
-				Node:      "dgx",
-				Addr:      "sql-2.sql-headless.hanzo.svc:5432",
-				Epoch:     188,
-				ExpiresAt: time.Now().Add(30 * time.Second).UTC(),
-				UpdatedAt: time.Now().UTC(),
-			},
-		})
-	})
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", srvTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
 
-	srv := httptest.NewUnstartedServer(mux)
-	srv.TLS = srvTLS
-	srv.StartTLS()
-	defer srv.Close()
+	want := lease.WriterLease{
+		Key:       "/hanzo/ha/git/writer",
+		Node:      "evo",
+		Addr:      "10.42.1.93:3030",
+		Epoch:     176,
+		TTLSec:    30,
+		ExpiresAt: time.Now().UTC().Add(30 * time.Second),
+		UpdatedAt: time.Now().UTC(),
+	}
+	wantBytes, _ := json.Marshal(want)
 
-	store, err := newHanzodLeaseStore([]string{"https://127.0.0.1:1", srv.URL}, cliTLS, "", true, true)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				hs, err := readLEFrame(conn)
+				if err != nil {
+					return
+				}
+				if _, ok := decodeZAPNodeIDHandshake(hs); !ok {
+					return
+				}
+				_ = writeLEFrame(conn, encodeZAPNodeIDHandshake("mock-hanzod"))
+				raw, err := readLEFrame(conn)
+				if err != nil {
+					return
+				}
+				corrID, flag, inner, ok := unwrapZAPCorrelated(raw)
+				if !ok || flag != zapReqFlagReq {
+					return
+				}
+				op, pay, ok := decodeZAPRaw(inner)
+				if !ok || op != zapOpLeaseGet {
+					return
+				}
+				klen := int(binary.LittleEndian.Uint16(pay[0:2]))
+				key := string(pay[2 : 2+klen])
+				var rpay []byte
+				if key == want.Key {
+					rpay = encodeTestIngressLeaseResp(true, true, zapLeaseErrOK, 42, wantBytes, "")
+				} else {
+					rpay = encodeTestIngressLeaseResp(true, false, zapLeaseErrOK, 0, nil, "")
+				}
+				_ = writeLEFrame(conn, wrapZAPCorrelated(corrID, zapReqFlagResp, encodeZAPRaw(zapOpLeaseGetResp, rpay)))
+			}(c)
+		}
+	}()
+
+	store, err := newHanzodLeaseStore([]string{"zap+pq://127.0.0.1:1", "zap+pq://" + ln.Addr().String()}, cliTLS, "", true, true)
 	if err != nil {
 		t.Fatalf("newHanzodLeaseStore: %v", err)
 	}
-	rec, err := store.Get(context.Background(), "/hanzo/ha/pg/writer")
-	if err != nil {
-		t.Fatalf("Get: %v", err)
+
+	rec, err := store.Get(context.Background(), want.Key)
+	if err != nil || !rec.Exists || rec.ModRev != 42 || rec.Lease.Addr != want.Addr || rec.Lease.Epoch != want.Epoch {
+		t.Fatalf("Get failed: rec=%+v err=%v", rec, err)
 	}
-	if !rec.Exists || rec.ModRev != 42 || rec.Lease.Addr != "sql-2.sql-headless.hanzo.svc:5432" {
-		t.Fatalf("unexpected record: %+v", rec)
+	absent, err := store.Get(context.Background(), "/hanzo/ha/missing")
+	if err != nil || absent.Exists {
+		t.Fatalf("expected absent record: absent=%+v err=%v", absent, err)
 	}
 }
