@@ -24,6 +24,14 @@ func (t *h2cTransportWrapper) RoundTrip(req *http.Request) (*http.Response, erro
 
 func newSmartRoundTripper(transport *http.Transport, forwardingTimeouts *dynamic.ForwardingTimeouts) (*smartRoundTripper, error) {
 	transportHTTP1 := transport.Clone()
+	if transportHTTP1.TLSClientConfig == nil {
+		transportHTTP1.TLSClientConfig = &tls.Config{}
+	} else {
+		transportHTTP1.TLSClientConfig = transportHTTP1.TLSClientConfig.Clone()
+	}
+	if len(transportHTTP1.TLSClientConfig.NextProtos) == 0 {
+		transportHTTP1.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	}
 
 	transportHTTP2, err := http2.ConfigureTransports(transport)
 	if err != nil {
