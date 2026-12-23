@@ -353,6 +353,9 @@ type Provider struct {
 	PollInterval    ptypes.Duration  `description:"Reconciliation interval for Quasar HA leases and pools." json:"pollInterval,omitempty" toml:"pollInterval,omitempty" yaml:"pollInterval,omitempty" export:"true"`
 	KineEndpoints   []string         `description:"Hanzo Kine / etcd v3 endpoints for read-only writer lease observation." json:"kineEndpoints,omitempty" toml:"kineEndpoints,omitempty" yaml:"kineEndpoints,omitempty" export:"true"`
 	KineTLS         *types.ClientTLS `description:"Optional TLS configuration for Kine / etcd v3 endpoints (always pinned to PQ TLS 1.3)." json:"kineTLS,omitempty" toml:"kineTLS,omitempty" yaml:"kineTLS,omitempty" export:"true"`
+	LeaseEndpoints  []string         `description:"Hanzo hanzod Pure-PQ mTLS /v1/ha/leases HTTPS endpoints (port 9183) for read-only writer lease observation without :2379 access." json:"leaseEndpoints,omitempty" toml:"leaseEndpoints,omitempty" yaml:"leaseEndpoints,omitempty" export:"true"`
+	LeaseTLS        *types.ClientTLS `description:"TLS configuration for LeaseEndpoints (falls back to KineTLS; always pinned to PQ/Pure-PQ TLS 1.3)." json:"leaseTLS,omitempty" toml:"leaseTLS,omitempty" yaml:"leaseTLS,omitempty" export:"true"`
+	LeaseTokenFile  string           `description:"Optional bearer token file for LeaseEndpoints." json:"leaseTokenFile,omitempty" toml:"leaseTokenFile,omitempty" yaml:"leaseTokenFile,omitempty" export:"true"`
 	RequirePQ       bool             `description:"Fail closed if KineEndpoints or etcd probes lack PQ TLS 1.3 (MLKEM1024 / X25519MLKEM768) configuration." json:"requirePQ,omitempty" toml:"requirePQ,omitempty" yaml:"requirePQ,omitempty" export:"true"`
 	PurePQ          bool             `description:"Fail closed and enforce 100% Pure Post-Quantum TLS 1.3 (MLKEM1024 + FIPS 204 ML-DSA certificates only) for KineEndpoints, etcd probes, and PQ backends." json:"purePQ,omitempty" toml:"purePQ,omitempty" yaml:"purePQ,omitempty" export:"true"`
 	LocalNodeID     string           `description:"Local node identifier for local-first healthy pool affinity." json:"localNodeID,omitempty" toml:"localNodeID,omitempty" yaml:"localNodeID,omitempty" export:"true"`
@@ -821,19 +824,43 @@ func (p *Provider) Init() error {
 	}
 	p.kineTLS = kineTLS
 
-	// Build read-only Kine store if KineEndpoints are provided and no store was injected.
-	// When RequirePQ=true or PurePQ=true without a TLS config (and no injected store), fail closed.
+	// Build read-only lease store: prefer dedicated Pure-PQ mTLS LeaseEndpoints (:9183)
+	// over legacy KineEndpoints (:2379). When RequirePQ=true or PurePQ=true without a
+	// TLS config (and no injected store), fail closed.
 	if p.store == nil {
-		if requirePQ && kineTLS == nil {
-			return fmt.Errorf("quasarha: %w", hakine.ErrPQConfigRequired)
-		}
-		if len(p.KineEndpoints) > 0 {
-			p.store = hakine.NewStore(hakine.Config{
-				Endpoints: p.KineEndpoints,
-				TLSConfig: kineTLS,
-				RequirePQ: requirePQ,
-				PurePQ:    p.PurePQ,
-			})
+		if len(p.LeaseEndpoints) > 0 {
+			leaseTLS := kineTLS
+			if p.LeaseTLS != nil {
+				base, err := p.LeaseTLS.CreateTLSConfig(context.Background())
+				if err != nil {
+					return fmt.Errorf("quasarha: lease tls config: %w", err)
+				}
+				if p.PurePQ {
+					if err := validatePurePQTLSConfigCerts(base); err != nil {
+						return fmt.Errorf("quasarha: lease pure-PQ tls config: %w", err)
+					}
+					leaseTLS = hakine.PurePQTLSConfig(zaptransport.PurePQTLSConfig(base))
+				} else {
+					leaseTLS = zaptransport.PQTLSConfig(base)
+				}
+			}
+			store, err := newHanzodLeaseStore(p.LeaseEndpoints, leaseTLS, p.LeaseTokenFile, requirePQ, p.PurePQ)
+			if err != nil {
+				return fmt.Errorf("quasarha: %w", err)
+			}
+			p.store = store
+		} else {
+			if requirePQ && kineTLS == nil {
+				return fmt.Errorf("quasarha: %w", hakine.ErrPQConfigRequired)
+			}
+			if len(p.KineEndpoints) > 0 {
+				p.store = hakine.NewStore(hakine.Config{
+					Endpoints: p.KineEndpoints,
+					TLSConfig: kineTLS,
+					RequirePQ: requirePQ,
+					PurePQ:    p.PurePQ,
+				})
+			}
 		}
 	}
 
