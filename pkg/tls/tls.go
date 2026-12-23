@@ -59,7 +59,8 @@ type Options struct {
 func (o *Options) SetDefaults() {
 	// ensure http2 enabled
 	o.ALPNProtocols = DefaultTLSOptions.ALPNProtocols
-	o.CipherSuites = DefaultTLSOptions.CipherSuites
+	o.MinVersion = DefaultTLSOptions.MinVersion
+	o.MaxVersion = DefaultTLSOptions.MaxVersion
 	o.CurvePreferences = DefaultTLSOptions.CurvePreferences
 }
 

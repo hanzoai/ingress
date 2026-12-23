@@ -72,7 +72,9 @@ func Do(staticConfiguration static.Configuration) (*http.Response, error) {
 	if pingEntryPoint.HTTP.TLS != nil {
 		protocol = "https"
 		tlsCfg := &tls.Config{
-			MinVersion: tls.VersionTLS13,
+			MinVersion:       tls.VersionTLS13,
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
 		}
 		if caFile := strings.TrimSpace(os.Getenv("INGRESS_PING_CA_FILE")); caFile != "" {
 			pemBytes, err := os.ReadFile(caFile)

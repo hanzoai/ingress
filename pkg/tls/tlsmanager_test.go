@@ -127,6 +127,7 @@ func TestManager_Get(t *testing.T) {
 	}}
 
 	tlsConfigs := map[string]Options{
+		"tls13":   {MinVersion: "VersionTLS13"},
 		"foo":     {MinVersion: "VersionTLS12"},
 		"bar":     {MinVersion: "VersionTLS11"},
 		"invalid": {CurvePreferences: []string{"42"}},
@@ -139,14 +140,19 @@ func TestManager_Get(t *testing.T) {
 		expectedError      bool
 	}{
 		{
-			desc:               "Get a tls config from a valid name",
-			tlsOptionsName:     "foo",
-			expectedMinVersion: uint16(tls.VersionTLS12),
+			desc:               "Get a strict TLS 1.3 config from a valid name",
+			tlsOptionsName:     "tls13",
+			expectedMinVersion: uint16(tls.VersionTLS13),
 		},
 		{
-			desc:               "Get another tls config from a valid name",
-			tlsOptionsName:     "bar",
-			expectedMinVersion: uint16(tls.VersionTLS11),
+			desc:           "Reject legacy TLS 1.2 minVersion config",
+			tlsOptionsName: "foo",
+			expectedError:  true,
+		},
+		{
+			desc:           "Reject legacy TLS 1.1 minVersion config",
+			tlsOptionsName: "bar",
+			expectedError:  true,
 		},
 		{
 			desc:           "Get a tls config from an invalid name",
@@ -436,6 +442,7 @@ func TestManager_Get_DefaultValues(t *testing.T) {
 
 	config, _ := tlsManager.Get("default", "default")
 	assert.Equal(t, uint16(tls.VersionTLS13), config.MinVersion)
+	assert.Equal(t, uint16(tls.VersionTLS13), config.MaxVersion)
 	assert.Equal(t, []string{"h2", "http/1.1", "acme-tls/1"}, config.NextProtos)
 	assert.False(t, config.SessionTicketsDisabled)
 	assert.Equal(t, []tls.CurveID{
@@ -443,21 +450,7 @@ func TestManager_Get_DefaultValues(t *testing.T) {
 		tls.X25519MLKEM768,
 	}, config.CurvePreferences)
 	assert.NotContains(t, config.CurvePreferences, tls.CurveP256)
-	assert.Equal(t, []uint16{
-		tls.TLS_AES_128_GCM_SHA256,
-		tls.TLS_AES_256_GCM_SHA384,
-		tls.TLS_CHACHA20_POLY1305_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
-		tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
-		tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-	}, config.CipherSuites)
+	assert.Empty(t, config.CipherSuites)
 }
 
 func TestDefaultAndPQCurvePreferences(t *testing.T) {
@@ -540,4 +533,16 @@ func TestDefaultAndPQCurvePreferences(t *testing.T) {
 	}
 	_, err = p256Client.Get(srv.URL)
 	require.Error(t, err, "default ingress TLS config must reject P-256-only clients")
+
+	tls12Client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true,
+				MinVersion:         tls.VersionTLS12,
+				MaxVersion:         tls.VersionTLS12,
+			},
+		},
+	}
+	_, err = tls12Client.Get(srv.URL)
+	require.Error(t, err, "default ingress TLS config must reject TLS 1.2-only clients")
 }

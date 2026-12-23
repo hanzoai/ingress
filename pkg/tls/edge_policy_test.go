@@ -39,7 +39,7 @@ func TestEdgeTLSOptions(t *testing.T) {
 			t.Fatalf("accepted %q", alias)
 		}
 	}
-	for _, opt := range []Options{{}, {CurvePreferences: []string{}}, DefaultTLSOptions, StrictPQTLSOptions, {MinVersion: "VersionTLS11"}} {
+	for _, opt := range []Options{{}, {CurvePreferences: []string{}}, DefaultTLSOptions, StrictPQTLSOptions} {
 		cfg, err := buildTLSConfig(opt)
 		if err != nil {
 			t.Fatal(err)
@@ -55,7 +55,7 @@ func TestEdgeTLSOptions(t *testing.T) {
 			t.Fatalf("unexpected strict defaults: %#x %v", cfg.MinVersion, cfg.CurvePreferences)
 		}
 	}
-	for _, config := range []Options{{MaxVersion: "VersionTLS12"}, {ClientAuth: ClientAuth{ClientAuthType: RequireAnyClientCert}}} {
+	for _, config := range []Options{{MinVersion: "VersionTLS11"}, {MinVersion: "VersionTLS12"}, {MaxVersion: "VersionTLS12"}, {ClientAuth: ClientAuth{ClientAuthType: RequireAnyClientCert}}} {
 		cfg, err := buildTLSConfig(config)
 		if err != nil {
 			// Already rejected fail-closed at buildTLSConfig time (e.g. non-PQ curve).

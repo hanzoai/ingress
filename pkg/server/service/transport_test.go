@@ -231,6 +231,7 @@ func TestValidTLSVersions(t *testing.T) {
 	cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
 	require.NoError(t, err)
 
+	// Negative regression: a TLS 1.2-only backend must be rejected even if legacy versions are requested.
 	srv.TLS = &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MaxVersion:   tls.VersionTLS12,
@@ -240,28 +241,26 @@ func TestValidTLSVersions(t *testing.T) {
 		},
 	}
 	srv.StartTLS()
+	defer srv.Close()
 
 	transportManager := NewTransportManager(nil)
 
 	dynamicConf := map[string]*dynamic.ServersTransport{
 		"test": {
-			ServerName:   "example.com",
-			RootCAs:      []types.FileOrContent{types.FileOrContent(LocalhostCert)},
-			MaxVersion:   "VersionTLS12",
-			MinVersion:   "VersionTLS11",
-			CipherSuites: []string{"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
+			ServerName: "example.com",
+			RootCAs:    []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+			MaxVersion: "VersionTLS12",
+			MinVersion: "VersionTLS11",
 		},
 	}
 
 	transportManager.Update(dynamicConf)
-	require.NoError(t, err)
 	tr, err := transportManager.GetRoundTripper("test")
 	require.NoError(t, err)
 	client := http.Client{Transport: tr}
-	resp, err := client.Get(srv.URL)
-	require.NoError(t, err)
-
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	_, err = client.Get(srv.URL)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "protocol version not supported")
 }
 
 func TestInvalidMaxTLSVersions(t *testing.T) {
@@ -375,116 +374,91 @@ func TestInvalidMinTLSVersions(t *testing.T) {
 }
 
 func TestInvalidCipherSuites(t *testing.T) {
-	// Init log buffer to capture zerolog output
-	var logBuffer bytes.Buffer
-	// Capture zerolog output
-	log.Logger = log.Output(&logBuffer)
-	// Restore original logger after test
-	defer func() {
-		log.Logger = log.Output(os.Stderr)
-	}()
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		rw.WriteHeader(http.StatusOK)
+	}))
 
-	// Define a function to run the test logic and gather logs
-	logtest := func() {
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-			rw.WriteHeader(http.StatusOK)
-		}))
+	cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
+	require.NoError(t, err)
 
-		cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
-		require.NoError(t, err)
+	srv.TLS = &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+	}
+	srv.StartTLS()
+	defer srv.Close()
 
-		srv.TLS = &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MaxVersion:   tls.VersionTLS12,
-			CipherSuites: []uint16{
-				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			},
-		}
-		srv.StartTLS()
+	transportManager := NewTransportManager(nil)
 
-		transportManager := NewTransportManager(nil)
-
-		dynamicConf := map[string]*dynamic.ServersTransport{
-			"test": {
-				ServerName:   "example.com",
-				RootCAs:      []types.FileOrContent{types.FileOrContent(LocalhostCert)},
-				MaxVersion:   "VersionTLS12",
-				CipherSuites: []string{"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA385", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
-			},
-		}
-
-		transportManager.Update(dynamicConf)
-		tr, err := transportManager.GetRoundTripper("test")
-		require.NoError(t, err)
-		client := http.Client{Transport: tr}
-		resp, err := client.Get(srv.URL)
-		require.NoError(t, err)
-		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	dynamicConf := map[string]*dynamic.ServersTransport{
+		"test": {
+			ServerName:   "example.com",
+			RootCAs:      []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+			CipherSuites: []string{"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA385", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
+		},
 	}
 
-	// Run the test
-	logtest()
-	// Set logs in variable as string
-	logged := logBuffer.String()
-	// Check logs content expected error message
-	assert.Contains(t, logged, "Invalid cipher: TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA385, falling back to default CipherSuite.")
+	transportManager.Update(dynamicConf)
+	tr, err := transportManager.GetRoundTripper("test")
+	require.NoError(t, err)
+	client := http.Client{Transport: tr}
+	resp, err := client.Get(srv.URL)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NotNil(t, resp.TLS)
+	assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
 }
 
 func TestMinMaxCipherSuites(t *testing.T) {
-	// Init log buffer to capture zerolog output
 	var logBuffer bytes.Buffer
-	// Capture zerolog output
 	log.Logger = log.Output(&logBuffer)
-	// Restore original logger after test
 	defer func() {
 		log.Logger = log.Output(os.Stderr)
 	}()
 
-	// Define a function to run the test logic and gather logs
-	logtest := func() {
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-			rw.WriteHeader(http.StatusOK)
-		}))
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		rw.WriteHeader(http.StatusOK)
+	}))
 
-		cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
-		require.NoError(t, err)
+	cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
+	require.NoError(t, err)
 
-		srv.TLS = &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS12,
-			CipherSuites: []uint16{
-				tls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
-			},
-		}
-		srv.StartTLS()
+	srv.TLS = &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+	}
+	srv.StartTLS()
+	defer srv.Close()
 
-		transportManager := NewTransportManager(nil)
+	transportManager := NewTransportManager(nil)
 
-		dynamicConf := map[string]*dynamic.ServersTransport{
-			"test": {
-				ServerName:   "example.com",
-				RootCAs:      []types.FileOrContent{types.FileOrContent(LocalhostCert)},
-				MinVersion:   "VersionTLS12",
-				MaxVersion:   "VersionTLS10",
-				CipherSuites: []string{"TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA"},
-			},
-		}
-
-		transportManager.Update(dynamicConf)
-		tr, err := transportManager.GetRoundTripper("test")
-		require.NoError(t, err)
-		client := http.Client{Transport: tr}
-		resp, err := client.Get(srv.URL)
-		require.NoError(t, err)
-		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	dynamicConf := map[string]*dynamic.ServersTransport{
+		"test": {
+			ServerName:   "example.com",
+			RootCAs:      []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+			MinVersion:   "VersionTLS12",
+			MaxVersion:   "VersionTLS10",
+			CipherSuites: []string{"TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA"},
+		},
 	}
 
-	// Run the test
-	logtest()
-	// Set logs in variable as string
+	transportManager.Update(dynamicConf)
+	tr, err := transportManager.GetRoundTripper("test")
+	require.NoError(t, err)
+	client := http.Client{Transport: tr}
+	resp, err := client.Get(srv.URL)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	require.NotNil(t, resp.TLS)
+	assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
+
 	logged := logBuffer.String()
-	// Check logs content expected error message
-	assert.Contains(t, logged, "CipherSuite MinVersion, VersionTLS12, above or equal to the MaxVersion, VersionTLS10. Falling back to default MaxVersion and MinVersion")
+	assert.Contains(t, logged, "Invalid TLS minimum version: VersionTLS12")
+	assert.Contains(t, logged, "Invalid TLS maximum version: VersionTLS10")
 }
 
 func TestEmptyCipherSuites(t *testing.T) {

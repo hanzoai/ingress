@@ -24,12 +24,12 @@ type TLSOption struct {
 // TLSOptionSpec defines the desired state of a TLSOption.
 type TLSOptionSpec struct {
 	// MinVersion defines the minimum TLS version that Ingress will accept.
-	// Possible values: VersionTLS10, VersionTLS11, VersionTLS12, VersionTLS13.
-	// Default: VersionTLS10.
+	// Possible values: VersionTLS13.
+	// Default: VersionTLS13.
 	MinVersion string `json:"minVersion,omitempty"`
 	// MaxVersion defines the maximum TLS version that Ingress will accept.
-	// Possible values: VersionTLS10, VersionTLS11, VersionTLS12, VersionTLS13.
-	// Default: None.
+	// Possible values: VersionTLS13.
+	// Default: VersionTLS13.
 	MaxVersion string `json:"maxVersion,omitempty"`
 	// CipherSuites defines the list of supported cipher suites for TLS versions up to TLS 1.2.
 	// More info: https://hanzo.ai/docs/ingress/v3.6/reference/routing-configuration/http/tls/tls-certificates/#certificates-stores#cipher-suites

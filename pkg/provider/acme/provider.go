@@ -421,8 +421,11 @@ func (p *Provider) createClientTLSConfig() (*tls.Config, error) {
 		}
 
 		return &tls.Config{
-			ServerName: p.CAServerName,
-			RootCAs:    certPool,
+			ServerName:       p.CAServerName,
+			RootCAs:          certPool,
+			MinVersion:       tls.VersionTLS13,
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
 		}, nil
 	}
 
@@ -445,8 +448,11 @@ func (p *Provider) createClientTLSConfig() (*tls.Config, error) {
 	}
 
 	return &tls.Config{
-		ServerName: serverName,
-		RootCAs:    certPool,
+		ServerName:       serverName,
+		RootCAs:          certPool,
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
 	}, nil
 }
 
