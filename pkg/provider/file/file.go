@@ -16,8 +16,8 @@ import (
 
 	"github.com/Masterminds/sprig/v3"
 	"github.com/fsnotify/fsnotify"
-	"github.com/rs/zerolog/log"
 	"github.com/hanzoai/ingress-parser/file"
+	"github.com/rs/zerolog/log"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/observability/logs"
 	"hanzo.ai/ingress/pkg/provider"
@@ -67,11 +67,18 @@ func (p *Provider) Provide(configurationChan chan<- dynamic.Message, pool *safe.
 			}
 
 			for _, entry := range fileList {
-				if entry.IsDir() {
-					// ignore sub-dir
+				item := path.Join(p.Directory, entry.Name())
+				if !entry.IsDir() {
+					watchItems = append(watchItems, item)
 					continue
 				}
-				watchItems = append(watchItems, path.Join(p.Directory, entry.Name()))
+				// Routes load from sub-directories too. A mounted ConfigMap changes by
+				// swapping a link inside its directory, so watching the directory sees it.
+				dirs, err := directories(item)
+				if err != nil {
+					return fmt.Errorf("unable to read directory %s: %w", item, err)
+				}
+				watchItems = append(watchItems, dirs...)
 			}
 		case len(p.Filename) > 0:
 			watchItems = append(watchItems, filepath.Dir(p.Filename), p.Filename)
@@ -156,6 +163,26 @@ func (p *Provider) DecodeConfiguration(filename string) (*dynamic.Configuration,
 	}
 
 	return p.decodeConfiguration(filename, content)
+}
+
+// directories lists root and every directory under it, without following links.
+// The dated directories a ConfigMap mount keeps its versions in are left out:
+// they are replaced on every change, and the link to them is what moves.
+func directories(root string) ([]string, error) {
+	var dirs []string
+	err := filepath.WalkDir(root, func(name string, entry os.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case !entry.IsDir():
+			return nil
+		case strings.HasPrefix(entry.Name(), ".."):
+			return filepath.SkipDir
+		}
+		dirs = append(dirs, name)
+		return nil
+	})
+	return dirs, err
 }
 
 func (p *Provider) addWatcher(pool *safe.Pool, items []string, configurationChan chan<- dynamic.Message, callback func(chan<- dynamic.Message) error) error {
@@ -398,6 +425,12 @@ func (p *Provider) collectFileConfigs(ctx context.Context, directory, prefix str
 		}
 
 		if item.IsDir() {
+			// A ConfigMap mount keeps each version in a "..<date>" directory and links
+			// the files to the current one. Reading both would load the file twice,
+			// and during a change the old version would win.
+			if strings.HasPrefix(item.Name(), "..") {
+				continue
+			}
 			sub, err := p.collectFileConfigs(ctx, itemPath, filename)
 			if err != nil {
 				return nil, fmt.Errorf("loading content configuration from subdirectory %s: %w", item, err)

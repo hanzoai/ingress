@@ -19,9 +19,9 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/mitchellh/hashstructure"
 	"github.com/rs/zerolog/log"
-	ptypes "github.com/hanzoai/ingress-parser/types"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/job"
 	"hanzo.ai/ingress/pkg/observability/logs"
@@ -40,7 +40,7 @@ import (
 
 const (
 	annotationKubernetesIngressClass = "kubernetes.io/ingress.class"
-	defaultIngressClass       = "ingress"
+	defaultIngressClass              = "ingress"
 )
 
 const (
@@ -332,6 +332,7 @@ func (p *Provider) loadConfigurationFromCRD(ctx context.Context, client Client) 
 			StaticFiles:       middleware.Spec.StaticFiles,
 			GeoBlock:          middleware.Spec.GeoBlock,
 			GoVanity:          middleware.Spec.GoVanity,
+			GatewayEdge:       middleware.Spec.GatewayEdge,
 			WAF:               middleware.Spec.WAF,
 			Plugin:            plugin,
 		}

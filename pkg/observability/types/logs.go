@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"strings"
 
-	luxlog "lux.network/log"
 	"context"
 	"github.com/hanzoai/ingress-parser/types"
 	otelsdk "go.opentelemetry.io/otel/sdk/log"
+	luxlog "lux.network/log"
 )
 
 const (
@@ -190,5 +190,3 @@ func (o *OTelLog) NewLoggerProvider(_ context.Context) (*otelsdk.LoggerProvider,
 		otelsdk.WithProcessor(otelsdk.NewBatchProcessor(exporter)),
 	), nil
 }
-
-

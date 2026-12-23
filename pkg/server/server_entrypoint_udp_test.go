@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	ptypes "github.com/hanzoai/ingress-parser/types"
+	"github.com/stretchr/testify/require"
 	"hanzo.ai/ingress/pkg/config/static"
 	"hanzo.ai/ingress/pkg/udp"
 )

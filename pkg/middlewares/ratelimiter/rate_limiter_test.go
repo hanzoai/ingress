@@ -12,16 +12,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mailgun/ttlmap"
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/hanzokv/go/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	ptypes "github.com/hanzoai/ingress-parser/types"
-	"hanzo.ai/ingress/pkg/config/dynamic"
-	"hanzo.ai/ingress/pkg/testhelpers"
 	"github.com/vulcand/oxy/v2/utils"
+	"hanzo.ai/ttl"
 	lua "github.com/yuin/gopher-lua"
 	"golang.org/x/time/rate"
+	"hanzo.ai/ingress/pkg/config/dynamic"
+	"hanzo.ai/ingress/pkg/testhelpers"
 )
 
 const delta float64 = 1e-10
@@ -552,15 +552,18 @@ func TestKVRateLimit(t *testing.T) {
 }
 
 type mockKVClient struct {
-	ttl  int
-	keys *ttlmap.TtlMap
+	ttl  time.Duration
+	keys *ttl.Cache[string, []string]
 }
 
-func newMockKVClient(ttl int) KVClient {
-	buckets, _ := ttlmap.NewConcurrent(65536)
+func newMockKVClient(ttlSec int) KVClient {
+	d := time.Duration(ttlSec) * time.Second
+	if d <= 0 {
+		d = time.Second
+	}
 	return &mockKVClient{
-		ttl:  ttl,
-		keys: buckets,
+		ttl:  d,
+		keys: ttl.New[string, []string](65536, d),
 	}
 }
 
@@ -590,24 +593,18 @@ func (m *mockKVClient) EvalSha(ctx context.Context, _ string, keys []string, arg
 				keyTokens := state.Get(5).String()
 				tokens := state.Get(6).String()
 				table := []string{keyLast, last, keyTokens, tokens}
-				_ = m.keys.Set(key, table, m.ttl)
+				m.keys.SetWithTTL(key, table, m.ttl)
 			case "hgetall":
 				key := state.Get(2).String()
-				value, ok := m.keys.Get(key)
+				v, ok := m.keys.Get(key)
 				table := state.NewTable()
 				if !ok {
 					state.Push(table)
 				} else {
-					switch v := value.(type) {
-					case []string:
-						if len(v) != 4 {
-							break
-						}
+					if len(v) == 4 {
 						for i := range v {
 							table.Append(lua.LString(v[i]))
 						}
-					default:
-						fmt.Printf("Unknown type: %T\n", v)
 					}
 					state.Push(table)
 				}

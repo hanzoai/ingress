@@ -9,9 +9,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/vulcand/oxy/v2/forward"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
-	"github.com/vulcand/oxy/v2/forward"
 )
 
 // Header is a middleware that helps setup a few basic security features.

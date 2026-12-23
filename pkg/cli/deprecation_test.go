@@ -3,11 +3,11 @@ package cli
 import (
 	"testing"
 
+	"github.com/hanzoai/ingress-parser/cli"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/hanzoai/ingress-parser/cli"
 	"hanzo.ai/ingress/cmd"
 )
 

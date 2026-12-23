@@ -9,9 +9,9 @@ import (
 	"time"
 
 	legolog "github.com/go-acme/lego/v4/log"
+	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	ptypes "github.com/hanzoai/ingress-parser/types"
 	"hanzo.ai/ingress/pkg/observability/logs"
 	otypes "hanzo.ai/ingress/pkg/observability/types"
 	"hanzo.ai/ingress/pkg/ping"

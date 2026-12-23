@@ -16,11 +16,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"golang.org/x/net/http2"
 	"hanzo.ai/ingress/integration/try"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	ingresstls "hanzo.ai/ingress/pkg/tls"
 	"hanzo.ai/ingress/pkg/types"
-	"golang.org/x/net/http2"
 )
 
 // HTTPSSuite tests suite.

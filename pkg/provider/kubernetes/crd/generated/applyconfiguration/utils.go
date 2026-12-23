@@ -27,8 +27,8 @@ THE SOFTWARE.
 package applyconfiguration
 
 import (
-	internal "hanzo.ai/ingress/pkg/provider/kubernetes/crd/generated/applyconfiguration/internal"
 	hanzoaiv1alpha1 "hanzo.ai/ingress/pkg/provider/kubernetes/crd/generated/applyconfiguration/hanzoai/v1alpha1"
+	internal "hanzo.ai/ingress/pkg/provider/kubernetes/crd/generated/applyconfiguration/internal"
 	v1alpha1 "hanzo.ai/ingress/pkg/provider/kubernetes/crd/hanzoai/v1alpha1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"

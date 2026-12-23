@@ -22,8 +22,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
-	"hanzo.ai/ingress/integration/try"
 	"golang.org/x/crypto/ocsp"
+	"hanzo.ai/ingress/integration/try"
 )
 
 // SimpleSuite tests suite.

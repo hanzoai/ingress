@@ -11,11 +11,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/vulcand/oxy/v2/utils"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/middlewares/observability"
 	"hanzo.ai/ingress/pkg/types"
-	"github.com/vulcand/oxy/v2/utils"
 )
 
 // Compile time validation that the response recorder implements http interfaces correctly.

@@ -15,8 +15,8 @@ import (
 	"github.com/patrickmn/go-cache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"hanzo.ai/ingress/pkg/types"
 	"golang.org/x/crypto/ocsp"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 // LocalhostCert is a PEM-encoded TLS cert with SAN IPs

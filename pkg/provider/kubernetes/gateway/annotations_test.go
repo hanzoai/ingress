@@ -17,7 +17,7 @@ func Test_parseServiceConfig(t *testing.T) {
 		{
 			desc: "service annotations",
 			annotations: map[string]string{
-				"ingress.kubernetes.io/foo":   "bar",
+				"ingress.kubernetes.io/foo": "bar",
 				"hanzo.ai/foo":              "bar",
 				"hanzo.ai/service.nativelb": "true",
 			},

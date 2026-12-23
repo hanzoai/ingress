@@ -56,6 +56,7 @@ type MiddlewareSpec struct {
 	StaticFiles       *dynamic.StaticFiles       `json:"staticFiles,omitempty"`
 	GeoBlock          *dynamic.GeoBlock          `json:"geoBlock,omitempty"`
 	GoVanity          *dynamic.GoVanity          `json:"goVanity,omitempty"`
+	GatewayEdge       *dynamic.GatewayEdge       `json:"gatewayEdge,omitempty"`
 	WAF               *dynamic.WAF               `json:"waf,omitempty"`
 	// Plugin defines the middleware plugin configuration.
 	// More info: https://hanzo.ai/docs/ingress/v3.6/reference/routing-configuration/http/middlewares/overview/#community-middlewares

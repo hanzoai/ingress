@@ -6,10 +6,10 @@ import (
 	"net/http"
 
 	"github.com/rs/zerolog"
+	"github.com/vulcand/oxy/v2/connlimit"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/observability/logs"
-	"github.com/vulcand/oxy/v2/connlimit"
 )
 
 const (

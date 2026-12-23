@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"hanzo.ai/ha"
 	"github.com/rs/zerolog/log"
+	"hanzo.ai/ha"
 	coordv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"

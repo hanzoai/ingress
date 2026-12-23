@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
-
 )
 
 // ResponseCondition is a retry condition function.

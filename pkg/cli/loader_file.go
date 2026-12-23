@@ -4,10 +4,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/rs/zerolog/log"
 	"github.com/hanzoai/ingress-parser/cli"
 	"github.com/hanzoai/ingress-parser/file"
 	"github.com/hanzoai/ingress-parser/flag"
+	"github.com/rs/zerolog/log"
 )
 
 // FileLoader loads a configuration from a file.

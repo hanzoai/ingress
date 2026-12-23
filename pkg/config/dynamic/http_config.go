@@ -5,11 +5,11 @@ import (
 	"time"
 
 	ptypes "github.com/hanzoai/ingress-parser/types"
+	"google.golang.org/grpc/codes"
 	"hanzo.ai/ingress/dynamic/ext"
 	otypes "hanzo.ai/ingress/pkg/observability/types"
 	ingresstls "hanzo.ai/ingress/pkg/tls"
 	"hanzo.ai/ingress/pkg/types"
-	"google.golang.org/grpc/codes"
 	"k8s.io/utils/ptr"
 )
 

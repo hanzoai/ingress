@@ -34,7 +34,7 @@ func edgeIdentity(t *testing.T, params mldsa.Parameters) *tls.Certificate {
 }
 
 func TestEdgeTLSOptions(t *testing.T) {
-	for _, alias := range []string{"CurveP256", "secp256r1", "P-256", "SecP256r1MLKEM768", "secp256r1mlkem768", "unknown"} {
+	for _, alias := range []string{"CurveP256", "secp256r1", "P-256", "SecP256r1MLKEM768", "secp256r1mlkem768", "X25519", "CurveP384", "CurveP521", "SecP384r1MLKEM1024", "unknown"} {
 		if _, err := buildTLSConfig(Options{CurvePreferences: []string{"X25519MLKEM768", alias}}); err == nil {
 			t.Fatalf("accepted %q", alias)
 		}
@@ -55,14 +55,24 @@ func TestEdgeTLSOptions(t *testing.T) {
 			t.Fatalf("unexpected strict defaults: %#x %v", cfg.MinVersion, cfg.CurvePreferences)
 		}
 	}
-	for _, config := range []Options{{MaxVersion: "VersionTLS12"}, {CurvePreferences: []string{"X25519MLKEM768", "X25519"}}, {CurvePreferences: []string{"SecP384r1MLKEM1024"}}, {ClientAuth: ClientAuth{ClientAuthType: RequireAnyClientCert}}} {
+	for _, config := range []Options{{MaxVersion: "VersionTLS12"}, {ClientAuth: ClientAuth{ClientAuthType: RequireAnyClientCert}}} {
 		cfg, err := buildTLSConfig(config)
 		if err != nil {
-			t.Fatal(err)
+			// Already rejected fail-closed at buildTLSConfig time (e.g. non-PQ curve).
+			continue
 		}
 		cfg.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return nil, nil }
 		if err := applyEdgePolicy(cfg, "pq-edge"); err == nil {
 			t.Fatalf("accepted downgrade %+v", config)
+		}
+	}
+	for _, curves := range [][]tls.CurveID{{tls.X25519MLKEM768, tls.X25519}, {tls.SecP384r1MLKEM1024}} {
+		cfg := &tls.Config{
+			GetCertificate:   func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return nil, nil },
+			CurvePreferences: curves,
+		}
+		if err := applyEdgePolicy(cfg, "pq-edge"); err == nil {
+			t.Fatalf("accepted disallowed curves %v", curves)
 		}
 	}
 	if err := applyEdgePolicy(&tls.Config{}, "typo"); err == nil {

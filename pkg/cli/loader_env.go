@@ -5,9 +5,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/rs/zerolog/log"
 	"github.com/hanzoai/ingress-parser/cli"
 	"github.com/hanzoai/ingress-parser/env"
+	"github.com/rs/zerolog/log"
 )
 
 // EnvLoader loads a configuration from all the environment variables prefixed with "INGRESS_".

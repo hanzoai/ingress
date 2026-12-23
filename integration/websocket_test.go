@@ -15,9 +15,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
-	"hanzo.ai/ingress/integration/try"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/websocket"
+	"hanzo.ai/ingress/integration/try"
 )
 
 // WebsocketSuite tests suite.
