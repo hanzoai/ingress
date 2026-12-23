@@ -194,7 +194,7 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 			Certificates:       cfg.Certificates.GetCertificates(),
 			MinVersion:         tls.VersionTLS13,
 			MaxVersion:         tls.VersionTLS13,
-			CurvePreferences:   []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+			CurvePreferences:   []tls.CurveID{tls.MLKEM1024},
 		}
 
 		if cfg.PeerCertURI != "" {
@@ -208,13 +208,13 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 		config = &tls.Config{
 			MinVersion:       tls.VersionTLS13,
 			MaxVersion:       tls.VersionTLS13,
-			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024},
 		}
 	} else {
 		config.MinVersion = tls.VersionTLS13
 		config.MaxVersion = tls.VersionTLS13
 		config.CipherSuites = nil
-		config.CurvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+		config.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
 	}
 
 	return config, nil

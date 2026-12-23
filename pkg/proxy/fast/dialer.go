@@ -69,7 +69,7 @@ func newDialer(cfg dialerConfig, tlsConfig *tls.Config) dialer {
 					MinVersion:       tls.VersionTLS13,
 					MaxVersion:       tls.VersionTLS13,
 					NextProtos:       []string{"http/1.1"},
-					CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+					CurvePreferences: []tls.CurveID{tls.MLKEM1024},
 				}
 				if tlsConfig != nil {
 					c = tlsConfig.Clone()
@@ -80,7 +80,7 @@ func newDialer(cfg dialerConfig, tlsConfig *tls.Config) dialer {
 						c.NextProtos = []string{"http/1.1"}
 					}
 					if len(c.CurvePreferences) == 0 {
-						c.CurvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+						c.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
 					}
 				}
 
@@ -165,7 +165,7 @@ func newDialer(cfg dialerConfig, tlsConfig *tls.Config) dialer {
 				MinVersion:       tls.VersionTLS13,
 				MaxVersion:       tls.VersionTLS13,
 				NextProtos:       []string{"http/1.1"},
-				CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+				CurvePreferences: []tls.CurveID{tls.MLKEM1024},
 			}
 			if tlsConfig != nil {
 				c = tlsConfig.Clone()
@@ -176,7 +176,7 @@ func newDialer(cfg dialerConfig, tlsConfig *tls.Config) dialer {
 					c.NextProtos = []string{"http/1.1"}
 				}
 				if len(c.CurvePreferences) == 0 {
-					c.CurvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+					c.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
 				}
 			}
 			if c.ServerName == "" {
@@ -221,7 +221,7 @@ func buildDialer(cfg dialerConfig, tlsConfig *tls.Config, isTLS bool) dialer {
 			MinVersion:       tls.VersionTLS13,
 			MaxVersion:       tls.VersionTLS13,
 			NextProtos:       []string{"http/1.1"},
-			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024},
 		}
 		if tlsConfig != nil {
 			c = tlsConfig.Clone()
@@ -232,7 +232,7 @@ func buildDialer(cfg dialerConfig, tlsConfig *tls.Config, isTLS bool) dialer {
 				c.NextProtos = []string{"http/1.1"}
 			}
 			if len(c.CurvePreferences) == 0 {
-				c.CurvePreferences = []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+				c.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
 			}
 		}
 		if c.ServerName == "" && !c.InsecureSkipVerify {
