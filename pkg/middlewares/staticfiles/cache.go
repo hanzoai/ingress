@@ -87,6 +87,7 @@ type objectCache struct {
 	pending map[string]bool // ids being encoded
 
 	flight singleflight.Group
+	ahead  map[string]bool // hot index refreshes in progress, guarded by mu
 	// encoders bounds the brotli encodings running at once. An encoding that
 	// finds no free slot is not queued; the next request for the object tries
 	// again.
@@ -100,15 +101,17 @@ type objectCache struct {
 // cacheEntry is one object as last read, or the fact that it was absent. It is
 // never changed once stored; a refresh stores a new one.
 type cacheEntry struct {
-	id      string
-	info    objectInfo
-	missing bool
-	body    []byte // nil when the object is larger than max, or was not read
-	br      []byte // body brotli-encoded, once that has run and paid off
-	tried   bool   // the encoding ran, whether or not it paid off
-	at      int64  // where the page takes the event tag (locate), once placed
-	placed  bool
-	checked time.Time
+	id         string
+	info       objectInfo
+	missing    bool
+	body       []byte // nil when the object is larger than max, or was not read
+	br         []byte // body brotli-encoded, once that has run and paid off
+	tried      bool   // the encoding ran, whether or not it paid off
+	at         int64  // where the page takes the event tag (locate), once placed
+	placed     bool
+	checked    time.Time
+	validated  time.Time // last successful HEAD, unchanged on outage fallback
+	prefetched bool
 }
 
 func (e *cacheEntry) cost() int64 { return int64(len(e.id)+len(e.body)+len(e.br)) + entryOverhead }
@@ -127,6 +130,7 @@ func newObjectCache(limit, missLimit, objectMax int64, fills int, fresh time.Dur
 		lists:    [2]*list.List{list.New(), list.New()},
 		limits:   [2]int64{limit, missLimit},
 		pending:  map[string]bool{},
+		ahead:    map[string]bool{},
 		encoders: make(chan struct{}, max(1, runtime.GOMAXPROCS(0)/2)),
 		fills:    make(chan struct{}, fills),
 	}
@@ -294,12 +298,43 @@ func (s *cachedStore) open(ctx context.Context, key, etag string) (readSeekClose
 	return &cachedBody{Reader: bytes.NewReader(e.body), e: e, cache: s.cache}, nil
 }
 
+// Refresh a hot SPA shell in the last quarter of its freshness window.
+// Limit speculative work across sites and join the normal per-key flight.
+func (s *cachedStore) refreshIndex(e *cacheEntry, key string) {
+	c := s.cache
+	c.mu.Lock()
+	el := c.index[e.id]
+	if len(c.ahead) >= 4 || c.ahead[e.id] || el == nil || el.Value != e || e.prefetched {
+		c.mu.Unlock()
+		return
+	}
+	marked := *e
+	marked.prefetched = true
+	el.Value = &marked
+	c.ahead[e.id] = true
+	c.mu.Unlock()
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			delete(c.ahead, e.id)
+			c.mu.Unlock()
+		}()
+		_, _, _ = c.flight.Do(e.id, func() (any, error) {
+			if cur := c.get(e.id); cur != nil && cur.checked.After(e.checked) {
+				return cur, nil
+			}
+			return s.refresh(e.id, key, e)
+		})
+	}()
+}
+
 // entry is key's current entry: from memory when it was checked within fresh,
 // otherwise from the store, asked once per key however many requests wait.
 func (s *cachedStore) entry(ctx context.Context, key string) (*cacheEntry, error) {
 	id := s.bucket + "/" + key
 	e := s.cache.get(id)
-	if e == nil || s.cache.now().Sub(e.checked) >= s.cache.fresh {
+	now := s.cache.now()
+	if e == nil || now.Sub(e.checked) >= s.cache.fresh {
 		old := e
 		select {
 		case <-ctx.Done():
@@ -316,10 +351,13 @@ func (s *cachedStore) entry(ctx context.Context, key string) (*cacheEntry, error
 				// again once per fresh rather than once per request.
 				held := *old
 				held.checked = s.cache.now()
+				held.prefetched = false
 				s.cache.swap(old, &held)
 				e = &held
 			}
 		}
+	} else if !e.prefetched && e.body != nil && now.Sub(e.checked) >= s.cache.fresh*3/4 && path.Base(key) == "index.html" && ctx.Err() == nil {
+		s.refreshIndex(e, key)
 	}
 	if e.missing {
 		return nil, fs.ErrNotExist
@@ -340,7 +378,15 @@ func (s *cachedStore) refresh(id, key string, old *cacheEntry) (*cacheEntry, err
 		old = cur
 	}
 	now := s.cache.now()
-	info, err := s.objectStore.stat(ctx, key)
+	// Only shorten a warm HEAD. After five seconds without a successful
+	// check, give a slow store the full budget to pick up a new release.
+	probe := ctx
+	if old != nil && old.body != nil && path.Base(key) == "index.html" && now.Sub(old.validated) < 5*time.Second {
+		var stop context.CancelFunc
+		probe, stop = context.WithTimeout(ctx, 200*time.Millisecond)
+		defer stop()
+	}
+	info, err := s.objectStore.stat(probe, key)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		e := &cacheEntry{id: id, missing: true, checked: now}
@@ -354,6 +400,7 @@ func (s *cachedStore) refresh(id, key string, old *cacheEntry) (*cacheEntry, err
 	if held && sameVersion(old.info, info) {
 		e := *old
 		e.info, e.checked = info, now
+		e.validated, e.prefetched = now, false
 		s.cache.put(&e)
 		return &e, nil
 	}
@@ -362,7 +409,7 @@ func (s *cachedStore) refresh(id, key string, old *cacheEntry) (*cacheEntry, err
 	// fails (changed, gone or unreadable since the HEAD), the entry holds no
 	// bytes: requests stream from the store until a refresh after fresh reads
 	// them.
-	e := &cacheEntry{id: id, info: info, checked: now}
+	e := &cacheEntry{id: id, info: info, checked: now, validated: now}
 	if info.size <= s.cache.max {
 		select {
 		case s.cache.fills <- struct{}{}:
