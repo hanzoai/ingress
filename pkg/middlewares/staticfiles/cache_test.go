@@ -708,3 +708,87 @@ func TestCacheEncodingSurvivesRevalidation(t *testing.T) {
 		t.Fatal("an encoding of the old version landed on the new one")
 	}
 }
+
+type indexProbeStore struct {
+	*liveStore
+	check func(context.Context) error
+}
+
+func (p indexProbeStore) stat(ctx context.Context, key string) (objectInfo, error) {
+	if err := p.check(ctx); err != nil {
+		return objectInfo{}, err
+	}
+	return p.liveStore.stat(ctx, key)
+}
+
+func TestHotIndexRefresh(t *testing.T) {
+	const key = "app/index.html"
+	store := newLiveStore(map[string][]byte{key: []byte("old")})
+	c, clk := testCache(1<<20, 1<<20)
+	s := &cachedStore{objectStore: store, cache: c, bucket: "sites"}
+	if _, err := s.entry(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	store.publish(key, []byte("new"))
+	gate := make(chan struct{})
+	var started atomic.Int64
+	s.objectStore = indexProbeStore{store, func(ctx context.Context) error {
+		started.Add(1)
+		select {
+		case <-gate:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
+	clk.advance(800 * time.Millisecond)
+	for range 30 {
+		e, err := s.entry(t.Context(), key)
+		if err != nil || string(e.body) != "old" {
+			t.Fatalf("fresh hit waited on S3: %v", err)
+		}
+	}
+	close(gate)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if e := c.get("sites/" + key); e != nil && string(e.body) == "new" {
+			if started.Load() != 1 {
+				t.Fatalf("got %d refreshes", started.Load())
+			}
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("hot index was not refreshed")
+}
+
+func TestIndexRefreshBudget(t *testing.T) {
+	const key = "app/index.html"
+	store := newLiveStore(map[string][]byte{key: []byte("known")})
+	c, clk := testCache(1<<20, 1<<20)
+	s := &cachedStore{cache: c, bucket: "sites", objectStore: store}
+	if _, err := s.entry(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(time.Second)
+	var duration time.Duration
+	s.objectStore = indexProbeStore{store, func(ctx context.Context) error {
+		deadline, _ := ctx.Deadline()
+		duration = time.Until(deadline)
+		return errObjectStoreUnavailable
+	}}
+	e, err := s.entry(t.Context(), key)
+	if err != nil || string(e.body) != "known" || duration <= 0 || duration > 200*time.Millisecond {
+		t.Fatalf("warm refresh: %v %v", duration, err)
+	}
+	clk.advance(time.Second)
+	clk.advance(5 * time.Second)
+	if _, err := s.entry(t.Context(), key); err != nil || duration < time.Second {
+		t.Fatalf("store never got its full retry budget: %v %v", duration, err)
+	}
+	clk.advance(time.Second)
+	s.objectStore = indexProbeStore{store, func(context.Context) error { return fs.ErrPermission }}
+	if _, err := s.entry(t.Context(), key); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("permission failure hidden: %v", err)
+	}
+}
