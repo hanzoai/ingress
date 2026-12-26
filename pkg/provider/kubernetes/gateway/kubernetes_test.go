@@ -11,7 +11,6 @@ import (
 	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/provider"
 	hanzoaiv1alpha1 "hanzo.ai/ingress/pkg/provider/kubernetes/crd/hanzoai/v1alpha1"
@@ -3585,7 +3584,7 @@ func TestLoadGRPCRoutes_filterExtensionRef(t *testing.T) {
 										Name:   "invalid-grpcroute-filter",
 										Weight: ptr.To(1),
 										GRPCStatus: &dynamic.GRPCStatus{
-											Code: codes.Unavailable,
+											Code: dynamic.GRPCCodeUnavailable,
 											Msg:  "Service Unavailable",
 										},
 									},
@@ -3638,7 +3637,7 @@ func TestLoadGRPCRoutes_filterExtensionRef(t *testing.T) {
 										Name:   "invalid-grpcroute-filter",
 										Weight: ptr.To(1),
 										GRPCStatus: &dynamic.GRPCStatus{
-											Code: codes.Unavailable,
+											Code: dynamic.GRPCCodeUnavailable,
 											Msg:  "Service Unavailable",
 										},
 									},

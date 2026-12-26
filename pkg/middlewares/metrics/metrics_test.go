@@ -9,7 +9,7 @@ import (
 
 	"github.com/go-kit/kit/metrics"
 	"github.com/stretchr/testify/assert"
-	"google.golang.org/grpc/codes"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 // CollectingCounter is a metrics.Counter implementation that enables access to the CounterValue and LastLabelValues.
@@ -148,27 +148,27 @@ func Test_grpcStatusCode(t *testing.T) {
 	testCases := []struct {
 		desc     string
 		status   string
-		expected codes.Code
+		expected dynamic.GRPCCode
 	}{
 		{
 			desc:     "invalid number",
 			status:   "foo",
-			expected: codes.Unknown,
+			expected: dynamic.GRPCCodeUnknown,
 		},
 		{
 			desc:     "number",
 			status:   "1",
-			expected: codes.Canceled,
+			expected: dynamic.GRPCCodeCanceled,
 		},
 		{
 			desc:     "invalid string",
 			status:   `"foo"`,
-			expected: codes.Unknown,
+			expected: dynamic.GRPCCodeUnknown,
 		},
 		{
 			desc:     "string",
 			status:   `"OK"`,
-			expected: codes.OK,
+			expected: dynamic.GRPCCodeOK,
 		},
 	}
 

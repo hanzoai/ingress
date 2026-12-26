@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/rs/zerolog/log"
-	"google.golang.org/grpc/codes"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/provider"
 	corev1 "k8s.io/api/core/v1"
@@ -155,7 +154,7 @@ func (p *Provider) loadGRPCRoute(ctx context.Context, listener gatewayListener, 
 							{
 								Name: "invalid-grpcroute-filter",
 								GRPCStatus: &dynamic.GRPCStatus{
-									Code: codes.Unavailable,
+									Code: dynamic.GRPCCodeUnavailable,
 									Msg:  "Service Unavailable",
 								},
 								Weight: ptr.To(1),
@@ -196,7 +195,7 @@ func (p *Provider) loadGRPCService(conf *dynamic.Configuration, routeKey string,
 			wrr.Services = append(wrr.Services, dynamic.WRRService{
 				Name: svcName,
 				GRPCStatus: &dynamic.GRPCStatus{
-					Code: codes.Unavailable,
+					Code: dynamic.GRPCCodeUnavailable,
 					Msg:  "Service Unavailable",
 				},
 				Weight: weight,
