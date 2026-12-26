@@ -12,7 +12,7 @@ import (
 	"github.com/containous/alice"
 	gokitmetrics "github.com/go-kit/kit/metrics"
 	"github.com/rs/zerolog/log"
-	"google.golang.org/grpc/codes"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/middlewares"
 	"hanzo.ai/ingress/pkg/middlewares/capture"
 	"hanzo.ai/ingress/pkg/middlewares/observability"
@@ -222,7 +222,7 @@ func isGRPCRequest(req *http.Request) bool {
 
 // grpcStatusCode parses and returns the gRPC status code from the Grpc-Status header.
 func grpcStatusCode(rw http.ResponseWriter) int {
-	code := codes.Unknown
+	code := dynamic.GRPCCodeUnknown
 	if status := rw.Header().Get("Grpc-Status"); status != "" {
 		if err := code.UnmarshalJSON([]byte(status)); err != nil {
 			return int(code)

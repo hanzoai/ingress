@@ -14,7 +14,6 @@ import (
 
 	"github.com/containous/alice"
 	"github.com/rs/zerolog/log"
-	"google.golang.org/grpc/status"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/config/runtime"
 	ingressfabric "hanzo.ai/ingress/pkg/fabric"
@@ -338,9 +337,15 @@ func (m *Manager) getServiceHandler(ctx context.Context, service dynamic.WRRServ
 
 	if service.GRPCStatus != nil {
 		return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-			st := status.New(service.GRPCStatus.Code, service.GRPCStatus.Msg)
+			payload := struct {
+				Code    int32  `json:"code,omitempty"`
+				Message string `json:"message,omitempty"`
+			}{
+				Code:    int32(service.GRPCStatus.Code),
+				Message: service.GRPCStatus.Msg,
+			}
 
-			body, err := json.Marshal(st.Proto())
+			body, err := json.Marshal(payload)
 			if err != nil {
 				http.Error(rw, "Failed to marshal status to JSON", http.StatusInternalServerError)
 				return

@@ -2,6 +2,14 @@ package healthcheck
 
 import (
 	"context"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,10 +20,14 @@ import (
 
 	gokitmetrics "github.com/go-kit/kit/metrics"
 	"github.com/stretchr/testify/assert"
-	"google.golang.org/grpc"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/testhelpers"
+	zaptransport "zap-proto.io/go/transport"
+	zaphttp "zap-proto.io/http"
 )
 
 type StartTestServer interface {
@@ -50,50 +62,52 @@ func (s *HealthSequence[T]) IsEmpty() bool {
 }
 
 type GRPCServer struct {
-	status HealthSequence[healthpb.HealthCheckResponse_ServingStatus]
+	status HealthSequence[grpcServingStatus]
 	done   func()
 }
 
-func newGRPCServer(healthSequence ...healthpb.HealthCheckResponse_ServingStatus) *GRPCServer {
-	gRPCService := &GRPCServer{
-		status: HealthSequence[healthpb.HealthCheckResponse_ServingStatus]{
+func newGRPCServer(healthSequence ...grpcServingStatus) *GRPCServer {
+	return &GRPCServer{
+		status: HealthSequence[grpcServingStatus]{
 			sequence: healthSequence,
 		},
 	}
-
-	return gRPCService
 }
 
-func (s *GRPCServer) List(_ context.Context, _ *healthpb.HealthListRequest) (*healthpb.HealthListResponse, error) {
-	return nil, nil
+func encodeGRPCHealthResponse(stat grpcServingStatus) []byte {
+	var msg []byte
+	if stat != 0 {
+		msg = append(msg, 0x08) // field 1, varint
+		msg = binary.AppendUvarint(msg, uint64(stat))
+	}
+	frame := make([]byte, 5+len(msg))
+	frame[0] = 0
+	binary.BigEndian.PutUint32(frame[1:5], uint32(len(msg)))
+	copy(frame[5:], msg)
+	return frame
 }
 
-func (s *GRPCServer) Check(_ context.Context, _ *healthpb.HealthCheckRequest) (*healthpb.HealthCheckResponse, error) {
+func (s *GRPCServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	_, _ = io.Copy(io.Discard, r.Body)
+	w.Header().Set("Content-Type", "application/grpc")
+	w.Header().Set("Trailer", "Grpc-Status")
+	if r.URL.Path != "/grpc.health.v1.Health/Check" {
+		w.WriteHeader(http.StatusOK)
+		w.Header().Set("Grpc-Status", "12")
+		return
+	}
+
+	var stat grpcServingStatus
 	if s.status.IsEmpty() {
 		s.done()
-		return &healthpb.HealthCheckResponse{
-			Status: healthpb.HealthCheckResponse_SERVICE_UNKNOWN,
-		}, nil
+		stat = grpcServingStatusServiceUnknown
+	} else {
+		stat = s.status.Pop()
 	}
-	stat := s.status.Pop()
 
-	return &healthpb.HealthCheckResponse{
-		Status: stat,
-	}, nil
-}
-
-func (s *GRPCServer) Watch(_ *healthpb.HealthCheckRequest, server healthpb.Health_WatchServer) error {
-	if s.status.IsEmpty() {
-		s.done()
-		return server.Send(&healthpb.HealthCheckResponse{
-			Status: healthpb.HealthCheckResponse_SERVICE_UNKNOWN,
-		})
-	}
-	stat := s.status.Pop()
-
-	return server.Send(&healthpb.HealthCheckResponse{
-		Status: stat,
-	})
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(encodeGRPCHealthResponse(stat))
+	w.Header().Set("Grpc-Status", "0")
 }
 
 func (s *GRPCServer) Start(t *testing.T, done func()) (*url.URL, time.Duration) {
@@ -103,20 +117,122 @@ func (s *GRPCServer) Start(t *testing.T, done func()) (*url.URL, time.Duration) 
 	assert.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
 
-	server := grpc.NewServer()
-	t.Cleanup(server.Stop)
-
 	s.done = done
 
-	healthpb.RegisterHealthServer(server, s)
+	h2s := &http2.Server{}
+	server := &http.Server{
+		Handler: h2c.NewHandler(s, h2s),
+	}
+	t.Cleanup(func() { _ = server.Close() })
 
 	go func() {
 		err := server.Serve(listener)
-		assert.NoError(t, err)
+		if err != nil && err != http.ErrServerClosed {
+			assert.NoError(t, err)
+		}
 	}()
 
 	// Make test timeout dependent on number of expected requests, health check interval, and a safety margin.
 	return testhelpers.MustParseURL("http://" + listener.Addr().String()), time.Duration(len(s.status.sequence)*int(dynamic.DefaultHealthCheckInterval) + 500)
+}
+
+type ZAPServer struct {
+	status    HealthSequence[int]
+	done      func()
+	clientTLS *tls.Config
+}
+
+func newZAPServer(healthSequence ...int) *ZAPServer {
+	return &ZAPServer{
+		status: HealthSequence[int]{
+			sequence: healthSequence,
+		},
+	}
+}
+
+func (s *ZAPServer) Start(t *testing.T, done func()) (*url.URL, time.Duration) {
+	t.Helper()
+
+	caPool, srvPair, cliPair := genPurePQTestPKI(t)
+	s.clientTLS = &tls.Config{
+		RootCAs:      caPool,
+		Certificates: []tls.Certificate{cliPair},
+		ServerName:   "localhost",
+	}
+
+	rawLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	zapLn := zaptransport.WrapPurePQListener(rawLn, &tls.Config{
+		Certificates: []tls.Certificate{srvPair},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	t.Cleanup(func() { _ = zapLn.Close() })
+
+	s.done = done
+	srv := &zaphttp.Server{
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			if s.status.IsEmpty() {
+				s.done()
+				ctx.SetStatusCode(fasthttp.StatusServiceUnavailable)
+				return
+			}
+			ctx.SetStatusCode(s.status.Pop())
+		},
+		ReadTimeout: 5 * time.Second,
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	go func() { _ = srv.Serve(zapLn) }()
+
+	return testhelpers.MustParseURL("zap+pq://" + rawLn.Addr().String()), time.Duration(len(s.status.sequence)*int(dynamic.DefaultHealthCheckInterval) + 500)
+}
+
+func genPurePQTestPKI(t *testing.T) (*x509.CertPool, tls.Certificate, tls.Certificate) {
+	t.Helper()
+
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-purepq-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	makeLeaf := func(serial int64, cn string, extUsage x509.ExtKeyUsage) tls.Certificate {
+		k, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		require.NoError(t, err)
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			DNSNames:     []string{"localhost"},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{extUsage},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, k.Public(), caKey)
+		require.NoError(t, err)
+		return tls.Certificate{
+			Certificate: [][]byte{der},
+			PrivateKey:  k,
+		}
+	}
+
+	return caPool,
+		makeLeaf(2, "zap-server", x509.ExtKeyUsageServerAuth),
+		makeLeaf(3, "zap-client", x509.ExtKeyUsageClientAuth)
 }
 
 type HTTPServer struct {

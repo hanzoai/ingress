@@ -2,6 +2,7 @@ package healthcheck
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,7 +13,8 @@ import (
 	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/config/runtime"
 	"hanzo.ai/ingress/pkg/testhelpers"
@@ -389,7 +391,7 @@ func TestServiceHealthChecker_Launch(t *testing.T) {
 		{
 			desc:                  "healthy grpc server staying healthy",
 			mode:                  "grpc",
-			server:                newGRPCServer(healthpb.HealthCheckResponse_SERVING),
+			server:                newGRPCServer(grpcServingStatusServing),
 			expNumRemovedServers:  0,
 			expNumUpsertedServers: 1,
 			expGaugeValue:         1,
@@ -398,7 +400,7 @@ func TestServiceHealthChecker_Launch(t *testing.T) {
 		{
 			desc:                  "healthy grpc server becoming sick",
 			mode:                  "grpc",
-			server:                newGRPCServer(healthpb.HealthCheckResponse_NOT_SERVING),
+			server:                newGRPCServer(grpcServingStatusNotServing),
 			expNumRemovedServers:  1,
 			expNumUpsertedServers: 0,
 			expGaugeValue:         0,
@@ -407,7 +409,34 @@ func TestServiceHealthChecker_Launch(t *testing.T) {
 		{
 			desc:                  "healthy grpc server toggling to sick and back to healthy",
 			mode:                  "grpc",
-			server:                newGRPCServer(healthpb.HealthCheckResponse_NOT_SERVING, healthpb.HealthCheckResponse_SERVING),
+			server:                newGRPCServer(grpcServingStatusNotServing, grpcServingStatusServing),
+			expNumRemovedServers:  1,
+			expNumUpsertedServers: 1,
+			expGaugeValue:         1,
+			targetStatus:          runtime.StatusUp,
+		},
+		{
+			desc:                  "healthy Pure-PQ ZAP server staying healthy",
+			mode:                  "zap",
+			server:                newZAPServer(http.StatusOK),
+			expNumRemovedServers:  0,
+			expNumUpsertedServers: 1,
+			expGaugeValue:         1,
+			targetStatus:          runtime.StatusUp,
+		},
+		{
+			desc:                  "healthy Pure-PQ ZAP server becoming sick",
+			mode:                  "zap",
+			server:                newZAPServer(http.StatusServiceUnavailable),
+			expNumRemovedServers:  1,
+			expNumUpsertedServers: 0,
+			expGaugeValue:         0,
+			targetStatus:          runtime.StatusDown,
+		},
+		{
+			desc:                  "healthy Pure-PQ ZAP server toggling to sick and back to healthy",
+			mode:                  "zap",
+			server:                newZAPServer(http.StatusServiceUnavailable, http.StatusOK),
 			expNumRemovedServers:  1,
 			expNumUpsertedServers: 1,
 			expGaugeValue:         1,
@@ -444,7 +473,11 @@ func TestServiceHealthChecker_Launch(t *testing.T) {
 
 			gauge := &testhelpers.CollectingGauge{}
 			serviceInfo := &runtime.ServiceInfo{}
-			hc := NewServiceHealthChecker(ctx, &MetricsMock{gauge}, config, lb, serviceInfo, http.DefaultTransport, map[string]*url.URL{"test": targetURL}, "foobar")
+			transport := http.DefaultTransport
+			if zapSrv, ok := test.server.(*ZAPServer); ok {
+				transport = NewPurePQZAPRoundTripper(zapSrv.clientTLS)
+			}
+			hc := NewServiceHealthChecker(ctx, &MetricsMock{gauge}, config, lb, serviceInfo, transport, map[string]*url.URL{"test": targetURL}, "foobar")
 
 			wg := sync.WaitGroup{}
 			wg.Go(func() {
@@ -515,7 +548,6 @@ func TestDifferentIntervals(t *testing.T) {
 	wg := sync.WaitGroup{}
 	wg.Go(func() {
 		hc.Launch(ctx)
-		wg.Done()
 	})
 
 	select {
@@ -529,4 +561,94 @@ func TestDifferentIntervals(t *testing.T) {
 	defer lb.Unlock()
 
 	assert.Greater(t, lb.numRemovedServers, lb.numUpsertedServers, "removed servers greater than upserted servers")
+}
+
+func TestServiceHealthChecker_checkHealthGRPC_Errors(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		desc       string
+		grpcStatus string
+		grpcMsg    string
+		wantErr    string
+		wantCancel bool
+	}{
+		{
+			desc:       "unimplemented",
+			grpcStatus: "12",
+			grpcMsg:    "unknown service grpc.health.v1.Health",
+			wantErr:    "gRPC server does not implement the health protocol",
+		},
+		{
+			desc:       "deadline exceeded",
+			grpcStatus: "4",
+			grpcMsg:    "timed out",
+			wantErr:    "gRPC health check timeout",
+		},
+		{
+			desc:       "canceled",
+			grpcStatus: "1",
+			grpcMsg:    "canceled",
+			wantCancel: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			t.Parallel()
+
+			srv := &GRPCServer{}
+			// Stand up an h2c server that returns the configured Grpc-Status trailer.
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = ln.Close() })
+
+			h2s := &http2.Server{}
+			httpSrv := &http.Server{
+				Handler: h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/grpc")
+					w.Header().Set("Grpc-Status", tc.grpcStatus)
+					w.Header().Set("Grpc-Message", tc.grpcMsg)
+					w.WriteHeader(http.StatusOK)
+				}), h2s),
+			}
+			t.Cleanup(func() { _ = httpSrv.Close() })
+			go func() { _ = httpSrv.Serve(ln) }()
+			_ = srv
+
+			cfg := &dynamic.ServerHealthCheck{
+				Mode:     modeGRPC,
+				Path:     "/path",
+				Interval: dynamic.DefaultHealthCheckInterval,
+				Timeout:  dynamic.DefaultHealthCheckTimeout,
+			}
+			shc := NewServiceHealthChecker(t.Context(), nil, cfg, nil, nil, http.DefaultTransport, nil, "svc")
+			err = shc.checkHealthGRPC(t.Context(), testhelpers.MustParseURL("http://"+ln.Addr().String()))
+			require.Error(t, err)
+			if tc.wantCancel {
+				assert.ErrorIs(t, err, context.Canceled)
+			} else {
+				assert.Contains(t, err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestDecodeGRPCHealthStatus(t *testing.T) {
+	t.Parallel()
+
+	stat, err := decodeGRPCHealthStatus(encodeGRPCHealthResponse(grpcServingStatusServing))
+	require.NoError(t, err)
+	assert.Equal(t, grpcServingStatusServing, stat)
+
+	stat, err = decodeGRPCHealthStatus(encodeGRPCHealthResponse(grpcServingStatusNotServing))
+	require.NoError(t, err)
+	assert.Equal(t, grpcServingStatusNotServing, stat)
+
+	stat, err = decodeGRPCHealthStatus(encodeGRPCHealthResponse(grpcServingStatusUnknown))
+	require.NoError(t, err)
+	assert.Equal(t, grpcServingStatusUnknown, stat)
+
+	_, err = decodeGRPCHealthStatus([]byte{0, 0, 0})
+	require.Error(t, err)
 }

@@ -1,23 +1,25 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"math/rand"
 	"net"
+	"net/http"
 	"os"
 	"testing"
 	"time"
 
-	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
-	"hanzo.ai/ingress/integration/helloworld"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 	"hanzo.ai/ingress/integration/try"
 )
 
@@ -28,7 +30,8 @@ var (
 
 const randCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
 
-// GRPCSuite tests suite.
+// GRPCSuite tests external client HTTP/2 gRPC proxy forwarding through Hanzo
+// Ingress using raw HTTP/2 application/grpc framing.
 type GRPCSuite struct{ BaseSuite }
 
 func TestGRPCSuite(t *testing.T) {
@@ -47,22 +50,67 @@ func (s *GRPCSuite) SetupSuite() {
 	assert.NoError(s.T(), err)
 }
 
-func (s *myserver) SayHello(ctx context.Context, in *helloworld.HelloRequest) (*helloworld.HelloReply, error) {
-	return &helloworld.HelloReply{Message: "Hello " + in.GetName()}, nil
+func encodeGRPCFrame(payload []byte) []byte {
+	frame := make([]byte, 5+len(payload))
+	frame[0] = 0
+	binary.BigEndian.PutUint32(frame[1:5], uint32(len(payload)))
+	copy(frame[5:], payload)
+	return frame
 }
 
-func (s *myserver) StreamExample(in *helloworld.StreamExampleRequest, server helloworld.Greeter_StreamExampleServer) error {
-	data := make([]byte, 512)
-	for i := range data {
-		data[i] = randCharset[rand.Intn(len(randCharset))]
+func readGRPCFrame(r io.Reader) ([]byte, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
 	}
-
-	if err := server.Send(&helloworld.StreamExampleReply{Data: string(data)}); err != nil {
-		log.Error().Err(err).Send()
+	if hdr[0] != 0 {
+		return nil, fmt.Errorf("unexpected gRPC compression flag %d", hdr[0])
 	}
+	n := binary.BigEndian.Uint32(hdr[1:5])
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
 
-	<-s.stopStreamExample
-	return nil
+func (s *myserver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/grpc")
+	w.Header().Set("Trailer", "Grpc-Status")
+
+	switch r.URL.Path {
+	case "/helloworld.Greeter/SayHello":
+		payload, err := readGRPCFrame(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusOK)
+			w.Header().Set("Grpc-Status", "3")
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeGRPCFrame([]byte("Hello " + string(payload))))
+		w.Header().Set("Grpc-Status", "0")
+
+	case "/helloworld.Greeter/StreamExample":
+		_, _ = io.Copy(io.Discard, r.Body)
+		data := make([]byte, 512)
+		for i := range data {
+			data[i] = randCharset[rand.Intn(len(randCharset))]
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encodeGRPCFrame(data))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-s.stopStreamExample:
+		case <-r.Context().Done():
+		}
+		w.Header().Set("Grpc-Status", "0")
+
+	default:
+		w.WriteHeader(http.StatusOK)
+		w.Header().Set("Grpc-Status", "12")
+	}
 }
 
 func startGRPCServer(lis net.Listener, server *myserver) error {
@@ -71,80 +119,126 @@ func startGRPCServer(lis net.Listener, server *myserver) error {
 		return err
 	}
 
-	creds := credentials.NewServerTLSFromCert(&cert)
-	serverOption := grpc.Creds(creds)
-
-	s := grpc.NewServer(serverOption)
-	defer s.Stop()
-
-	helloworld.RegisterGreeterServer(s, server)
-	return s.Serve(lis)
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2"},
+	}
+	srv := &http.Server{
+		Handler:   server,
+		TLSConfig: tlsCfg,
+	}
+	if err := http2.ConfigureServer(srv, &http2.Server{}); err != nil {
+		return err
+	}
+	defer func() { _ = srv.Close() }()
+	return srv.Serve(tls.NewListener(lis, tlsCfg))
 }
 
 func starth2cGRPCServer(lis net.Listener, server *myserver) error {
-	s := grpc.NewServer()
-	defer s.Stop()
-
-	helloworld.RegisterGreeterServer(s, server)
-	return s.Serve(lis)
+	srv := &http.Server{
+		Handler: h2c.NewHandler(server, &http2.Server{}),
+	}
+	defer func() { _ = srv.Close() }()
+	return srv.Serve(lis)
 }
 
-func getHelloClientGRPC() (helloworld.GreeterClient, func() error, error) {
-	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(LocalhostCert)
-	credsClient := credentials.NewClientTLSFromCert(roots, "")
-	conn, err := grpc.NewClient("127.0.0.1:4443", grpc.WithTransportCredentials(credsClient))
-	if err != nil {
-		return nil, func() error { return nil }, err
+func newGRPCTestClient(secure bool) (*http.Client, string) {
+	if secure {
+		roots := x509.NewCertPool()
+		roots.AppendCertsFromPEM(LocalhostCert)
+		return &http.Client{
+			Transport: &http2.Transport{
+				TLSClientConfig: &tls.Config{
+					RootCAs:    roots,
+					NextProtos: []string{"h2"},
+				},
+			},
+		}, "https://127.0.0.1:4443"
 	}
-	return helloworld.NewGreeterClient(conn), conn.Close, nil
-}
-
-func getHelloClientGRPCh2c() (helloworld.GreeterClient, func() error, error) {
-	conn, err := grpc.NewClient("127.0.0.1:8081", grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		return nil, func() error { return nil }, err
-	}
-	return helloworld.NewGreeterClient(conn), conn.Close, nil
+	return &http.Client{
+		Transport: &http2.Transport{
+			AllowHTTP: true,
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, network, addr)
+			},
+		},
+	}, "http://127.0.0.1:8081"
 }
 
 func callHelloClientGRPC(t *testing.T, name string, secure bool) (string, error) {
 	t.Helper()
 
-	var client helloworld.GreeterClient
-	var closer func() error
-	var err error
+	client, baseURL := newGRPCTestClient(secure)
+	defer client.CloseIdleConnections()
 
-	if secure {
-		client, closer, err = getHelloClientGRPC()
-	} else {
-		client, closer, err = getHelloClientGRPCh2c()
-	}
-	defer func() { _ = closer() }()
-
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+"/helloworld.Greeter/SayHello", bytes.NewReader(encodeGRPCFrame([]byte(name))))
 	if err != nil {
 		return "", err
 	}
-	r, err := client.SayHello(t.Context(), &helloworld.HelloRequest{Name: name})
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("TE", "trailers")
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
-	return r.GetMessage(), nil
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+	payload, err := readGRPCFrame(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	status := resp.Trailer.Get("Grpc-Status")
+	if status == "" {
+		status = resp.Header.Get("Grpc-Status")
+	}
+	if status != "0" {
+		return "", fmt.Errorf("unexpected Grpc-Status %q", status)
+	}
+	return string(payload), nil
 }
 
-func callStreamExampleClientGRPC(t *testing.T) (helloworld.Greeter_StreamExampleClient, func() error, error) {
+type grpcStreamClient struct {
+	resp   *http.Response
+	client *http.Client
+}
+
+func (c *grpcStreamClient) Recv() ([]byte, error) {
+	return readGRPCFrame(c.resp.Body)
+}
+
+func (c *grpcStreamClient) Close() error {
+	err := c.resp.Body.Close()
+	c.client.CloseIdleConnections()
+	return err
+}
+
+func callStreamExampleClientGRPC(t *testing.T) (*grpcStreamClient, func() error, error) {
 	t.Helper()
 
-	client, closer, err := getHelloClientGRPC()
+	client, baseURL := newGRPCTestClient(true)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+"/helloworld.Greeter/StreamExample", bytes.NewReader(encodeGRPCFrame(nil)))
 	if err != nil {
-		return nil, closer, err
+		return nil, func() error { return nil }, err
 	}
-	s, err := client.StreamExample(t.Context(), &helloworld.StreamExampleRequest{})
-	if err != nil {
-		return nil, closer, err
-	}
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("TE", "trailers")
 
-	return s, closer, nil
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, func() error { return nil }, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, func() error { return nil }, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+	sc := &grpcStreamClient{resp: resp, client: client}
+	return sc, sc.Close, nil
 }
 
 func (s *GRPCSuite) TestGRPC() {
@@ -317,16 +411,15 @@ func (s *GRPCSuite) TestGRPCBuffer() {
 	// wait for Ingress
 	err = try.GetRequest("http://127.0.0.1:8080/v1/ingress/rawdata", 1*time.Second, try.BodyContains("Host(`127.0.0.1`)"))
 	assert.NoError(s.T(), err)
-	var client helloworld.Greeter_StreamExampleClient
 	client, closer, err := callStreamExampleClientGRPC(s.T())
 	defer func() { _ = closer() }()
 	assert.NoError(s.T(), err)
 
 	received := make(chan bool)
 	go func() {
-		tr, err := client.Recv()
+		data, err := client.Recv()
 		assert.NoError(s.T(), err)
-		assert.Len(s.T(), tr.GetData(), 512)
+		assert.Len(s.T(), data, 512)
 		received <- true
 	}()
 
@@ -370,7 +463,6 @@ func (s *GRPCSuite) TestGRPCBufferWithFlushInterval() {
 	err = try.GetRequest("http://127.0.0.1:8080/v1/ingress/rawdata", 1*time.Second, try.BodyContains("Host(`127.0.0.1`)"))
 	assert.NoError(s.T(), err)
 
-	var client helloworld.Greeter_StreamExampleClient
 	client, closer, err := callStreamExampleClientGRPC(s.T())
 	defer func() {
 		_ = closer()
@@ -380,9 +472,9 @@ func (s *GRPCSuite) TestGRPCBufferWithFlushInterval() {
 
 	received := make(chan bool)
 	go func() {
-		tr, err := client.Recv()
+		data, err := client.Recv()
 		assert.NoError(s.T(), err)
-		assert.Len(s.T(), tr.GetData(), 512)
+		assert.Len(s.T(), data, 512)
 		received <- true
 	}()
 

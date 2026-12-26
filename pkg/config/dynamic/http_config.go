@@ -5,7 +5,6 @@ import (
 	"time"
 
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"google.golang.org/grpc/codes"
 	"hanzo.ai/ingress/dynamic/ext"
 	otypes "hanzo.ai/ingress/pkg/observability/types"
 	ingresstls "hanzo.ai/ingress/pkg/tls"
@@ -294,8 +293,8 @@ func (w *HRWService) SetDefaults() {
 // +k8s:deepcopy-gen=true
 
 type GRPCStatus struct {
-	Code codes.Code `json:"code,omitempty" toml:"code,omitempty" yaml:"code,omitempty" export:"true"`
-	Msg  string     `json:"msg,omitempty" toml:"msg,omitempty" yaml:"msg,omitempty" export:"true"`
+	Code GRPCCode `json:"code,omitempty" toml:"code,omitempty" yaml:"code,omitempty" export:"true"`
+	Msg  string   `json:"msg,omitempty" toml:"msg,omitempty" yaml:"msg,omitempty" export:"true"`
 }
 
 // +k8s:deepcopy-gen=true

@@ -2,9 +2,13 @@ package healthcheck
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -16,17 +20,56 @@ import (
 	gokitmetrics "github.com/go-kit/kit/metrics"
 	ptypes "github.com/hanzoai/ingress-parser/types"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/net/http2"
 	"golang.org/x/sync/singleflight"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
-	healthpb "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/status"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/config/runtime"
 )
 
-const modeGRPC = "grpc"
+const (
+	modeGRPC = "grpc"
+	modeZAP  = "zap"
+)
+
+type grpcServingStatus int32
+
+const (
+	grpcServingStatusUnknown        grpcServingStatus = 0
+	grpcServingStatusServing        grpcServingStatus = 1
+	grpcServingStatusNotServing     grpcServingStatus = 2
+	grpcServingStatusServiceUnknown grpcServingStatus = 3
+)
+
+func (s grpcServingStatus) String() string {
+	switch s {
+	case grpcServingStatusUnknown:
+		return "UNKNOWN"
+	case grpcServingStatusServing:
+		return "SERVING"
+	case grpcServingStatusNotServing:
+		return "NOT_SERVING"
+	case grpcServingStatusServiceUnknown:
+		return "SERVICE_UNKNOWN"
+	default:
+		return strconv.Itoa(int(s))
+	}
+}
+
+// grpcHealthEmptyReq is a 5-byte gRPC Length-Prefixed-Message carrying an empty
+// grpc.health.v1.HealthCheckRequest{}.
+var grpcHealthEmptyReq = []byte{0, 0, 0, 0, 0}
+
+// grpcHealthH2CClient speaks cleartext HTTP/2 (h2c) for external gRPC Health
+// Checking Protocol v1 targets directly over HTTP/2.
+var grpcHealthH2CClient = &http.Client{
+	Transport: &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	},
+}
 
 // StatusSetter should be implemented by a service that, when the status of a
 // registered target change, needs to be notified of that change.
@@ -213,10 +256,45 @@ func (shc *ServiceHealthChecker) executeHealthCheck(ctx context.Context, config 
 	ctx, cancel := context.WithDeadline(ctx, time.Now().Add(shc.timeout))
 	defer cancel()
 
-	if config.Mode == modeGRPC {
+	switch config.Mode {
+	case modeGRPC:
 		return shc.checkHealthGRPC(ctx, target)
+	case modeZAP:
+		return shc.checkHealthZAP(ctx, target)
+	default:
+		return shc.checkHealthHTTP(ctx, target)
 	}
-	return shc.checkHealthHTTP(ctx, target)
+}
+
+// checkHealthZAP performs a Pure-PQ ZAP health check via shc.client (which
+// routes zap*:// targets over zap-proto.io/go/transport + zap-proto.io/http).
+func (shc *ServiceHealthChecker) checkHealthZAP(ctx context.Context, target *url.URL) error {
+	zapTarget := *target
+	if shc.config.Scheme == "" && !isZapHealthScheme(zapTarget.Scheme) {
+		zapTarget.Scheme = "zap+pq"
+	}
+	path := shc.config.Path
+	if path == "" {
+		path = "/healthz"
+	}
+	req, err := shc.newRequestWithPath(ctx, &zapTarget, path)
+	if err != nil {
+		return fmt.Errorf("create ZAP health request: %w", err)
+	}
+
+	resp, err := shc.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("ZAP health check failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if shc.config.Status == 0 && (resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusBadRequest) {
+		return fmt.Errorf("received error status code: %v", resp.StatusCode)
+	}
+	if shc.config.Status != 0 && shc.config.Status != resp.StatusCode {
+		return fmt.Errorf("received error status code: %v expected status code: %v", resp.StatusCode, shc.config.Status)
+	}
+	return nil
 }
 
 // checkHealthHTTP returns an error with a meaningful description if the health check failed.
@@ -246,16 +324,20 @@ func (shc *ServiceHealthChecker) checkHealthHTTP(ctx context.Context, target *ur
 }
 
 func (shc *ServiceHealthChecker) newRequest(ctx context.Context, target *url.URL) (*http.Request, error) {
-	pathURL, err := url.Parse(shc.config.Path)
+	return shc.newRequestWithPath(ctx, target, shc.config.Path)
+}
+
+func (shc *ServiceHealthChecker) newRequestWithPath(ctx context.Context, target *url.URL, path string) (*http.Request, error) {
+	pathURL, err := url.Parse(path)
 	if err != nil {
 		return nil, fmt.Errorf("parsing health check path: %w", err)
 	}
 
 	if pathURL.Host != "" || pathURL.Scheme != "" {
-		return nil, fmt.Errorf("health check path must be a relative URL, got: %q", shc.config.Path)
+		return nil, fmt.Errorf("health check path must be a relative URL, got: %q", path)
 	}
 
-	u, err := target.Parse(shc.config.Path)
+	u, err := target.Parse(path)
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +367,8 @@ func (shc *ServiceHealthChecker) newRequest(ctx context.Context, target *url.URL
 }
 
 // checkHealthGRPC returns an error with a meaningful description if the health check failed.
-// Dedicated to gRPC servers implementing gRPC Health Checking Protocol v1.
+// Dedicated to external gRPC servers implementing gRPC Health Checking Protocol v1
+// directly over HTTP/2.
 func (shc *ServiceHealthChecker) checkHealthGRPC(ctx context.Context, serverURL *url.URL) error {
 	u, err := serverURL.Parse(shc.config.Path)
 	if err != nil {
@@ -299,42 +382,144 @@ func (shc *ServiceHealthChecker) checkHealthGRPC(ctx context.Context, serverURL 
 
 	serverAddr := net.JoinHostPort(u.Hostname(), port)
 
-	var opts []grpc.DialOption
+	scheme := "http"
+	client := grpcHealthH2CClient
 	switch shc.config.Scheme {
 	case "http", "h2c", "":
-		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		scheme = "http"
+		client = grpcHealthH2CClient
+	case "https":
+		scheme = "https"
+		client = shc.client
+	default:
+		scheme = shc.config.Scheme
+		client = shc.client
 	}
 
-	conn, err := grpc.DialContext(ctx, serverAddr, opts...)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, scheme+"://"+serverAddr+"/grpc.health.v1.Health/Check", bytes.NewReader(grpcHealthEmptyReq))
 	if err != nil {
+		return fmt.Errorf("failed to create gRPC health request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("TE", "trailers")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return context.Canceled
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("fail to connect to %s within %s: %w", serverAddr, shc.config.Timeout, err)
 		}
 		return fmt.Errorf("fail to connect to %s: %w", serverAddr, err)
 	}
-	defer func() { _ = conn.Close() }()
+	defer resp.Body.Close()
 
-	resp, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
-	if err != nil {
-		if stat, ok := status.FromError(err); ok {
-			switch stat.Code() {
-			case codes.Unimplemented:
-				return fmt.Errorf("gRPC server does not implement the health protocol: %w", err)
-			case codes.DeadlineExceeded:
-				return fmt.Errorf("gRPC health check timeout: %w", err)
-			case codes.Canceled:
-				return context.Canceled
-			}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if readErr != nil {
+		if errors.Is(readErr, context.Canceled) {
+			return context.Canceled
 		}
-
-		return fmt.Errorf("gRPC health check failed: %w", err)
+		if errors.Is(readErr, context.DeadlineExceeded) {
+			return fmt.Errorf("gRPC health check timeout: %w", readErr)
+		}
+		return fmt.Errorf("gRPC health check read failed: %w", readErr)
 	}
 
-	if resp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
-		return fmt.Errorf("received gRPC status code: %v", resp.GetStatus())
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("gRPC health check HTTP status: %d", resp.StatusCode)
+	}
+
+	grpcStatusRaw := resp.Trailer.Get("Grpc-Status")
+	if grpcStatusRaw == "" {
+		grpcStatusRaw = resp.Header.Get("Grpc-Status")
+	}
+	grpcMsg := resp.Trailer.Get("Grpc-Message")
+	if grpcMsg == "" {
+		grpcMsg = resp.Header.Get("Grpc-Message")
+	}
+
+	if grpcStatusRaw != "" && grpcStatusRaw != "0" {
+		code := dynamic.GRPCCodeUnknown
+		_ = code.UnmarshalJSON([]byte(grpcStatusRaw))
+		switch code {
+		case dynamic.GRPCCodeUnimplemented:
+			return fmt.Errorf("gRPC server does not implement the health protocol: %s", grpcMsg)
+		case dynamic.GRPCCodeDeadlineExceeded:
+			return fmt.Errorf("gRPC health check timeout: %s", grpcMsg)
+		case dynamic.GRPCCodeCanceled:
+			return context.Canceled
+		default:
+			return fmt.Errorf("gRPC health check failed (code %s): %s", code, grpcMsg)
+		}
+	}
+
+	servingStatus, err := decodeGRPCHealthStatus(body)
+	if err != nil {
+		return fmt.Errorf("gRPC health check decode failed: %w", err)
+	}
+	if servingStatus != grpcServingStatusServing {
+		return fmt.Errorf("received gRPC status code: %v", servingStatus)
 	}
 
 	return nil
+}
+
+// decodeGRPCHealthStatus parses a 5-byte gRPC Length-Prefixed-Message frame
+// containing a protobuf grpc.health.v1.HealthCheckResponse (field 1: varint status).
+func decodeGRPCHealthStatus(frame []byte) (grpcServingStatus, error) {
+	if len(frame) < 5 {
+		return grpcServingStatusUnknown, fmt.Errorf("short gRPC frame (%d bytes)", len(frame))
+	}
+	if frame[0] != 0 {
+		return grpcServingStatusUnknown, fmt.Errorf("unsupported gRPC compression flag %d", frame[0])
+	}
+	msgLen := int(binary.BigEndian.Uint32(frame[1:5]))
+	if len(frame) < 5+msgLen {
+		return grpcServingStatusUnknown, fmt.Errorf("truncated gRPC payload (have %d, want %d)", len(frame)-5, msgLen)
+	}
+
+	msg := frame[5 : 5+msgLen]
+	status := grpcServingStatusUnknown
+	for len(msg) > 0 {
+		tag, n := binary.Uvarint(msg)
+		if n <= 0 {
+			return grpcServingStatusUnknown, errors.New("invalid protobuf field tag")
+		}
+		msg = msg[n:]
+		fieldNum := tag >> 3
+		wireType := tag & 0x7
+		switch wireType {
+		case 0: // varint
+			v, vn := binary.Uvarint(msg)
+			if vn <= 0 {
+				return grpcServingStatusUnknown, errors.New("invalid protobuf varint")
+			}
+			msg = msg[vn:]
+			if fieldNum == 1 {
+				status = grpcServingStatus(v)
+			}
+		case 1: // 64-bit
+			if len(msg) < 8 {
+				return grpcServingStatusUnknown, errors.New("truncated 64-bit protobuf field")
+			}
+			msg = msg[8:]
+		case 2: // length-delimited
+			l, ln := binary.Uvarint(msg)
+			if ln <= 0 || uint64(len(msg)-ln) < l {
+				return grpcServingStatusUnknown, errors.New("truncated length-delimited protobuf field")
+			}
+			msg = msg[ln+int(l):]
+		case 5: // 32-bit
+			if len(msg) < 4 {
+				return grpcServingStatusUnknown, errors.New("truncated 32-bit protobuf field")
+			}
+			msg = msg[4:]
+		default:
+			return grpcServingStatusUnknown, fmt.Errorf("unsupported protobuf wire type %d", wireType)
+		}
+	}
+	return status, nil
 }
 
 type PassiveServiceHealthChecker struct {
