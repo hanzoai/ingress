@@ -1,6 +1,7 @@
 package quasarha
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -51,7 +52,10 @@ type hanzodLeaseStore struct {
 
 	connMu   sync.Mutex
 	conn     net.Conn
+	connBr   *bufio.Reader
 	connAddr string
+	wbuf     []byte
+	rbuf     []byte
 }
 
 var _ lease.Store = (*hanzodLeaseStore)(nil)
@@ -116,17 +120,6 @@ func newHanzodLeaseStore(endpoints []string, tlsCfg *tls.Config, _ string, requi
 	}, nil
 }
 
-func (s *hanzodLeaseStore) orderedEndpoints() []string {
-	s.mu.Lock()
-	start := s.idx % len(s.endpoints)
-	s.mu.Unlock()
-	out := make([]string, len(s.endpoints))
-	for i := range s.endpoints {
-		out[i] = s.endpoints[(start+i)%len(s.endpoints)]
-	}
-	return out
-}
-
 func (s *hanzodLeaseStore) advance() {
 	s.mu.Lock()
 	s.idx = (s.idx + 1) % len(s.endpoints)
@@ -143,34 +136,35 @@ type zapLeaseWireResp struct {
 }
 
 func (s *hanzodLeaseStore) Get(ctx context.Context, key string) (lease.Record, error) {
-	payload := encodeZAPLeaseGetReq(key)
+	n := len(s.endpoints)
+	start := 0
+	if n > 1 {
+		s.mu.Lock()
+		start = s.idx % n
+		s.mu.Unlock()
+	}
 	var lastErr error
-	for _, addr := range s.orderedEndpoints() {
+	for i := 0; i < n; i++ {
+		addr := s.endpoints[(start+i)%n]
 		if ctx.Err() != nil {
 			return lease.Record{}, ctx.Err()
 		}
-		resp, err := s.doSingleGet(ctx, addr, payload)
+		rec, unavailable, errMsg, err := s.doSingleGet(ctx, addr, key)
 		if err != nil {
 			lastErr = fmt.Errorf("%s: %w", addr, err)
-			s.advance()
+			if n > 1 {
+				s.advance()
+			}
 			continue
 		}
-		if !resp.OK && resp.ErrCode == zapLeaseErrUnavailable {
-			lastErr = fmt.Errorf("%s: unavailable: %s", addr, resp.Err)
-			s.advance()
+		if unavailable {
+			lastErr = fmt.Errorf("%s: unavailable: %s", addr, errMsg)
+			if n > 1 {
+				s.advance()
+			}
 			continue
 		}
-		if !resp.OK {
-			return lease.Record{}, fmt.Errorf("quasarha: zap lease get %s failed (code=%d): %s", key, resp.ErrCode, resp.Err)
-		}
-		if !resp.Exists || len(resp.Value) == 0 {
-			return lease.Record{Exists: false, ModRev: resp.ModRev}, nil
-		}
-		var wl lease.WriterLease
-		if err := json.Unmarshal(resp.Value, &wl); err != nil {
-			return lease.Record{}, fmt.Errorf("quasarha: decode lease %s: %w", key, err)
-		}
-		return lease.Record{Lease: wl, ModRev: resp.ModRev, Exists: true}, nil
+		return rec, nil
 	}
 	if lastErr == nil {
 		lastErr = lease.ErrQuorumLost
@@ -182,6 +176,7 @@ func (s *hanzodLeaseStore) closeConnLocked() {
 	if s.conn != nil {
 		_ = s.conn.Close()
 		s.conn = nil
+		s.connBr = nil
 		s.connAddr = ""
 	}
 }
@@ -193,7 +188,7 @@ func (s *hanzodLeaseStore) Close() error {
 	return nil
 }
 
-func (s *hanzodLeaseStore) dialConnLocked(ctx context.Context, addr string) (net.Conn, error) {
+func (s *hanzodLeaseStore) dialConnLocked(ctx context.Context, addr string) (net.Conn, *bufio.Reader, error) {
 	deadline := time.Now().Add(s.timeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
@@ -204,27 +199,36 @@ func (s *hanzodLeaseStore) dialConnLocked(ctx context.Context, addr string) (net
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("dial Pure-PQ ZAP: %w", err)
+		return nil, nil, fmt.Errorf("dial Pure-PQ ZAP: %w", err)
 	}
+	if tc, ok := conn.(*tls.Conn); ok {
+		if nc, ok := tc.NetConn().(*net.TCPConn); ok {
+			_ = nc.SetNoDelay(true)
+		}
+	}
+	br := bufio.NewReaderSize(conn, 4096)
 	_ = conn.SetDeadline(deadline)
-	if err := writeLEFrame(conn, encodeZAPNodeIDHandshake(s.nodeID)); err != nil {
+	hs := encodeZAPNodeIDHandshake(s.nodeID)
+	s.wbuf = appendLEFrame(s.wbuf[:0], hs)
+	if _, err := conn.Write(s.wbuf); err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("write ZAP handshake: %w", err)
+		return nil, nil, fmt.Errorf("write ZAP handshake: %w", err)
 	}
-	peerHS, err := readLEFrame(conn)
+	var peerHS []byte
+	peerHS, s.rbuf, err = readLEFrameInto(br, s.rbuf)
 	if err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("read ZAP handshake: %w", err)
+		return nil, nil, fmt.Errorf("read ZAP handshake: %w", err)
 	}
 	if _, ok := decodeZAPNodeIDHandshake(peerHS); !ok {
 		_ = conn.Close()
-		return nil, errors.New("invalid ZAP peer handshake")
+		return nil, nil, errors.New("invalid ZAP peer handshake")
 	}
 	_ = conn.SetDeadline(time.Time{})
-	return conn, nil
+	return conn, br, nil
 }
 
-func (s *hanzodLeaseStore) exchangeGetLocked(ctx context.Context, conn net.Conn, payload []byte) (zapLeaseWireResp, error) {
+func (s *hanzodLeaseStore) exchangeGetLocked(ctx context.Context, conn net.Conn, br *bufio.Reader, key string) (lease.Record, bool, string, error) {
 	deadline := time.Now().Add(s.timeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
@@ -233,14 +237,43 @@ func (s *hanzodLeaseStore) exchangeGetLocked(ctx context.Context, conn net.Conn,
 	defer func() { _ = conn.SetDeadline(time.Time{}) }()
 
 	corrID := s.corrID.Add(1)
-	frame := wrapZAPCorrelated(corrID, zapReqFlagReq, encodeZAPRaw(zapOpLeaseGet, payload))
-	if err := writeLEFrame(conn, frame); err != nil {
-		return zapLeaseWireResp{}, fmt.Errorf("write ZAP lease get: %w", err)
+	// Coalesce [4B frameLen][8B corr+flag][16B ZAP hdr][8B root][2B keyLen][key]
+	// into a single TLS 1.3 record write with zero intermediate allocations.
+	payLen := 2 + len(key)
+	zapTotal := zapHeaderSize + 8 + payLen
+	frameLen := zapCorrelatedHdrSize + zapTotal
+	totalLen := 4 + frameLen
+	if cap(s.wbuf) < totalLen {
+		s.wbuf = make([]byte, totalLen)
+	} else {
+		s.wbuf = s.wbuf[:totalLen]
+	}
+	buf := s.wbuf
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(frameLen))
+	binary.LittleEndian.PutUint32(buf[4:8], corrID)
+	binary.LittleEndian.PutUint32(buf[8:12], zapReqFlagReq)
+	// ZAP header at offset 12..28
+	buf[12], buf[13], buf[14], buf[15] = 'Z', 'A', 'P', 0
+	binary.LittleEndian.PutUint16(buf[16:18], zapWireVersion2)
+	binary.LittleEndian.PutUint16(buf[18:20], zapOpLeaseGet<<8)
+	binary.LittleEndian.PutUint32(buf[20:24], zapHeaderSize)
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(zapTotal))
+	// ZAP root at offset 28..36
+	binary.LittleEndian.PutUint32(buf[28:32], 8)
+	binary.LittleEndian.PutUint32(buf[32:36], uint32(payLen))
+	// Lease get payload at offset 36..
+	binary.LittleEndian.PutUint16(buf[36:38], uint16(len(key)))
+	copy(buf[38:], key)
+
+	if _, err := conn.Write(buf); err != nil {
+		return lease.Record{}, false, "", fmt.Errorf("write ZAP lease get: %w", err)
 	}
 	for {
-		raw, err := readLEFrame(conn)
+		var raw []byte
+		var err error
+		raw, s.rbuf, err = readLEFrameInto(br, s.rbuf)
 		if err != nil {
-			return zapLeaseWireResp{}, fmt.Errorf("read ZAP lease resp: %w", err)
+			return lease.Record{}, false, "", fmt.Errorf("read ZAP lease resp: %w", err)
 		}
 		gotCorr, flag, inner, ok := unwrapZAPCorrelated(raw)
 		if !ok || flag != zapReqFlagResp || gotCorr != corrID {
@@ -248,20 +281,33 @@ func (s *hanzodLeaseStore) exchangeGetLocked(ctx context.Context, conn net.Conn,
 		}
 		op, rpay, ok := decodeZAPRaw(inner)
 		if !ok {
-			return zapLeaseWireResp{}, errors.New("malformed ZAP frame")
+			return lease.Record{}, false, "", errors.New("malformed ZAP frame")
 		}
 		if op != zapOpLeaseGetResp {
-			return zapLeaseWireResp{}, fmt.Errorf("unexpected ZAP resp op 0x%x (want 0x%x)", op, zapOpLeaseGetResp)
+			return lease.Record{}, false, "", fmt.Errorf("unexpected ZAP resp op 0x%x (want 0x%x)", op, zapOpLeaseGetResp)
 		}
-		parsed, ok := decodeZAPLeaseResp(rpay)
+		parsed, ok := decodeZAPLeaseRespNoCopy(rpay)
 		if !ok {
-			return zapLeaseWireResp{}, errors.New("malformed binary lease resp")
+			return lease.Record{}, false, "", errors.New("malformed binary lease resp")
 		}
-		return parsed, nil
+		if !parsed.OK && parsed.ErrCode == zapLeaseErrUnavailable {
+			return lease.Record{}, true, parsed.Err, nil
+		}
+		if !parsed.OK {
+			return lease.Record{}, false, "", fmt.Errorf("quasarha: zap lease get %s failed (code=%d): %s", key, parsed.ErrCode, parsed.Err)
+		}
+		if !parsed.Exists || len(parsed.Value) == 0 {
+			return lease.Record{Exists: false, ModRev: parsed.ModRev}, false, "", nil
+		}
+		var wl lease.WriterLease
+		if err := json.Unmarshal(parsed.Value, &wl); err != nil {
+			return lease.Record{}, false, "", fmt.Errorf("quasarha: decode lease %s: %w", key, err)
+		}
+		return lease.Record{Lease: wl, ModRev: parsed.ModRev, Exists: true}, false, "", nil
 	}
 }
 
-func (s *hanzodLeaseStore) doSingleGet(ctx context.Context, addr string, payload []byte) (zapLeaseWireResp, error) {
+func (s *hanzodLeaseStore) doSingleGet(ctx context.Context, addr, key string) (lease.Record, bool, string, error) {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 
@@ -269,25 +315,26 @@ func (s *hanzodLeaseStore) doSingleGet(ctx context.Context, addr string, payload
 		reused := false
 		if s.conn == nil || s.connAddr != addr {
 			s.closeConnLocked()
-			conn, err := s.dialConnLocked(ctx, addr)
+			conn, br, err := s.dialConnLocked(ctx, addr)
 			if err != nil {
-				return zapLeaseWireResp{}, err
+				return lease.Record{}, false, "", err
 			}
 			s.conn = conn
+			s.connBr = br
 			s.connAddr = addr
 		} else {
 			reused = true
 		}
-		resp, err := s.exchangeGetLocked(ctx, s.conn, payload)
+		rec, unavail, errMsg, err := s.exchangeGetLocked(ctx, s.conn, s.connBr, key)
 		if err == nil {
-			return resp, nil
+			return rec, unavail, errMsg, nil
 		}
 		s.closeConnLocked()
 		if !reused || ctx.Err() != nil {
-			return zapLeaseWireResp{}, err
+			return lease.Record{}, false, "", err
 		}
 	}
-	return zapLeaseWireResp{}, errors.New("zap lease get failed after reconnect")
+	return lease.Record{}, false, "", errors.New("zap lease get failed after reconnect")
 }
 
 func (s *hanzodLeaseStore) Create(context.Context, string, lease.WriterLease) (bool, lease.Record, error) {
@@ -306,6 +353,19 @@ func encodeZAPLeaseGetReq(key string) []byte {
 }
 
 func decodeZAPLeaseResp(raw []byte) (zapLeaseWireResp, bool) {
+	resp, ok := decodeZAPLeaseRespNoCopy(raw)
+	if !ok {
+		return zapLeaseWireResp{}, false
+	}
+	if len(resp.Value) > 0 {
+		val := make([]byte, len(resp.Value))
+		copy(val, resp.Value)
+		resp.Value = val
+	}
+	return resp, true
+}
+
+func decodeZAPLeaseRespNoCopy(raw []byte) (zapLeaseWireResp, bool) {
 	if len(raw) < 15 {
 		return zapLeaseWireResp{}, false
 	}
@@ -318,13 +378,16 @@ func decodeZAPLeaseResp(raw []byte) (zapLeaseWireResp, bool) {
 	if vlen < 0 || len(raw) < pos+vlen+2 {
 		return zapLeaseWireResp{}, false
 	}
-	val := make([]byte, vlen)
-	copy(val, raw[pos:pos+vlen])
+	val := raw[pos : pos+vlen]
 	pos += vlen
 	elen := int(binary.LittleEndian.Uint16(raw[pos : pos+2]))
 	pos += 2
 	if len(raw) < pos+elen {
 		return zapLeaseWireResp{}, false
+	}
+	var errStr string
+	if elen > 0 {
+		errStr = string(raw[pos : pos+elen])
 	}
 	return zapLeaseWireResp{
 		OK:      okVal,
@@ -332,18 +395,51 @@ func decodeZAPLeaseResp(raw []byte) (zapLeaseWireResp, bool) {
 		ErrCode: errCode,
 		ModRev:  modRev,
 		Value:   val,
-		Err:     string(raw[pos : pos+elen]),
+		Err:     errStr,
 	}, true
 }
 
+func appendLEFrame(dst, frame []byte) []byte {
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(frame)))
+	return append(dst, frame...)
+}
+
 func writeLEFrame(w io.Writer, frame []byte) error {
-	var hdr [4]byte
-	binary.LittleEndian.PutUint32(hdr[:], uint32(len(frame)))
-	if _, err := w.Write(hdr[:]); err != nil {
+	var stack [512]byte
+	if len(frame)+4 <= len(stack) {
+		binary.LittleEndian.PutUint32(stack[0:4], uint32(len(frame)))
+		copy(stack[4:], frame)
+		_, err := w.Write(stack[:4+len(frame)])
 		return err
 	}
-	_, err := w.Write(frame)
+	buf := make([]byte, 4+len(frame))
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(len(frame)))
+	copy(buf[4:], frame)
+	_, err := w.Write(buf)
 	return err
+}
+
+func readLEFrameInto(r *bufio.Reader, buf []byte) ([]byte, []byte, error) {
+	hdr, err := r.Peek(4)
+	if err != nil {
+		return nil, buf, err
+	}
+	n := binary.LittleEndian.Uint32(hdr)
+	if _, err := r.Discard(4); err != nil {
+		return nil, buf, err
+	}
+	if n == 0 || int(n) > zapMaxFrameSize {
+		return nil, buf, fmt.Errorf("invalid ZAP frame length %d", n)
+	}
+	if uint32(cap(buf)) < n {
+		buf = make([]byte, n)
+	} else {
+		buf = buf[:n]
+	}
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, buf, err
+	}
+	return buf, buf, nil
 }
 
 func readLEFrame(r io.Reader) ([]byte, error) {
@@ -439,9 +535,7 @@ func decodeZAPRaw(raw []byte) (uint16, []byte, bool) {
 	if start < zapHeaderSize || end > totalSz {
 		return 0, nil, false
 	}
-	out := make([]byte, length)
-	copy(out, raw[start:end])
-	return op, out, true
+	return op, raw[start:end], true
 }
 
 func wrapZAPCorrelated(corrID, flag uint32, zapMsg []byte) []byte {

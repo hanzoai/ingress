@@ -20,6 +20,7 @@ type ResponseModifier struct {
 	modifier    func(*http.Response) error // can be nil
 	modified    bool                       // whether modifier has already been called for the current request
 	modifierErr error                      // returned by modifier call
+	resp        http.Response
 }
 
 // NewResponseModifier returns a new ResponseModifier instance.
@@ -56,12 +57,10 @@ func (r *ResponseModifier) WriteHeader(code int) {
 		return
 	}
 
-	resp := http.Response{
-		Header:  r.rw.Header(),
-		Request: r.req,
-	}
+	r.resp.Header = r.rw.Header()
+	r.resp.Request = r.req
 
-	if err := r.modifier(&resp); err != nil {
+	if err := r.modifier(&r.resp); err != nil {
 		r.modifierErr = err
 		// we are propagating when we are called in Write, but we're logging anyway,
 		// because we could be called from another place which does not take care of

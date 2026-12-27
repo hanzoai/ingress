@@ -98,7 +98,36 @@ func parseObjectRoot(root string) (bucket, prefix string, ok bool) {
 // always safe to join under the middleware's prefix — a request can never read
 // outside its own site.
 func cleanRel(name string) string {
-	return strings.TrimPrefix(path.Clean("/"+strings.TrimPrefix(name, "/")), "/")
+	s := name
+	if len(s) > 0 && s[0] == '/' {
+		s = s[1:]
+	}
+	if s == "" {
+		return ""
+	}
+	if isCleanRelPath(s) {
+		return s
+	}
+	return strings.TrimPrefix(path.Clean("/"+s), "/")
+}
+
+// isCleanRelPath reports whether a leading-slash-trimmed path is already
+// canonical (no empty segments, no "." or ".." segments, no trailing slash).
+func isCleanRelPath(s string) bool {
+	if s[len(s)-1] == '/' {
+		return false
+	}
+	segStart := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == '/' {
+			seg := s[segStart:i]
+			if len(seg) == 0 || seg == "." || seg == ".." {
+				return false
+			}
+			segStart = i + 1
+		}
+	}
+	return true
 }
 
 // keyFor maps a request path to an object key inside the configured prefix.
@@ -119,6 +148,12 @@ func (s *s3FS) Open(name string) (http.File, error) {
 	return s.openCtx(context.Background(), name)
 }
 
+// fileOpener is optionally implemented by objectStores (such as cachedStore)
+// that can resolve metadata and body in a single lookup.
+type fileOpener interface {
+	openFile(ctx context.Context, key string) (http.File, error)
+}
+
 // openCtx resolves a path bound to ctx, so a client disconnect cancels the
 // object-store reads. Directories (root and any trailing-slash path) resolve to
 // a lazily-listed directory; everything else resolves to an object, or
@@ -130,8 +165,16 @@ func (s *s3FS) openCtx(ctx context.Context, name string) (http.File, error) {
 
 	key := s.keyFor(name)
 
-	if name == "/" || strings.HasSuffix(name, "/") {
+	if name == "/" || name[len(name)-1] == '/' {
 		return &s3Dir{store: s.store, key: key}, nil
+	}
+
+	if fo, ok := s.store.(fileOpener); ok {
+		f, err := fo.openFile(ctx, key)
+		if err != nil {
+			return nil, mapOpenErr(name, err)
+		}
+		return f, nil
 	}
 
 	sctx, cancel := context.WithTimeout(ctx, metadataTimeout)

@@ -23,14 +23,15 @@ const (
 )
 
 type limiter interface {
-	Allow(ctx context.Context, token string) (*time.Duration, error)
+	Allow(ctx context.Context, token string) (time.Duration, bool, error)
 }
 
 // rateLimiter implements rate limiting and traffic shaping with a set of token buckets;
 // one for each traffic source. The same parameters are applied to all the buckets.
 type rateLimiter struct {
-	name string
-	rate rate.Limit // reqs/s
+	name   string
+	prefix string
+	rate   rate.Limit // reqs/s
 	// maxDelay is the maximum duration we're willing to wait for a bucket reservation to become effective, in nanoseconds.
 	// For now it is somewhat arbitrarily set to 1/(2*rate).
 	maxDelay      time.Duration
@@ -115,6 +116,7 @@ func New(ctx context.Context, next http.Handler, config dynamic.RateLimit, name 
 	return &rateLimiter{
 		logger:        logger,
 		name:          name,
+		prefix:        name + ":",
 		rate:          rate.Limit(rtl),
 		maxDelay:      maxDelay,
 		next:          next,
@@ -128,26 +130,25 @@ func (rl *rateLimiter) GetTracingInformation() (string, string) {
 }
 
 func (rl *rateLimiter) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	logger := middlewares.GetLogger(req.Context(), rl.name, typeName)
-	ctx := logger.WithContext(req.Context())
+	ctx := req.Context()
 
 	source, amount, err := rl.sourceMatcher.Extract(req)
 	if err != nil {
-		logger.Error().Err(err).Msg("Could not extract source of request")
+		middlewares.GetLogger(ctx, rl.name, typeName).Error().Err(err).Msg("Could not extract source of request")
 		http.Error(rw, "could not extract source of request", http.StatusInternalServerError)
 		return
 	}
 
 	if amount != 1 {
-		logger.Info().Msgf("ignoring token bucket amount > 1: %d", amount)
+		middlewares.GetLogger(ctx, rl.name, typeName).Info().Msgf("ignoring token bucket amount > 1: %d", amount)
 	}
 
 	// Each rate limiter has its own source space,
 	// ensuring independence between rate limiters,
 	// i.e., rate limit rules are only applied based on traffic
 	// where the rate limiter is active.
-	rlSource := fmt.Sprintf("%s:%s", rl.name, source)
-	delay, err := rl.limiter.Allow(ctx, rlSource)
+	rlSource := rl.prefix + source
+	delay, allowed, err := rl.limiter.Allow(ctx, rlSource)
 	if err != nil {
 		rl.logger.Error().Err(err).Msg("Could not insert/update bucket")
 		observability.SetStatusErrorf(ctx, "Could not insert/update bucket")
@@ -155,24 +156,31 @@ func (rl *rateLimiter) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if delay == nil {
+	if !allowed {
 		observability.SetStatusErrorf(ctx, "No bursty traffic allowed")
 		http.Error(rw, "No bursty traffic allowed", http.StatusTooManyRequests)
 		return
 	}
 
-	if *delay > rl.maxDelay {
-		rl.serveDelayError(ctx, rw, *delay)
+	if delay > rl.maxDelay {
+		rl.serveDelayError(ctx, rw, delay)
 		return
 	}
 
-	select {
-	case <-ctx.Done():
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			observability.SetStatusErrorf(ctx, "Context canceled")
+			http.Error(rw, "context canceled", http.StatusInternalServerError)
+			return
+		case <-timer.C:
+		}
+	} else if ctx.Err() != nil {
 		observability.SetStatusErrorf(ctx, "Context canceled")
 		http.Error(rw, "context canceled", http.StatusInternalServerError)
 		return
-
-	case <-time.After(*delay):
 	}
 
 	rl.next.ServeHTTP(rw, req)

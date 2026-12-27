@@ -147,6 +147,7 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 		if err != nil {
 			return nil, err
 		}
+		tuneZapTCP(raw)
 		if dl, ok := ctx.Deadline(); ok {
 			_ = raw.SetDeadline(dl)
 		} else if t.dialTimeout > 0 {
@@ -183,6 +184,7 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 	if err != nil {
 		return nil, err
 	}
+	tuneZapTCP(raw)
 	tc := tls.Client(raw, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
 		_ = tc.Close()
@@ -309,9 +311,21 @@ func (t *pqNativeZapTransport) RoundTrip(req *http.Request) (*http.Response, err
 	if status == 0 {
 		status = http.StatusOK
 	}
-	hdr := make(http.Header, len(opResp.Headers))
-	for _, kv := range opResp.Headers {
-		hdr.Add(kv.Key, kv.Value)
+	nHdr := len(opResp.Headers)
+	hdr := make(http.Header, nHdr)
+	if nHdr > 0 {
+		slab := make([]string, nHdr)
+		si := 0
+		for _, kv := range opResp.Headers {
+			k := textproto.CanonicalMIMEHeaderKey(kv.Key)
+			if existing, ok := hdr[k]; ok {
+				hdr[k] = append(existing, kv.Value)
+				continue
+			}
+			slab[si] = kv.Value
+			hdr[k] = slab[si : si+1 : si+1]
+			si++
+		}
 	}
 
 	// Incremental streaming path: backend set EdgeFlagStreaming on the head
@@ -328,7 +342,7 @@ func (t *pqNativeZapTransport) RoundTrip(req *http.Request) (*http.Response, err
 		}
 		return &http.Response{
 			StatusCode:    status,
-			Status:        strconv.Itoa(status) + " " + http.StatusText(status),
+			Status:        httpStatusLine(status, ""),
 			Proto:         "ZAP/1.0",
 			ProtoMajor:    1,
 			ProtoMinor:    0,
@@ -340,7 +354,13 @@ func (t *pqNativeZapTransport) RoundTrip(req *http.Request) (*http.Response, err
 	}
 
 	// Unary path: copy payload out of pooled rbuf and recycle conn immediately.
-	payload := append([]byte(nil), opResp.Payload...)
+	var bodyReader io.ReadCloser = http.NoBody
+	payloadLen := len(opResp.Payload)
+	if payloadLen > 0 {
+		payload := make([]byte, payloadLen)
+		copy(payload, opResp.Payload)
+		bodyReader = io.NopCloser(bytes.NewReader(payload))
+	}
 	if !stop() {
 		t.closeConn(pc)
 		return nil, context.Cause(ctx)
@@ -350,13 +370,13 @@ func (t *pqNativeZapTransport) RoundTrip(req *http.Request) (*http.Response, err
 
 	return &http.Response{
 		StatusCode:    status,
-		Status:        strconv.Itoa(status) + " " + http.StatusText(status),
+		Status:        httpStatusLine(status, ""),
 		Proto:         "ZAP/1.0",
 		ProtoMajor:    1,
 		ProtoMinor:    0,
 		Header:        hdr,
-		Body:          io.NopCloser(bytes.NewReader(payload)),
-		ContentLength: int64(len(payload)),
+		Body:          bodyReader,
+		ContentLength: int64(payloadLen),
 		Request:       req,
 	}, nil
 }
@@ -484,49 +504,65 @@ func (b *pqNativeStreamBody) Close() error {
 	return nil
 }
 
+var (
+	canonHeaderZAPOp       = textproto.CanonicalMIMEHeaderKey(HeaderZAPOp)
+	canonHeaderRLCharged   = textproto.CanonicalMIMEHeaderKey(gwedge.HeaderEdgeRateLimitCharged)
+	canonHeaderBillDecided = textproto.CanonicalMIMEHeaderKey(gwedge.HeaderEdgeBillingDecided)
+	canonHeaderOrg         = textproto.CanonicalMIMEHeaderKey(authz.HeaderOrg)
+	canonHeaderUser        = textproto.CanonicalMIMEHeaderKey(authz.HeaderUser)
+	canonHeaderUserAdmin   = textproto.CanonicalMIMEHeaderKey(authz.HeaderUserAdmin)
+	canonHeaderUserPerms   = textproto.CanonicalMIMEHeaderKey(authz.HeaderUserPermissions)
+)
+
+func firstCanonicalHeader(h http.Header, key string) string {
+	if vs := h[key]; len(vs) > 0 {
+		return vs[0]
+	}
+	return ""
+}
+
 func httpRequestToNativeOp(req *http.Request, maxBody int64, seq *atomic.Uint64) (gwedge.OpRequest, error) {
 	if maxBody <= 0 {
 		maxBody = defaultMaxZapBodyBytes
 	}
 	var payload []byte
-	if req.Body != nil {
-		b, err := io.ReadAll(io.LimitReader(req.Body, maxBody+1))
-		_ = req.Body.Close()
+	if req.Body != nil && req.Body != http.NoBody {
+		b, err := readBoundedBody(req.Body, req.ContentLength, maxBody, "zap-native")
 		if err != nil {
 			return gwedge.OpRequest{}, err
-		}
-		if int64(len(b)) > maxBody {
-			return gwedge.OpRequest{}, fmt.Errorf("zap-native: request body exceeds %d-byte cap", maxBody)
 		}
 		payload = b
 	}
 
-	opID := req.Header.Get(HeaderZAPOp)
+	opID := firstCanonicalHeader(req.Header, canonHeaderZAPOp)
 	if opID == "" && req.URL != nil {
 		opID = req.Method + " " + req.URL.RequestURI()
 	}
 
 	var edgeFlags uint32
-	if req.Header.Get(gwedge.HeaderEdgeRateLimitCharged) == "1" {
+	if firstCanonicalHeader(req.Header, canonHeaderRLCharged) == "1" {
 		edgeFlags |= gwedge.EdgeFlagRateLimitCharged
 	}
-	if req.Header.Get(gwedge.HeaderEdgeBillingDecided) == "1" {
+	if firstCanonicalHeader(req.Header, canonHeaderBillDecided) == "1" {
 		edgeFlags |= gwedge.EdgeFlagBillingDecided
 	}
-	if strings.Contains(req.Header.Get("Accept"), "text/event-stream") || (req.URL != nil && strings.Contains(req.URL.RawQuery, "stream=true")) {
+	if strings.Contains(firstCanonicalHeader(req.Header, "Accept"), "text/event-stream") || (req.URL != nil && strings.Contains(req.URL.RawQuery, "stream=true")) {
 		edgeFlags |= gwedge.EdgeFlagStreaming
 	}
 
-	isAdmin := strings.EqualFold(req.Header.Get(authz.HeaderUserAdmin), "true")
-	perms, _ := strconv.ParseInt(req.Header.Get(authz.HeaderUserPermissions), 10, 64)
+	isAdmin := strings.EqualFold(firstCanonicalHeader(req.Header, canonHeaderUserAdmin), "true")
+	var perms int64
+	if ps := firstCanonicalHeader(req.Header, canonHeaderUserPerms); ps != "" {
+		perms, _ = strconv.ParseInt(ps, 10, 64)
+	}
 
 	pairs := make([]gwedge.HeaderPair, 0, len(req.Header))
 	for k, vals := range req.Header {
 		ck := textproto.CanonicalMIMEHeaderKey(k)
 		// Identity and edge-decision headers travel in typed ZAP slots, not duplicated as strings.
 		switch ck {
-		case authz.HeaderOrg, authz.HeaderUser, authz.HeaderUserAdmin, authz.HeaderUserPermissions,
-			gwedge.HeaderEdgeRateLimitCharged, gwedge.HeaderEdgeBillingDecided, HeaderZAPOp:
+		case canonHeaderOrg, canonHeaderUser, canonHeaderUserAdmin, canonHeaderUserPerms,
+			canonHeaderRLCharged, canonHeaderBillDecided, canonHeaderZAPOp:
 			continue
 		}
 		for _, v := range vals {
@@ -541,8 +577,8 @@ func httpRequestToNativeOp(req *http.Request, maxBody int64, seq *atomic.Uint64)
 
 	return gwedge.OpRequest{
 		OpID:        opID,
-		TenantID:    req.Header.Get(authz.HeaderOrg),
-		UserID:      req.Header.Get(authz.HeaderUser),
+		TenantID:    firstCanonicalHeader(req.Header, canonHeaderOrg),
+		UserID:      firstCanonicalHeader(req.Header, canonHeaderUser),
 		IsAdmin:     isAdmin,
 		Permissions: perms,
 		EdgeFlags:   edgeFlags,
@@ -556,14 +592,27 @@ func httpRequestToNativeOp(req *http.Request, maxBody int64, seq *atomic.Uint64)
 // (WebSockets / h2c) that requires raw connection hijacking rather than
 // framed request/response ZAP transport.
 func isUpgradeRequest(req *http.Request) bool {
-	if req == nil {
+	if req == nil || len(req.Header) == 0 {
 		return false
 	}
-	if req.Header.Get("Upgrade") != "" {
+	if u := req.Header["Upgrade"]; len(u) > 0 && u[0] != "" {
 		return true
 	}
-	for _, v := range req.Header.Values("Connection") {
-		for tok := range strings.SplitSeq(v, ",") {
+	for _, v := range req.Header["Connection"] {
+		if len(v) < 7 {
+			continue
+		}
+		if v == "keep-alive" || v == "Keep-Alive" {
+			continue
+		}
+		rem := v
+		for len(rem) > 0 {
+			var tok string
+			if i := strings.IndexByte(rem, ','); i >= 0 {
+				tok, rem = rem[:i], rem[i+1:]
+			} else {
+				tok, rem = rem, ""
+			}
 			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
 				return true
 			}

@@ -17,9 +17,10 @@ const (
 
 // stripPrefix is a middleware used to strip prefix from an URL request.
 type stripPrefix struct {
-	next     http.Handler
-	prefixes []string
-	name     string
+	next            http.Handler
+	prefixes        []string
+	trimmedPrefixes []string
+	name            string
 
 	// Deprecated: Must be removed (breaking), the default behavior must be forceSlash=false
 	forceSlash bool
@@ -36,11 +37,17 @@ func New(ctx context.Context, next http.Handler, config dynamic.StripPrefix, nam
 	// Handle default value (here because of deprecation and the removal of setDefault).
 	forceSlash := config.ForceSlash != nil && *config.ForceSlash
 
+	trimmed := make([]string, len(config.Prefixes))
+	for i, p := range config.Prefixes {
+		trimmed[i] = strings.TrimSpace(p)
+	}
+
 	return &stripPrefix{
-		prefixes:   config.Prefixes,
-		next:       next,
-		name:       name,
-		forceSlash: forceSlash,
+		prefixes:        config.Prefixes,
+		trimmedPrefixes: trimmed,
+		next:            next,
+		name:            name,
+		forceSlash:      forceSlash,
 	}, nil
 }
 
@@ -49,13 +56,13 @@ func (s *stripPrefix) GetTracingInformation() (string, string) {
 }
 
 func (s *stripPrefix) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	for _, prefix := range s.prefixes {
+	for i, prefix := range s.prefixes {
 		if strings.HasPrefix(req.URL.Path, prefix) {
 			req.URL.Path = s.getPrefixStripped(req.URL.Path, prefix)
 			if req.URL.RawPath != "" {
 				req.URL.RawPath = s.getPrefixStripped(req.URL.RawPath, prefix)
 			}
-			s.serveRequest(rw, req, strings.TrimSpace(prefix))
+			s.serveRequest(rw, req, s.trimmedPrefixes[i])
 			return
 		}
 	}
@@ -63,7 +70,7 @@ func (s *stripPrefix) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 }
 
 func (s *stripPrefix) serveRequest(rw http.ResponseWriter, req *http.Request, prefix string) {
-	req.Header.Add(ForwardedPrefixHeader, prefix)
+	req.Header[ForwardedPrefixHeader] = append(req.Header[ForwardedPrefixHeader], prefix)
 	req.RequestURI = req.URL.RequestURI()
 	s.next.ServeHTTP(rw, req)
 }

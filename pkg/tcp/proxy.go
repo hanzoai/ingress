@@ -4,11 +4,19 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/rs/zerolog/log"
 )
+
+var tcpCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
 
 // Proxy forwards a TCP request to a TCP service.
 type Proxy struct {
@@ -83,7 +91,9 @@ func (p *Proxy) dialBackend(clientConn net.Conn) (WriteCloser, error) {
 }
 
 func (p *Proxy) connCopy(dst, src WriteCloser, errCh chan error) {
-	_, err := io.Copy(dst, src)
+	bufp := tcpCopyBufPool.Get().(*[]byte)
+	_, err := io.CopyBuffer(dst, src, *bufp)
+	tcpCopyBufPool.Put(bufp)
 	errCh <- err
 
 	// Ends the connection with the dst connection peer.
