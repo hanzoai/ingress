@@ -1,20 +1,27 @@
 package store
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
-
-	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
 // ErrConflict means another writer changed the key first; retry.
 var ErrConflict = errors.New("store changed concurrently")
 
-// Backend is the slice of the etcd API the provider and the config command use.
+// Backend is the slice of the KV API the provider and the config command use.
 type Backend interface {
 	// List returns every fragment and the store revision it was read at.
 	List(ctx context.Context) ([]Entry, int64, error)
@@ -32,25 +39,28 @@ type Backend interface {
 	Close() error
 }
 
-type etcdBackend struct {
-	cli    *clientv3.Client
-	prefix string
-}
-
 // ErrPlaintext means the connection would carry routing configuration in the
 // clear. The store decides every route and certificate this node serves, so it
 // is only ever dialed over TLS.
 var ErrPlaintext = errors.New("store: refusing a plaintext connection; configure TLS (ca, cert, key)")
 
-// Keepalive makes a half-open connection fail within keepaliveTime plus
-// keepaliveTimeout instead of stalling every resync.
 const (
 	keepaliveTime    = 10 * time.Second
 	keepaliveTimeout = 2 * time.Second
 )
 
-// Dial opens a Backend on etcd-API endpoints under prefix over TLS. A nil
-// tlsCfg or an http:// endpoint is refused with ErrPlaintext.
+// httpKVBackend speaks the etcd v3 HTTP/JSON gateway (/v3/kv/*, /v3/watch)
+// over TLS using stdlib net/http with zero gRPC or protobuf dependencies.
+type httpKVBackend struct {
+	endpoints []string
+	prefix    string
+	client    *http.Client
+	watchCli  *http.Client
+	rr        atomic.Uint64
+}
+
+// Dial opens a Backend on TLS endpoints under prefix. A nil tlsCfg or an
+// http:// endpoint is refused with ErrPlaintext.
 func Dial(endpoints []string, prefix string, timeout time.Duration, tlsCfg *tls.Config) (Backend, error) {
 	if len(endpoints) == 0 {
 		return nil, errors.New("store: no endpoints")
@@ -58,51 +68,200 @@ func Dial(endpoints []string, prefix string, timeout time.Duration, tlsCfg *tls.
 	if tlsCfg == nil {
 		return nil, ErrPlaintext
 	}
+	normalized := make([]string, 0, len(endpoints))
 	for _, e := range endpoints {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(e)), "http://") {
+		trimmed := strings.TrimSpace(e)
+		if strings.HasPrefix(strings.ToLower(trimmed), "http://") {
 			return nil, fmt.Errorf("%w: endpoint %q", ErrPlaintext, e)
 		}
+		if !strings.HasPrefix(strings.ToLower(trimmed), "https://") {
+			trimmed = "https://" + trimmed
+		}
+		normalized = append(normalized, strings.TrimRight(trimmed, "/"))
 	}
 	if !strings.HasPrefix(prefix, "/") || !strings.HasSuffix(prefix, "/") {
 		return nil, fmt.Errorf("store: prefix %q must start and end with /", prefix)
 	}
-	cli, err := clientv3.New(clientv3.Config{
-		Endpoints:            endpoints,
-		DialTimeout:          timeout,
-		DialKeepAliveTime:    keepaliveTime,
-		DialKeepAliveTimeout: keepaliveTimeout,
-		PermitWithoutStream:  true,
-		TLS:                  tlsCfg,
-	})
-	if err != nil {
-		return nil, err
+	if timeout <= 0 {
+		timeout = defaultDial
 	}
-	return &etcdBackend{cli: cli, prefix: prefix}, nil
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   timeout,
+			KeepAlive: keepaliveTime,
+		}).DialContext,
+		TLSClientConfig:       tlsCfg.Clone(),
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: keepaliveTime + keepaliveTimeout,
+	}
+	return &httpKVBackend{
+		endpoints: normalized,
+		prefix:    prefix,
+		client:    &http.Client{Transport: tr, Timeout: timeout},
+		watchCli:  &http.Client{Transport: tr},
+	}, nil
 }
 
-func (b *etcdBackend) cfg() string  { return b.prefix + "config/" }
-func (b *etcdBackend) node() string { return b.prefix + "nodes/" }
+func (b *httpKVBackend) cfg() string  { return b.prefix + "config/" }
+func (b *httpKVBackend) node() string { return b.prefix + "nodes/" }
 
-func (b *etcdBackend) List(ctx context.Context) ([]Entry, int64, error) {
-	resp, err := b.cli.Get(ctx, b.cfg(), clientv3.WithPrefix())
+func b64(s string) string      { return base64.StdEncoding.EncodeToString([]byte(s)) }
+func b64Bytes(v []byte) string { return base64.StdEncoding.EncodeToString(v) }
+
+func prefixRangeEnd(prefix string) string {
+	end := []byte(prefix)
+	for i := len(end) - 1; i >= 0; i-- {
+		if end[i] < 0xff {
+			end[i]++
+			return string(end[:i+1])
+		}
+	}
+	return "\x00"
+}
+
+type kvHeader struct {
+	Revision string `json:"revision"`
+}
+
+type kvItem struct {
+	Key         string `json:"key"`
+	Value       string `json:"value"`
+	ModRevision string `json:"mod_revision"`
+}
+
+type rangeResp struct {
+	Header kvHeader `json:"header"`
+	Kvs    []kvItem `json:"kvs"`
+}
+
+type txnResp struct {
+	Succeeded bool `json:"succeeded"`
+}
+
+func parseInt64(s string) int64 {
+	n, _ := strconv.ParseInt(s, 10, 64)
+	return n
+}
+
+func (b *httpKVBackend) postJSON(ctx context.Context, path string, payload any, out any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	var lastErr error
+	start := int(b.rr.Add(1)-1) % len(b.endpoints)
+	for i := range b.endpoints {
+		ep := b.endpoints[(start+i)%len(b.endpoints)]
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep+path, bytes.NewReader(body))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := b.client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		raw, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			lastErr = fmt.Errorf("store: %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(raw)))
+			continue
+		}
+		if out != nil {
+			if err := json.Unmarshal(raw, out); err != nil {
+				return fmt.Errorf("store: decode %s response: %w", path, err)
+			}
+		}
+		return nil
+	}
+	return lastErr
+}
+
+func (b *httpKVBackend) getPrefix(ctx context.Context, prefix string) ([]kvItem, int64, error) {
+	var resp rangeResp
+	err := b.postJSON(ctx, "/v3/kv/range", map[string]any{
+		"key":       b64(prefix),
+		"range_end": b64(prefixRangeEnd(prefix)),
+	}, &resp)
 	if err != nil {
 		return nil, 0, err
 	}
-	out := make([]Entry, 0, len(resp.Kvs))
-	for _, kv := range resp.Kvs {
-		out = append(out, Entry{Name: strings.TrimPrefix(string(kv.Key), b.cfg()), Content: kv.Value})
-	}
-	return out, resp.Header.Revision, nil
+	return resp.Kvs, parseInt64(resp.Header.Revision), nil
 }
 
-func (b *etcdBackend) Watch(ctx context.Context) <-chan struct{} {
+func (b *httpKVBackend) getModRevision(ctx context.Context, key string) (int64, error) {
+	var resp rangeResp
+	err := b.postJSON(ctx, "/v3/kv/range", map[string]any{
+		"key": b64(key),
+	}, &resp)
+	if err != nil {
+		return 0, err
+	}
+	if len(resp.Kvs) == 0 {
+		return 0, nil
+	}
+	return parseInt64(resp.Kvs[0].ModRevision), nil
+}
+
+func (b *httpKVBackend) List(ctx context.Context) ([]Entry, int64, error) {
+	kvs, rev, err := b.getPrefix(ctx, b.cfg())
+	if err != nil {
+		return nil, 0, err
+	}
+	out := make([]Entry, 0, len(kvs))
+	for _, kv := range kvs {
+		k, err := base64.StdEncoding.DecodeString(kv.Key)
+		if err != nil {
+			return nil, 0, err
+		}
+		v, err := base64.StdEncoding.DecodeString(kv.Value)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, Entry{Name: strings.TrimPrefix(string(k), b.cfg()), Content: v})
+	}
+	return out, rev, nil
+}
+
+func (b *httpKVBackend) Watch(ctx context.Context) <-chan struct{} {
 	out := make(chan struct{}, 1)
-	w := b.cli.Watch(ctx, b.cfg(), clientv3.WithPrefix())
 	go func() {
 		defer close(out)
-		for r := range w {
-			if r.Err() != nil {
-				return
+		payload, err := json.Marshal(map[string]any{
+			"create_request": map[string]any{
+				"key":       b64(b.cfg()),
+				"range_end": b64(prefixRangeEnd(b.cfg())),
+			},
+		})
+		if err != nil {
+			return
+		}
+		ep := b.endpoints[int(b.rr.Add(1)-1)%len(b.endpoints)]
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep+"/v3/watch", bytes.NewReader(payload))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := b.watchCli.Do(req)
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return
+		}
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for scanner.Scan() {
+			if len(bytes.TrimSpace(scanner.Bytes())) == 0 {
+				continue
 			}
 			select {
 			case out <- struct{}{}:
@@ -113,71 +272,107 @@ func (b *etcdBackend) Watch(ctx context.Context) <-chan struct{} {
 	return out
 }
 
-// guard compares on the key's own revision (0 when absent). Kine supports only
-// single-key transactions shaped create/update/delete with a Range failure arm, so there is no cross-key counter; the provider instead refuses
-// to apply any combined set that does not assemble.
-func (b *etcdBackend) guard(ctx context.Context, key string) (clientv3.Cmp, error) {
-	resp, err := b.cli.Get(ctx, key)
-	if err != nil {
-		return clientv3.Cmp{}, err
-	}
-	var mod int64 // an absent key compares as revision 0: create-if-absent
-	if len(resp.Kvs) > 0 {
-		mod = resp.Kvs[0].ModRevision
-	}
-	return clientv3.Compare(clientv3.ModRevision(key), "=", mod), nil
-}
-
-func (b *etcdBackend) Put(ctx context.Context, name string, content []byte) error {
+func (b *httpKVBackend) Put(ctx context.Context, name string, content []byte) error {
 	if len(content) > MaxFragmentBytes {
 		return fmt.Errorf("fragment %q is %d bytes, over the %d cap", name, len(content), MaxFragmentBytes)
 	}
 	key := b.cfg() + name
-	cmp, err := b.guard(ctx, key)
+	mod, err := b.getModRevision(ctx, key)
 	if err != nil {
 		return err
 	}
-	r, err := b.cli.Txn(ctx).If(cmp).Then(clientv3.OpPut(key, string(content))).Else(clientv3.OpGet(key)).Commit()
+	var resp txnResp
+	err = b.postJSON(ctx, "/v3/kv/txn", map[string]any{
+		"compare": []map[string]any{{
+			"target":       "MOD",
+			"result":       "EQUAL",
+			"key":          b64(key),
+			"mod_revision": strconv.FormatInt(mod, 10),
+		}},
+		"success": []map[string]any{{
+			"request_put": map[string]any{
+				"key":   b64(key),
+				"value": b64Bytes(content),
+			},
+		}},
+		"failure": []map[string]any{{
+			"request_range": map[string]any{
+				"key": b64(key),
+			},
+		}},
+	}, &resp)
 	if err != nil {
 		return err
 	}
-	if !r.Succeeded {
+	if !resp.Succeeded {
 		return ErrConflict
 	}
 	return nil
 }
 
-func (b *etcdBackend) Delete(ctx context.Context, name string) error {
+func (b *httpKVBackend) Delete(ctx context.Context, name string) error {
 	key := b.cfg() + name
-	cmp, err := b.guard(ctx, key)
+	mod, err := b.getModRevision(ctx, key)
 	if err != nil {
 		return err
 	}
-	r, err := b.cli.Txn(ctx).If(cmp).Then(clientv3.OpDelete(key)).Else(clientv3.OpGet(key)).Commit()
+	var resp txnResp
+	err = b.postJSON(ctx, "/v3/kv/txn", map[string]any{
+		"compare": []map[string]any{{
+			"target":       "MOD",
+			"result":       "EQUAL",
+			"key":          b64(key),
+			"mod_revision": strconv.FormatInt(mod, 10),
+		}},
+		"success": []map[string]any{{
+			"request_delete_range": map[string]any{
+				"key": b64(key),
+			},
+		}},
+		"failure": []map[string]any{{
+			"request_range": map[string]any{
+				"key": b64(key),
+			},
+		}},
+	}, &resp)
 	if err != nil {
 		return err
 	}
-	if !r.Succeeded {
+	if !resp.Succeeded {
 		return ErrConflict
 	}
 	return nil
 }
 
-func (b *etcdBackend) Report(ctx context.Context, nodeID string, value []byte) error {
-	_, err := b.cli.Put(ctx, b.node()+nodeID, string(value))
-	return err
+func (b *httpKVBackend) Report(ctx context.Context, nodeID string, value []byte) error {
+	return b.postJSON(ctx, "/v3/kv/put", map[string]any{
+		"key":   b64(b.node() + nodeID),
+		"value": b64Bytes(value),
+	}, nil)
 }
 
-func (b *etcdBackend) Nodes(ctx context.Context) (map[string][]byte, error) {
-	resp, err := b.cli.Get(ctx, b.node(), clientv3.WithPrefix())
+func (b *httpKVBackend) Nodes(ctx context.Context) (map[string][]byte, error) {
+	kvs, _, err := b.getPrefix(ctx, b.node())
 	if err != nil {
 		return nil, err
 	}
-	out := map[string][]byte{}
-	for _, kv := range resp.Kvs {
-		out[strings.TrimPrefix(string(kv.Key), b.node())] = kv.Value
+	out := make(map[string][]byte, len(kvs))
+	for _, kv := range kvs {
+		k, err := base64.StdEncoding.DecodeString(kv.Key)
+		if err != nil {
+			return nil, err
+		}
+		v, err := base64.StdEncoding.DecodeString(kv.Value)
+		if err != nil {
+			return nil, err
+		}
+		out[strings.TrimPrefix(string(k), b.node())] = v
 	}
 	return out, nil
 }
 
-func (b *etcdBackend) Close() error { return b.cli.Close() }
+func (b *httpKVBackend) Close() error {
+	b.client.CloseIdleConnections()
+	b.watchCli.CloseIdleConnections()
+	return nil
+}

@@ -20,7 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hanzoai/authz"
+	"hanzo.ai/authz"
 	gwedge "github.com/hanzoai/gateway/v2/edge"
 	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	zaplib "lux.network/zap"

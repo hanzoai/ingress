@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/authz"
+	"hanzo.ai/authz"
 	gwedge "github.com/hanzoai/gateway/v2/edge"
 	"github.com/valyala/fasthttp"
 	"hanzo.ai/ingress/pkg/config/dynamic"

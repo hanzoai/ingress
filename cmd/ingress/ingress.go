@@ -21,7 +21,6 @@ import (
 	"github.com/hanzoai/ingress-parser/cli"
 	"github.com/rs/zerolog/log"
 	"github.com/sirupsen/logrus"
-	"github.com/spiffe/go-spiffe/v2/workloadapi"
 	"hanzo.ai/ingress/cmd"
 	cmdConfig "hanzo.ai/ingress/cmd/config"
 	"hanzo.ai/ingress/cmd/healthcheck"
@@ -283,33 +282,18 @@ func setupServer(staticConfiguration *static.Configuration) (*server.Server, err
 
 	// Service manager factory
 
-	var spiffeX509Source *workloadapi.X509Source
 	if staticConfiguration.Spiffe != nil && staticConfiguration.Spiffe.WorkloadAPIAddr != "" {
-		log.Info().Str("workloadAPIAddr", staticConfiguration.Spiffe.WorkloadAPIAddr).
-			Msg("Waiting on SPIFFE SVID delivery")
-
-		spiffeX509Source, err = workloadapi.NewX509Source(
-			ctx,
-			workloadapi.WithClientOptions(
-				workloadapi.WithAddr(
-					staticConfiguration.Spiffe.WorkloadAPIAddr,
-				),
-			),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("unable to create SPIFFE x509 source: %w", err)
-		}
-		log.Info().Msg("Successfully obtained SPIFFE SVID.")
+		return nil, fmt.Errorf("SPIFFE workloadAPI over gRPC has been removed; use native Pure-PQ mTLS / ZAP identity")
 	}
 
-	transportManager := service.NewTransportManager(spiffeX509Source)
+	transportManager := service.NewTransportManager(nil)
 
 	var proxyBuilder service.ProxyBuilder = httputil.NewProxyBuilder(transportManager, semConvMetricRegistry)
 	if staticConfiguration.Experimental != nil && staticConfiguration.Experimental.FastProxy != nil {
 		proxyBuilder = proxy.NewSmartBuilder(transportManager, proxyBuilder, *staticConfiguration.Experimental.FastProxy)
 	}
 
-	dialerManager := tcp.NewDialerManager(spiffeX509Source)
+	dialerManager := tcp.NewDialerManager(nil)
 	acmeHTTPHandler := getHTTPChallengeHandler(acmeProviders, httpChallengeProvider)
 	managerFactory := service.NewManagerFactory(*staticConfiguration, routinesPool, observabilityMgr, transportManager, proxyBuilder, acmeHTTPHandler)
 
