@@ -100,7 +100,10 @@ const defaultMaxZapBodyBytes int64 = 64 << 20
 type zapBackendRoundTripper struct {
 	next          http.RoundTripper
 	allowlist     map[string]struct{}
+	allowPorts    map[string]struct{}
 	nativeAllow   map[string]struct{} // host:port entries speaking zero-JSON native ZAP (zap+native:// / zap+native+pq://)
+	nativePorts   map[string]struct{}
+	portsOnce     sync.Once
 	nativeDefault bool                // INGRESS_ZAP_PROTOCOL=native routes all allowlisted backends via zero-JSON native ZAP
 	tlsConfig     *tls.Config         // Pure-PQ mTLS 1.3 config (MLKEM1024 + ML-DSA)
 	initErr       error               // fail-closed error if Pure-PQ TLS config parsing failed (applies only to ZAP requests)
@@ -109,24 +112,55 @@ type zapBackendRoundTripper struct {
 	nativeClients sync.Map // host:port -> *pqNativeZapTransport (zero-JSON native Pure-PQ ZAP)
 }
 
+func (z *zapBackendRoundTripper) initPortSets() {
+	if z.allowPorts == nil && len(z.allowlist) > 0 {
+		ports := make(map[string]struct{}, len(z.allowlist))
+		for entry := range z.allowlist {
+			if _, p, ok := splitHostPort(entry); ok && p != "" {
+				ports[p] = struct{}{}
+			}
+		}
+		z.allowPorts = ports
+	}
+	if z.nativePorts == nil && len(z.nativeAllow) > 0 {
+		ports := make(map[string]struct{}, len(z.nativeAllow))
+		for entry := range z.nativeAllow {
+			if _, p, ok := splitHostPort(entry); ok && p != "" {
+				ports[p] = struct{}{}
+			}
+		}
+		z.nativePorts = ports
+	}
+}
+
 // newZapBackendRoundTripper wraps next so zap:// / zap+pq:// backend URLs and
 // INGRESS_ZAP_BACKENDS entries unconditionally dial over Pure-PQ mTLS 1.3 ZAP.
 // Non-ZAP requests (http://, https://) pass straight through to next.
 func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) http.RoundTripper {
 	entries := parseZapBackendList(os.Getenv(zapBackendEnv))
 	var allow map[string]struct{}
+	var allowPorts map[string]struct{}
 	var nativeAllow map[string]struct{}
+	var nativePorts map[string]struct{}
 	if len(entries) > 0 {
 		allow = make(map[string]struct{}, len(entries))
+		allowPorts = make(map[string]struct{}, len(entries))
 		nativeAllow = make(map[string]struct{})
+		nativePorts = make(map[string]struct{})
 		for _, raw := range entries {
 			addr, _, _, isNative := parseZapBackendSpec(raw)
 			if addr == "" {
 				continue
 			}
 			allow[addr] = struct{}{}
+			if _, p, ok := splitHostPort(addr); ok && p != "" {
+				allowPorts[p] = struct{}{}
+			}
 			if isNative {
 				nativeAllow[addr] = struct{}{}
+				if _, p, ok := splitHostPort(addr); ok && p != "" {
+					nativePorts[p] = struct{}{}
+				}
 			}
 		}
 	}
@@ -141,15 +175,19 @@ func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) h
 		log.Error().Err(initErr).Msg("[ZAP-BACKEND] failed to load Pure-PQ TLS config (failing closed for ZAP backends)")
 	}
 
-	return &zapBackendRoundTripper{
+	rt := &zapBackendRoundTripper{
 		next:          next,
 		allowlist:     allow,
+		allowPorts:    allowPorts,
 		nativeAllow:   nativeAllow,
+		nativePorts:   nativePorts,
 		nativeDefault: nativeDefault,
 		tlsConfig:     tlsCfg,
 		initErr:       initErr,
 		maxBody:       parseMaxBody(os.Getenv(zapMaxBodyEnv)),
 	}
+	rt.portsOnce.Do(rt.initPortSets)
+	return rt
 }
 
 func parseEnvBool(raw string) bool {
@@ -164,10 +202,16 @@ func parseEnvBool(raw string) bool {
 // IsZapScheme reports whether scheme designates a ZAP backend transport
 // (zap, zap+pq, zap+purepq, zap+tls, zap+native, or zap+native+pq).
 func IsZapScheme(scheme string) bool {
+	if len(scheme) < 3 || (scheme[0] != 'z' && scheme[0] != 'Z') {
+		return false
+	}
 	return isZapStreamScheme(scheme) || isZapNativeScheme(scheme)
 }
 
 func isZapStreamScheme(scheme string) bool {
+	if len(scheme) < 3 || (scheme[0] != 'z' && scheme[0] != 'Z') {
+		return false
+	}
 	base := stripZTSchemeToken(scheme)
 	return strings.EqualFold(base, zapScheme) ||
 		strings.EqualFold(base, zapsScheme) ||
@@ -177,6 +221,9 @@ func isZapStreamScheme(scheme string) bool {
 }
 
 func isZapNativeScheme(scheme string) bool {
+	if len(scheme) < 10 || (scheme[0] != 'z' && scheme[0] != 'Z') {
+		return false
+	}
 	base := stripZTSchemeToken(scheme)
 	return strings.EqualFold(base, zapNativeScheme) || strings.EqualFold(base, zapNativePQScheme)
 }
@@ -461,12 +508,9 @@ func (z *zapBackendRoundTripper) useNativeForPort(addr string) bool {
 	if !ok {
 		return false
 	}
-	for entry := range z.nativeAllow {
-		if _, p, ok := splitHostPort(entry); ok && p == port {
-			return true
-		}
-	}
-	return false
+	z.portsOnce.Do(z.initPortSets)
+	_, match := z.nativePorts[port]
+	return match
 }
 
 // CloseIdleConnections closes all idle pooled ZAP connections across
@@ -497,13 +541,9 @@ func (z *zapBackendRoundTripper) matchPort(addr string) bool {
 	if !ok {
 		return false
 	}
-	for entry := range z.allowlist {
-		_, p, ok := splitHostPort(entry)
-		if ok && p == port {
-			return true
-		}
-	}
-	return false
+	z.portsOnce.Do(z.initPortSets)
+	_, match := z.allowPorts[port]
+	return match
 }
 
 // splitHostPort is strings.LastIndex over ":" — host:port carriers
@@ -600,6 +640,7 @@ func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error)
 	if err != nil {
 		return nil, err
 	}
+	tuneZapTCP(raw)
 	tc := tls.Client(raw, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
 		_ = tc.Close()
@@ -878,29 +919,191 @@ func (b *pqZapStreamBody) Close() error {
 	return nil
 }
 
+func httpStatusLine(status int, reason string) string {
+	if reason == "" || reason == http.StatusText(status) {
+		switch status {
+		case http.StatusOK:
+			return "200 OK"
+		case http.StatusCreated:
+			return "201 Created"
+		case http.StatusAccepted:
+			return "202 Accepted"
+		case http.StatusNoContent:
+			return "204 No Content"
+		case http.StatusMovedPermanently:
+			return "301 Moved Permanently"
+		case http.StatusFound:
+			return "302 Found"
+		case http.StatusNotModified:
+			return "304 Not Modified"
+		case http.StatusBadRequest:
+			return "400 Bad Request"
+		case http.StatusUnauthorized:
+			return "401 Unauthorized"
+		case http.StatusForbidden:
+			return "403 Forbidden"
+		case http.StatusNotFound:
+			return "404 Not Found"
+		case http.StatusTooManyRequests:
+			return "429 Too Many Requests"
+		case http.StatusInternalServerError:
+			return "500 Internal Server Error"
+		case http.StatusBadGateway:
+			return "502 Bad Gateway"
+		case http.StatusServiceUnavailable:
+			return "503 Service Unavailable"
+		case http.StatusGatewayTimeout:
+			return "504 Gateway Timeout"
+		}
+		if reason == "" {
+			reason = http.StatusText(status)
+		}
+	}
+	return strconv.Itoa(status) + " " + reason
+}
+
+// canonicalHeaderKeyBytes maps common response header names to static canonical
+// string literals without allocating string(b) + CanonicalMIMEHeaderKey on the
+// hot path.
+func canonicalHeaderKeyBytes(b []byte) string {
+	switch len(b) {
+	case 4:
+		if equalFoldASCIIBytes(b, "Date") {
+			return "Date"
+		}
+		if equalFoldASCIIBytes(b, "Etag") {
+			return "Etag"
+		}
+		if equalFoldASCIIBytes(b, "Vary") {
+			return "Vary"
+		}
+	case 6:
+		if equalFoldASCIIBytes(b, "Server") {
+			return "Server"
+		}
+	case 7:
+		if equalFoldASCIIBytes(b, "Trailer") {
+			return "Trailer"
+		}
+	case 8:
+		if equalFoldASCIIBytes(b, "Location") {
+			return "Location"
+		}
+	case 9:
+		if equalFoldASCIIBytes(b, "X-Backend") {
+			return "X-Backend"
+		}
+	case 10:
+		if equalFoldASCIIBytes(b, "Set-Cookie") {
+			return "Set-Cookie"
+		}
+		if equalFoldASCIIBytes(b, "Connection") {
+			return "Connection"
+		}
+		if equalFoldASCIIBytes(b, "Keep-Alive") {
+			return "Keep-Alive"
+		}
+	case 12:
+		if equalFoldASCIIBytes(b, "Content-Type") {
+			return "Content-Type"
+		}
+		if equalFoldASCIIBytes(b, "X-Request-Id") {
+			return "X-Request-Id"
+		}
+	case 13:
+		if equalFoldASCIIBytes(b, "Cache-Control") {
+			return "Cache-Control"
+		}
+		if equalFoldASCIIBytes(b, "Accept-Ranges") {
+			return "Accept-Ranges"
+		}
+		if equalFoldASCIIBytes(b, "Last-Modified") {
+			return "Last-Modified"
+		}
+	case 14:
+		if equalFoldASCIIBytes(b, "Content-Length") {
+			return "Content-Length"
+		}
+	case 16:
+		if equalFoldASCIIBytes(b, "Content-Encoding") {
+			return "Content-Encoding"
+		}
+	case 17:
+		if equalFoldASCIIBytes(b, "Transfer-Encoding") {
+			return "Transfer-Encoding"
+		}
+	case 22:
+		if equalFoldASCIIBytes(b, "X-Content-Type-Options") {
+			return "X-Content-Type-Options"
+		}
+	case 27:
+		if equalFoldASCIIBytes(b, "Access-Control-Allow-Origin") {
+			return "Access-Control-Allow-Origin"
+		}
+	}
+	return textproto.CanonicalMIMEHeaderKey(string(b))
+}
+
+func equalFoldASCIIBytes(b []byte, target string) bool {
+	if len(b) != len(target) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		t := target[i]
+		if c == t {
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if t >= 'A' && t <= 'Z' {
+			t += 'a' - 'A'
+		}
+		if c != t {
+			return false
+		}
+	}
+	return true
+}
+
 func fastToHTTPResponseHead(fresp *fasthttp.Response, req *http.Request) *http.Response {
 	status := fresp.StatusCode()
 	if status == 0 {
 		status = http.StatusOK
 	}
-	reason := string(fresp.Header.StatusMessage())
-	if reason == "" {
-		reason = http.StatusText(status)
+	var reason string
+	if msg := fresp.Header.StatusMessage(); len(msg) > 0 && string(msg) != http.StatusText(status) {
+		reason = string(msg)
 	}
-	proto := string(fresp.Header.Protocol())
-	if proto == "" {
-		proto = zapHTTPProto
+	proto := zapHTTPProto
+	if p := fresp.Header.Protocol(); len(p) > 0 && string(p) != zapHTTPProto {
+		proto = string(p)
 	}
-	header := make(http.Header)
+	nHdr := fresp.Header.Len()
+	header := make(http.Header, nHdr)
+	slab := make([]string, nHdr)
+	si := 0
 	fresp.Header.VisitAll(func(key, value []byte) {
-		k := textproto.CanonicalMIMEHeaderKey(string(key))
+		k := canonicalHeaderKeyBytes(key)
 		if k == "Content-Length" || k == "Trailer" {
 			return
 		}
-		header[k] = append(header[k], string(value))
+		v := string(value)
+		if existing, ok := header[k]; ok {
+			header[k] = append(existing, v)
+			return
+		}
+		if si < len(slab) {
+			slab[si] = v
+			header[k] = slab[si : si+1 : si+1]
+			si++
+			return
+		}
+		header[k] = []string{v}
 	})
 	return &http.Response{
-		Status:     strconv.Itoa(status) + " " + reason,
+		Status:     httpStatusLine(status, reason),
 		StatusCode: status,
 		Proto:      proto,
 		ProtoMajor: 1,
@@ -989,26 +1192,18 @@ func httpToFastRequest(req *http.Request, freq *fasthttp.Request, maxBody int64)
 		}
 	}
 
-	if req.Body != nil {
+	if req.Body != nil && req.Body != http.NoBody {
 		// A non-positive cap means "unset" (e.g. a directly-constructed
 		// transport) — fall back to the default rather than rejecting all
 		// bodies.
 		if maxBody <= 0 {
 			maxBody = defaultMaxZapBodyBytes
 		}
-		// Cap the buffered body. The ZAP-HTTP frame carries the whole body in
-		// one shot, so an unbounded io.ReadAll lets a single oversized request
-		// OOM the ingress. Read one byte past the cap to detect (and reject) an
-		// over-limit body instead of silently truncating it.
-		body, err := io.ReadAll(io.LimitReader(req.Body, maxBody+1))
-		_ = req.Body.Close()
+		body, err := readBoundedBody(req.Body, req.ContentLength, maxBody, "zap-backend")
 		if err != nil {
 			return err
 		}
-		if int64(len(body)) > maxBody {
-			return fmt.Errorf("zap-backend: request body exceeds %d-byte cap", maxBody)
-		}
-		freq.SetBody(body)
+		freq.SetBodyRaw(body)
 	}
 
 	// Declared request trailers ride the frame's trailer slot; AddTrailer
@@ -1021,6 +1216,37 @@ func httpToFastRequest(req *http.Request, freq *fasthttp.Request, maxBody int64)
 		}
 	}
 	return nil
+}
+
+// readBoundedBody reads at most maxBody bytes from rc (always closing rc),
+// rejecting bodies exceeding maxBody. When contentLength is known and within
+// cap, it allocates the exact buffer once instead of io.ReadAll's doubling loop.
+func readBoundedBody(rc io.ReadCloser, contentLength, maxBody int64, prefix string) ([]byte, error) {
+	if contentLength > maxBody {
+		_ = rc.Close()
+		return nil, fmt.Errorf("%s: request body exceeds %d-byte cap", prefix, maxBody)
+	}
+	if contentLength > 0 {
+		buf := make([]byte, contentLength+1)
+		n, err := io.ReadFull(rc, buf)
+		_ = rc.Close()
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, err
+		}
+		if int64(n) > maxBody {
+			return nil, fmt.Errorf("%s: request body exceeds %d-byte cap", prefix, maxBody)
+		}
+		return buf[:n], nil
+	}
+	body, err := io.ReadAll(io.LimitReader(rc, maxBody+1))
+	_ = rc.Close()
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxBody {
+		return nil, fmt.Errorf("%s: request body exceeds %d-byte cap", prefix, maxBody)
+	}
+	return body, nil
 }
 
 // fastToHTTPResponse builds the *http.Response the RoundTripper contract
@@ -1036,23 +1262,24 @@ func fastToHTTPResponse(fresp *fasthttp.Response, req *http.Request) *http.Respo
 	if status == 0 {
 		status = http.StatusOK
 	}
-	reason := string(fresp.Header.StatusMessage())
-	if reason == "" {
-		reason = http.StatusText(status)
+	var reason string
+	if msg := fresp.Header.StatusMessage(); len(msg) > 0 && string(msg) != http.StatusText(status) {
+		reason = string(msg)
 	}
-	proto := string(fresp.Header.Protocol())
-	if proto == "" {
-		proto = zapHTTPProto
+	proto := zapHTTPProto
+	if p := fresp.Header.Protocol(); len(p) > 0 && string(p) != zapHTTPProto {
+		proto = string(p)
 	}
 
 	// Canonicalized set of declared trailer names, so their values are lifted
 	// into Response.Trailer and excluded from Response.Header.
 	var trailer http.Header
-	trailerSet := map[string]bool{}
+	var trailerSet map[string]bool
 	if keys := fresp.Header.PeekTrailerKeys(); len(keys) > 0 {
 		trailer = make(http.Header, len(keys))
+		trailerSet = make(map[string]bool, len(keys))
 		for _, k := range keys {
-			ck := textproto.CanonicalMIMEHeaderKey(string(k))
+			ck := canonicalHeaderKeyBytes(k)
 			trailerSet[ck] = true
 			for _, v := range fresp.Header.PeekAll(string(k)) {
 				trailer[ck] = append(trailer[ck], string(v))
@@ -1060,28 +1287,48 @@ func fastToHTTPResponse(fresp *fasthttp.Response, req *http.Request) *http.Respo
 		}
 	}
 
-	header := make(http.Header)
+	nHdr := fresp.Header.Len()
+	header := make(http.Header, nHdr)
+	slab := make([]string, nHdr)
+	si := 0
 	fresp.Header.VisitAll(func(key, value []byte) {
-		k := textproto.CanonicalMIMEHeaderKey(string(key))
-		if k == "Content-Length" || k == "Trailer" || trailerSet[k] {
+		k := canonicalHeaderKeyBytes(key)
+		if k == "Content-Length" || k == "Trailer" || (trailerSet != nil && trailerSet[k]) {
 			return // frame-owned or lifted into Trailer
 		}
-		header[k] = append(header[k], string(value))
+		v := string(value)
+		if existing, ok := header[k]; ok {
+			header[k] = append(existing, v)
+			return
+		}
+		if si < len(slab) {
+			slab[si] = v
+			header[k] = slab[si : si+1 : si+1]
+			si++
+			return
+		}
+		header[k] = []string{v}
 	})
 
 	// The body is fully buffered inside fresp; copy it so the response holds
 	// no reference into pooled fasthttp memory.
-	body := append([]byte(nil), fresp.Body()...)
+	rawBody := fresp.Body()
+	var bodyReader io.ReadCloser = http.NoBody
+	if len(rawBody) > 0 {
+		body := make([]byte, len(rawBody))
+		copy(body, rawBody)
+		bodyReader = io.NopCloser(bytes.NewReader(body))
+	}
 
 	return &http.Response{
-		Status:        strconv.Itoa(status) + " " + reason,
+		Status:        httpStatusLine(status, reason),
 		StatusCode:    status,
 		Proto:         proto,
 		ProtoMajor:    1,
 		ProtoMinor:    0,
 		Header:        header,
-		Body:          io.NopCloser(bytes.NewReader(body)),
-		ContentLength: int64(len(body)),
+		Body:          bodyReader,
+		ContentLength: int64(len(rawBody)),
 		Trailer:       trailer,
 		Request:       req,
 	}

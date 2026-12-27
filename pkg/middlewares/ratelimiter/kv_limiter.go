@@ -75,20 +75,20 @@ func newKVLimiter(ctx context.Context, rate rate.Limit, burst int64, maxDelay ti
 	}, nil
 }
 
-func (r *kvLimiter) Allow(ctx context.Context, source string) (*time.Duration, error) {
+func (r *kvLimiter) Allow(ctx context.Context, source string) (time.Duration, bool, error) {
 	ok, delay, err := r.evaluateScript(ctx, source)
 	if err != nil {
-		return nil, fmt.Errorf("evaluating script: %w", err)
+		return 0, false, fmt.Errorf("evaluating script: %w", err)
 	}
 	if !ok {
-		return nil, nil
+		return 0, false, nil
 	}
-	return delay, nil
+	return delay, true, nil
 }
 
-func (r *kvLimiter) evaluateScript(ctx context.Context, key string) (bool, *time.Duration, error) {
+func (r *kvLimiter) evaluateScript(ctx context.Context, key string) (bool, time.Duration, error) {
 	if r.rate == rate.Inf {
-		return true, nil, nil
+		return true, 0, nil
 	}
 
 	params := []any{
@@ -100,19 +100,19 @@ func (r *kvLimiter) evaluateScript(ctx context.Context, key string) (bool, *time
 	}
 	v, err := AllowTokenBucketScript.Run(ctx, r.client, []string{kvPrefix + key}, params...).Result()
 	if err != nil {
-		return false, nil, fmt.Errorf("running script: %w", err)
+		return false, 0, fmt.Errorf("running script: %w", err)
 	}
 
 	values := v.([]any)
 	ok, err := strconv.ParseBool(values[0].(string))
 	if err != nil {
-		return false, nil, fmt.Errorf("parsing ok value from kv rate lua script: %w", err)
+		return false, 0, fmt.Errorf("parsing ok value from kv rate lua script: %w", err)
 	}
 	delay, err := strconv.ParseFloat(values[1].(string), 64)
 	if err != nil {
-		return false, nil, fmt.Errorf("parsing delay value from kv rate lua script: %w", err)
+		return false, 0, fmt.Errorf("parsing delay value from kv rate lua script: %w", err)
 	}
 
 	microDelay := time.Duration(delay * float64(time.Microsecond))
-	return ok, &microDelay, nil
+	return ok, microDelay, nil
 }

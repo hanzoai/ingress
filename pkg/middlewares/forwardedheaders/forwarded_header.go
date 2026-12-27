@@ -48,30 +48,106 @@ var xHeaders = []string{
 // write: Cloudflare's namespace (CF-Connecting-IP, CF-IPCountry, ...), App
 // Engine's location headers, RFC 7239 Forwarded, and the client-address aliases
 // that IP-resolution libraries consult. Only a trusted peer may send one.
-var (
-	proxyClaimPrefixes = []string{"x-forwarded-", "cf-", "x-appengine-"}
-	proxyClaims        = []string{
-		"x-real-ip", "x-forwarded", "forwarded", "forwarded-for",
-		"true-client-ip", "client-ip", "x-client-ip", "x-cluster-client-ip",
-		"fastly-client-ip", "x-original-forwarded-for",
-		"proxy-client-ip", "wl-proxy-client-ip", "x-proxyuser-ip",
-		"x-originating-ip", "x-remote-ip", "x-remote-addr",
-		"x-envoy-external-address",
-	}
-)
+// Matched zero-alloc by isProxyClaim below.
 
 // isProxyClaim reports whether a request header is a proxy's statement about
 // the client. The name is compared case-folded with '_' read as '-', because
 // CGI and WSGI map CF_Connecting_IP and CF-Connecting-IP to the same
 // HTTP_CF_CONNECTING_IP: both spellings are the one claim.
+// Zero-allocation ASCII matcher.
 func isProxyClaim(name string) bool {
-	n := strings.ToLower(strings.ReplaceAll(name, "_", "-"))
-	for _, p := range proxyClaimPrefixes {
-		if strings.HasPrefix(n, p) {
+	n := len(name)
+	if n < 3 {
+		return false
+	}
+	// Fast first-byte rejection: every proxy claim prefix or exact name starts
+	// with 'x', 'c', 'f', 't', 'p', or 'w' (case-insensitive).
+	c0 := lowerDash(name[0])
+	switch c0 {
+	case 'x':
+		if hasPrefixFoldDash(name, "x-forwarded-") || hasPrefixFoldDash(name, "x-appengine-") {
 			return true
 		}
+		switch n {
+		case 9:
+			return equalFoldDash(name, "x-real-ip")
+		case 11:
+			return equalFoldDash(name, "x-forwarded") || equalFoldDash(name, "x-client-ip") || equalFoldDash(name, "x-remote-ip")
+		case 13:
+			return equalFoldDash(name, "x-remote-addr")
+		case 14:
+			return equalFoldDash(name, "x-proxyuser-ip")
+		case 16:
+			return equalFoldDash(name, "x-originating-ip")
+		case 19:
+			return equalFoldDash(name, "x-cluster-client-ip")
+		case 24:
+			return equalFoldDash(name, "x-original-forwarded-for") || equalFoldDash(name, "x-envoy-external-address")
+		}
+	case 'c':
+		if hasPrefixFoldDash(name, "cf-") {
+			return true
+		}
+		if n == 9 {
+			return equalFoldDash(name, "client-ip")
+		}
+	case 'f':
+		switch n {
+		case 9:
+			return equalFoldDash(name, "forwarded")
+		case 13:
+			return equalFoldDash(name, "forwarded-for")
+		case 16:
+			return equalFoldDash(name, "fastly-client-ip")
+		}
+	case 't':
+		if n == 14 {
+			return equalFoldDash(name, "true-client-ip")
+		}
+	case 'p':
+		if n == 15 {
+			return equalFoldDash(name, "proxy-client-ip")
+		}
+	case 'w':
+		if n == 18 {
+			return equalFoldDash(name, "wl-proxy-client-ip")
+		}
 	}
-	return slices.Contains(proxyClaims, n)
+	return false
+}
+
+func lowerDash(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	if b == '_' {
+		return '-'
+	}
+	return b
+}
+
+func hasPrefixFoldDash(s, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		if lowerDash(s[i]) != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalFoldDash(s, lowerTarget string) bool {
+	if len(s) != len(lowerTarget) {
+		return false
+	}
+	for i := 0; i < len(lowerTarget); i++ {
+		if lowerDash(s[i]) != lowerTarget[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // XForwarded is an HTTP handler wrapper that sets the X-Forwarded headers,
@@ -155,11 +231,13 @@ func forwardedPort(req *http.Request) string {
 		return ""
 	}
 
-	if _, port, err := net.SplitHostPort(req.Host); err == nil && port != "" {
-		return port
+	if strings.IndexByte(req.Host, ':') >= 0 {
+		if _, port, err := net.SplitHostPort(req.Host); err == nil && port != "" {
+			return port
+		}
 	}
 
-	if unsafeHeader(req.Header).Get(xForwardedProto) == "https" || unsafeHeader(req.Header).Get(xForwardedProto) == "wss" {
+	if xfProto := unsafeHeader(req.Header).Get(xForwardedProto); xfProto == "https" || xfProto == "wss" {
 		return "443"
 	}
 
@@ -195,15 +273,41 @@ func (x *XForwarded) isTrustedIP(ip string) bool {
 	if x.ipChecker == nil {
 		return false
 	}
-	return x.ipChecker.IsAuthorized(ip) == nil
+	return x.ipChecker.IsTrustedAddr(ip)
+}
+
+// splitRemoteIP extracts the IP host portion of RemoteAddr without allocating
+// when RemoteAddr is a standard host:port.
+func splitRemoteIP(remoteAddr string) (string, bool) {
+	if i := strings.LastIndexByte(remoteAddr, ':'); i > 0 {
+		if remoteAddr[0] == '[' {
+			if remoteAddr[i-1] == ']' {
+				return removeIPv6Zone(remoteAddr[1 : i-1]), true
+			}
+		} else if strings.IndexByte(remoteAddr[:i], ':') < 0 {
+			return remoteAddr[:i], true
+		}
+	}
+	if clientIP, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		return removeIPv6Zone(clientIP), true
+	}
+	return "", false
 }
 
 func (x *XForwarded) rewrite(outreq *http.Request) {
-	if clientIP, _, err := net.SplitHostPort(outreq.RemoteAddr); err == nil {
-		clientIP = removeIPv6Zone(clientIP)
+	// Single backing slab for canonical header values (cap=1 per slice prevents
+	// downstream append aliasing).
+	var hv [5]string
+	hi := 0
+	setHdr := func(k, v string) {
+		hv[hi] = v
+		outreq.Header[k] = hv[hi : hi+1 : hi+1]
+		hi++
+	}
 
+	if clientIP, ok := splitRemoteIP(outreq.RemoteAddr); ok {
 		if unsafeHeader(outreq.Header).Get(xRealIP) == "" {
-			unsafeHeader(outreq.Header).Set(xRealIP, clientIP)
+			setHdr(xRealIP, clientIP)
 		}
 	}
 
@@ -214,46 +318,51 @@ func (x *XForwarded) rewrite(outreq *http.Request) {
 		// made over HTTP(S)?
 		if isWebsocketRequest(outreq) {
 			if outreq.TLS != nil {
-				unsafeHeader(outreq.Header).Set(xForwardedProto, "wss")
+				setHdr(xForwardedProto, "wss")
 			} else {
-				unsafeHeader(outreq.Header).Set(xForwardedProto, "ws")
+				setHdr(xForwardedProto, "ws")
 			}
 		} else {
 			if outreq.TLS != nil {
-				unsafeHeader(outreq.Header).Set(xForwardedProto, "https")
+				setHdr(xForwardedProto, "https")
 			} else {
-				unsafeHeader(outreq.Header).Set(xForwardedProto, "http")
+				setHdr(xForwardedProto, "http")
 			}
 		}
 	}
 
 	if xfPort := unsafeHeader(outreq.Header).Get(xForwardedPort); xfPort == "" {
-		unsafeHeader(outreq.Header).Set(xForwardedPort, forwardedPort(outreq))
+		setHdr(xForwardedPort, forwardedPort(outreq))
 	}
 
 	if xfHost := unsafeHeader(outreq.Header).Get(xForwardedHost); xfHost == "" && outreq.Host != "" {
-		unsafeHeader(outreq.Header).Set(xForwardedHost, outreq.Host)
+		setHdr(xForwardedHost, outreq.Host)
 	}
 
 	// Per https://www.rfc-editor.org/rfc/rfc2616#section-4.2, the Forwarded IPs list is in
 	// the same order as the values in the X-Forwarded-For header(s).
-	if xffs := unsafeHeader(outreq.Header).Values(xForwardedFor); len(xffs) > 0 {
+	if xffs := unsafeHeader(outreq.Header).Values(xForwardedFor); len(xffs) > 1 {
 		unsafeHeader(outreq.Header).Set(xForwardedFor, strings.Join(xffs, ", "))
 	}
 
 	if x.hostname != "" {
-		unsafeHeader(outreq.Header).Set(xForwardedServer, x.hostname)
+		setHdr(xForwardedServer, x.hostname)
 	}
 }
 
 func (x *XForwarded) removeConnectionHeaders(req *http.Request) {
+	connVals := req.Header[connection]
+	if len(connVals) == 0 {
+		return
+	}
+
 	var reqUpType string
-	if httpguts.HeaderValuesContainsToken(req.Header[connection], upgrade) {
+	if httpguts.HeaderValuesContainsToken(connVals, upgrade) {
 		reqUpType = unsafeHeader(req.Header).Get(upgrade)
 	}
 
 	var connectionHopByHopHeaders []string
-	for _, f := range req.Header[connection] {
+	for _, f := range connVals {
 		for sf := range strings.SplitSeq(f, ",") {
 			if sf = textproto.TrimString(sf); sf != "" {
 				key := http.CanonicalHeaderKey(sf)

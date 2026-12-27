@@ -59,6 +59,7 @@ type staticFiles struct {
 	root             http.FileSystem
 	enableDirListing bool
 	indexFiles       []string
+	rootIndexPaths   []string
 	spaMode          bool
 	spaIndex         string
 	errorPage404     string
@@ -126,6 +127,10 @@ func New(ctx context.Context, next http.Handler, config dynamic.StaticFiles, nam
 	if len(indexFiles) == 0 {
 		indexFiles = []string{"index.html", "index.htm"}
 	}
+	rootIndexPaths := make([]string, len(indexFiles))
+	for i, idx := range indexFiles {
+		rootIndexPaths[i] = path.Join("/", idx)
+	}
 
 	spaIndex := config.SPAIndex
 	if spaIndex == "" {
@@ -143,6 +148,7 @@ func New(ctx context.Context, next http.Handler, config dynamic.StaticFiles, nam
 		root:             rootFS,
 		enableDirListing: config.EnableDirectoryListing,
 		indexFiles:       indexFiles,
+		rootIndexPaths:   rootIndexPaths,
 		spaMode:          config.SPAMode,
 		spaIndex:         spaIndex,
 		errorPage404:     config.ErrorPage404,
@@ -186,8 +192,8 @@ const (
 	asset             // any other typed file: script, style, image, font
 )
 
-func kindOf(p string) kind {
-	t, _, _ := strings.Cut(mime.TypeByExtension(path.Ext(p)), ";")
+func kindOfContentType(ct string) kind {
+	t, _, _ := strings.Cut(ct, ";")
 	switch t = strings.TrimSpace(t); {
 	case t == "" || t == "text/html":
 		return page
@@ -196,6 +202,10 @@ func kindOf(p string) kind {
 	default:
 		return asset
 	}
+}
+
+func kindOf(p string) kind {
+	return kindOfContentType(mime.TypeByExtension(path.Ext(p)))
 }
 
 // pageCandidates returns the files a static export may have written for an
@@ -215,11 +225,19 @@ func kindOf(p string) kind {
 //
 // The root is excluded: it is a directory, and the indexFiles loop owns it.
 func pageCandidates(upath string) []string {
-	trimmed := strings.TrimSuffix(upath, "/")
-	if trimmed == "" {
+	cands, n := pageCandidatesArray(upath)
+	if n == 0 {
 		return nil
 	}
-	return []string{trimmed + ".html", path.Join(trimmed, "index.html")}
+	return cands[:n]
+}
+
+func pageCandidatesArray(upath string) ([2]string, int) {
+	trimmed := strings.TrimSuffix(upath, "/")
+	if trimmed == "" {
+		return [2]string{}, 0
+	}
+	return [2]string{trimmed + ".html", trimmed + "/index.html"}, 2
 }
 
 // openRegular opens name and hands it back only if it resolved to a regular
@@ -239,26 +257,88 @@ func (h *staticFiles) openRegular(ctx context.Context, name string) (http.File, 
 	return f, d, true
 }
 
+// cachedMeta is implemented by in-memory cached files carrying precomputed
+// HTTP metadata (name, ext, contentType, kind, Last-Modified, ETag).
+type cachedMeta interface {
+	cachedEntry() *cacheEntry
+}
+
 // serveOpen writes an already-resolved file: cache headers, content type from
 // the extension, then the body through ServeContent so Range and conditional
 // requests keep working.
 func (h *staticFiles) serveOpen(w http.ResponseWriter, r *http.Request, f http.File, d fs.FileInfo) {
-	spliced, err := h.tagged(f, d)
-	if err != nil {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
+	var ce *cacheEntry
+	if cm, ok := f.(cachedMeta); ok {
+		ce = cm.cachedEntry()
 	}
 
-	h.setCacheHeaders(w, r.URL.Path, d)
+	var spliced *splice
+	if h.event != nil {
+		var err error
+		spliced, err = h.tagged(f, d)
+		if err != nil {
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+	}
+
+	var (
+		name         string
+		ext          string
+		contentType  string
+		fileKind     kind
+		lastModified string
+		etagQuoted   string
+		etagBrQuoted string
+	)
+	if ce != nil && ce.metaReady {
+		name = ce.baseName
+		ext = ce.ext
+		contentType = ce.contentType
+		fileKind = ce.fileKind
+		lastModified = ce.lastModified
+		etagQuoted = ce.etagQuoted
+		etagBrQuoted = ce.etagBrQuoted
+	} else {
+		name = d.Name()
+		ext = filepath.Ext(name)
+		contentType = mime.TypeByExtension(ext)
+		fileKind = kindOfContentType(contentType)
+		lastModified = d.ModTime().UTC().Format(http.TimeFormat)
+		if e, ok := d.(etagger); ok {
+			if tag := e.ETag(); tag != "" {
+				if !strings.HasPrefix(tag, `"`) {
+					tag = `"` + tag + `"`
+				}
+				etagQuoted = tag
+			}
+		}
+	}
+
+	// Single backing slab for all canonical header slices (full-slice expressions
+	// cap each slice at 1 so downstream Header.Add never aliases adjacent slots).
+	var hv [7]string
+	hi := 0
+	hdr := w.Header()
+	setHdr := func(k, v string) {
+		hv[hi] = v
+		hdr[k] = hv[hi : hi+1 : hi+1]
+		hi++
+	}
+
+	setHdr("Cache-Control", h.cacheControlFor(r.URL.Path, ext, fileKind))
+	// This plane serves third-party bundles; never let the browser MIME-sniff.
+	setHdr("X-Content-Type-Options", "nosniff")
+
 	// Pages only: they are what a publish replaces in place. A content-hashed
 	// asset never changes under its name, so purging it would only send every
 	// reader's next request for it back to the origin.
-	if h.cacheTag != "" && kindOf(d.Name()) == page {
-		w.Header().Set("Cache-Tag", h.cacheTag)
+	if h.cacheTag != "" && fileKind == page {
+		setHdr("Cache-Tag", h.cacheTag)
 	}
 
-	if contentType := mime.TypeByExtension(filepath.Ext(d.Name())); contentType != "" {
-		w.Header().Set("Content-Type", contentType)
+	if contentType != "" {
+		setHdr("Content-Type", contentType)
 	}
 
 	if spliced != nil {
@@ -268,33 +348,58 @@ func (h *staticFiles) serveOpen(w http.ResponseWriter, r *http.Request, f http.F
 		// it. The file's time cannot say when the tag changed, so no date is sent
 		// or compared. The encoded twin holds the file's bytes; the page goes as
 		// identity.
-		if tag := w.Header().Get("ETag"); tag != "" {
-			w.Header().Set("ETag", strings.TrimSuffix(tag, `"`)+"-"+h.eventSum+`"`)
+		if etagQuoted != "" {
+			setHdr("Etag", strings.TrimSuffix(etagQuoted, `"`)+"-"+h.eventSum+`"`)
 		}
-		w.Header().Del("Last-Modified")
-		http.ServeContent(w, r, d.Name(), time.Time{}, spliced)
+		delete(hdr, "Last-Modified")
+		http.ServeContent(w, r, name, time.Time{}, spliced)
 		return
 	}
 
-	if e, ok := f.(encoded); ok {
-		if br := e.brotli(); br != nil {
-			// Both representations name what they vary on, so no cache between
-			// here and the reader hands one to a client that asked for the other.
-			w.Header().Add("Vary", "Accept-Encoding")
-			// A range names bytes of the identity representation; it is answered
-			// from that one.
-			if r.Header.Get("Range") == "" && acceptsBrotli(r.Header.Get("Accept-Encoding")) {
-				// A strong validator names one representation (RFC 9110 8.8.3).
-				if tag := w.Header().Get("ETag"); tag != "" {
-					w.Header().Set("ETag", strings.TrimSuffix(tag, `"`)+`-br"`)
-				}
-				http.ServeContent(brotliWriter{w}, r, d.Name(), d.ModTime(), bytes.NewReader(br))
-				return
+	var br []byte
+	if ce != nil {
+		br = ce.br
+	} else if e, ok := f.(encoded); ok {
+		br = e.brotli()
+	}
+
+	if br != nil {
+		// Both representations name what they vary on, so no cache between
+		// here and the reader hands one to a client that asked for the other.
+		if len(hdr["Vary"]) == 0 {
+			setHdr("Vary", "Accept-Encoding")
+		} else {
+			hdr["Vary"] = append(hdr["Vary"], "Accept-Encoding")
+		}
+		// A range names bytes of the identity representation; it is answered
+		// from that one.
+		if len(r.Header["Range"]) == 0 && acceptsBrotliHeader(r.Header["Accept-Encoding"]) {
+			// A strong validator names one representation (RFC 9110 8.8.3).
+			if etagBrQuoted != "" {
+				setHdr("Etag", etagBrQuoted)
+			} else if etagQuoted != "" {
+				setHdr("Etag", strings.TrimSuffix(etagQuoted, `"`)+`-br"`)
 			}
+			setHdr("Last-Modified", lastModified)
+			var brReader bytes.Reader
+			brReader.Reset(br)
+			http.ServeContent(brotliWriter{w}, r, name, d.ModTime(), &brReader)
+			return
 		}
 	}
 
-	http.ServeContent(w, r, d.Name(), d.ModTime(), f.(io.ReadSeeker))
+	if etagQuoted != "" {
+		setHdr("Etag", etagQuoted)
+	}
+	setHdr("Last-Modified", lastModified)
+	http.ServeContent(w, r, name, d.ModTime(), f.(io.ReadSeeker))
+}
+
+func acceptsBrotliHeader(vals []string) bool {
+	if len(vals) == 0 {
+		return false
+	}
+	return acceptsBrotli(vals[0])
 }
 
 // encoded is a file that also holds its bytes brotli-encoded, as the object
@@ -310,27 +415,48 @@ type brotliWriter struct{ http.ResponseWriter }
 
 func (w brotliWriter) WriteHeader(code int) {
 	if code == http.StatusOK {
-		w.Header().Set("Content-Encoding", "br")
-		w.Header().Del("Accept-Ranges")
+		hdr := w.Header()
+		hdr["Content-Encoding"] = []string{"br"}
+		delete(hdr, "Accept-Ranges")
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
 
 // acceptsBrotli reports whether an Accept-Encoding value names br with a weight
-// above zero.
+// above zero. Zero-allocation scanner over comma-delimited encodings.
 func acceptsBrotli(header string) bool {
-	for _, part := range strings.Split(header, ",") {
-		coding, params, _ := strings.Cut(part, ";")
-		if !strings.EqualFold(strings.TrimSpace(coding), "br") {
+	for len(header) > 0 {
+		var part string
+		if i := strings.IndexByte(header, ','); i >= 0 {
+			part, header = header[:i], header[i+1:]
+		} else {
+			part, header = header, ""
+		}
+		coding, params, hasParams := strings.Cut(part, ";")
+		coding = trimASCIIWS(coding)
+		if len(coding) != 2 || (coding[0] != 'b' && coding[0] != 'B') || (coding[1] != 'r' && coding[1] != 'R') {
 			continue
 		}
-		if q, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(params)), "q="); ok {
-			w, err := strconv.ParseFloat(strings.TrimSpace(q), 64)
-			return err == nil && w > 0
+		if hasParams {
+			p := trimASCIIWS(params)
+			if len(p) >= 2 && (p[0] == 'q' || p[0] == 'Q') && p[1] == '=' {
+				w, err := strconv.ParseFloat(trimASCIIWS(p[2:]), 64)
+				return err == nil && w > 0
+			}
 		}
 		return true
 	}
 	return false
+}
+
+func trimASCIIWS(s string) string {
+	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t') {
+		s = s[1:]
+	}
+	for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t') {
+		s = s[:len(s)-1]
+	}
+	return s
 }
 
 func (h *staticFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -349,8 +475,9 @@ func (h *staticFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// candidate and never falls back to a shell, so a missing chunk looks
 			// for "nope.js.html" and "nope.js/index.html", finds neither, and
 			// reaches miss below.
-			for _, candidate := range pageCandidates(upath) {
-				if cf, cd, ok := h.openRegular(r.Context(), candidate); ok {
+			cands, n := pageCandidatesArray(upath)
+			for i := 0; i < n; i++ {
+				if cf, cd, ok := h.openRegular(r.Context(), cands[i]); ok {
 					defer cf.Close()
 					h.serveOpen(w, r, cf, cd)
 					return
@@ -392,8 +519,17 @@ func (h *staticFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// 301 -> "/index.html", which moves every site's canonical URL to a
 		// path no one links to, costs a round trip on the first request, and is
 		// not what any static host does. The bytes are the index's either way.
-		for _, index := range h.indexFiles {
-			indexPath := path.Join(upath, index)
+		for i, index := range h.indexFiles {
+			var indexPath string
+			if upath == "/" {
+				if i < len(h.rootIndexPaths) {
+					indexPath = h.rootIndexPaths[i]
+				} else {
+					indexPath = "/" + index
+				}
+			} else {
+				indexPath = path.Join(upath, index)
+			}
 			if indexFile, indexInfo, ok := h.openRegular(r.Context(), indexPath); ok {
 				defer indexFile.Close()
 				h.serveOpen(w, r, indexFile, indexInfo)
@@ -404,8 +540,9 @@ func (h *staticFiles) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// A directory with no index may still have a page of its own one level
 		// up ("/blog/" served by "blog.html"), which is what an export writes
 		// for a route that also has children.
-		for _, candidate := range pageCandidates(upath) {
-			if cf, cd, ok := h.openRegular(r.Context(), candidate); ok {
+		cands, n := pageCandidatesArray(upath)
+		for i := 0; i < n; i++ {
+			if cf, cd, ok := h.openRegular(r.Context(), cands[i]); ok {
 				defer cf.Close()
 				h.serveOpen(w, r, cf, cd)
 				return
@@ -454,8 +591,6 @@ func (h *staticFiles) serveDirectoryListing(w http.ResponseWriter, r *http.Reque
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
-	tmpl := template.Must(template.New("dirlist").Parse(dirListingTemplate))
-
 	data := struct {
 		Path  string
 		Files []dirEntry
@@ -464,23 +599,23 @@ func (h *staticFiles) serveDirectoryListing(w http.ResponseWriter, r *http.Reque
 		Files: entries,
 	}
 
-	if err = tmpl.Execute(w, data); err != nil {
+	if err = parsedDirListingTemplate.Execute(w, data); err != nil {
 		http.Error(w, "Error rendering directory listing", http.StatusInternalServerError)
 	}
 }
 
-func (h *staticFiles) setCacheHeaders(w http.ResponseWriter, name string, d fs.FileInfo) {
-	ext := filepath.Ext(d.Name())
+var parsedDirListingTemplate = template.Must(template.New("dirlist").Parse(dirListingTemplate))
 
+func (h *staticFiles) cacheControlFor(name, ext string, fileKind kind) string {
 	switch {
-	case cacheControlHas(h.cacheControl, ext):
-		w.Header().Set("Cache-Control", h.cacheControl[ext])
-	case strings.Contains(name, "/_next/static/") && kindOf(name) != page:
+	case len(h.cacheControl) > 0 && cacheControlHas(h.cacheControl, ext):
+		return h.cacheControl[ext]
+	case strings.Contains(name, "/_next/static/") && ((ext != "" && strings.HasSuffix(name, ext) && fileKind != page) || kindOf(name) != page):
 		// Next names every file it writes here by its content, so a new build is
 		// a new URL and this one never changes, whatever its extension.
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	case cacheControlHas(h.cacheControl, "*"):
-		w.Header().Set("Cache-Control", h.cacheControl["*"])
+		return "public, max-age=31536000, immutable"
+	case len(h.cacheControl) > 0 && cacheControlHas(h.cacheControl, "*"):
+		return h.cacheControl["*"]
 	case ext == ".html" || ext == ".htm":
 		// The shell references content-hashed assets; served stale it would pin
 		// clients to an old asset graph, so a browser revalidates every time
@@ -488,10 +623,15 @@ func (h *staticFiles) setCacheHeaders(w http.ResponseWriter, name string, d fs.F
 		// shared cache may hold it for a minute. A Sites plane page carries its
 		// site's cache-tag (serveOpen), which cloud purges when the site
 		// publishes; the minute bounds a page whose purge did not arrive.
-		w.Header().Set("Cache-Control", htmlCacheControl)
+		return htmlCacheControl
 	default:
-		w.Header().Set("Cache-Control", "max-age=86400")
+		return "max-age=86400"
 	}
+}
+
+func (h *staticFiles) setCacheHeaders(w http.ResponseWriter, name string, d fs.FileInfo) {
+	ext := filepath.Ext(d.Name())
+	w.Header().Set("Cache-Control", h.cacheControlFor(name, ext, kindOf(d.Name())))
 
 	// This plane serves third-party bundles; never let the browser MIME-sniff.
 	w.Header().Set("X-Content-Type-Options", "nosniff")

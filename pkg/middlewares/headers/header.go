@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/textproto"
 	"regexp"
 	"strconv"
 	"strings"
@@ -14,15 +15,30 @@ import (
 	"hanzo.ai/ingress/pkg/middlewares"
 )
 
+type headerOp struct {
+	key    string
+	rawKey string
+	value  string
+	isHost bool
+	isXFF  bool
+}
+
 // Header is a middleware that helps setup a few basic security features.
 // A single headerOptions struct can be provided to configure which features should be enabled,
 // and the ability to override a few of the default values.
 type Header struct {
 	next               http.Handler
 	hasCustomHeaders   bool
+	hasCustomResp      bool
 	hasCorsHeaders     bool
 	headers            *dynamic.Headers
 	allowOriginRegexes []*regexp.Regexp
+	customReqOps       []headerOp
+	customRespOps      []headerOp
+	exposeHeaders      string
+	allowHeaders       string
+	allowMethods       string
+	maxAge             string
 }
 
 // NewHeader constructs a new header instance from supplied frontend header struct.
@@ -39,33 +55,76 @@ func NewHeader(next http.Handler, cfg dynamic.Headers) (*Header, error) {
 		regexes[i] = reg
 	}
 
+	var customReqOps []headerOp
+	if len(cfg.CustomRequestHeaders) > 0 {
+		customReqOps = make([]headerOp, 0, len(cfg.CustomRequestHeaders))
+		for k, v := range cfg.CustomRequestHeaders {
+			customReqOps = append(customReqOps, headerOp{
+				key:    textproto.CanonicalMIMEHeaderKey(k),
+				rawKey: k,
+				value:  v,
+				isHost: strings.EqualFold(k, "Host"),
+				isXFF:  k == forward.XForwardedFor,
+			})
+		}
+	}
+
+	var customRespOps []headerOp
+	if len(cfg.CustomResponseHeaders) > 0 {
+		customRespOps = make([]headerOp, 0, len(cfg.CustomResponseHeaders))
+		for k, v := range cfg.CustomResponseHeaders {
+			customRespOps = append(customRespOps, headerOp{
+				key:   textproto.CanonicalMIMEHeaderKey(k),
+				value: v,
+			})
+		}
+	}
+
 	return &Header{
 		next:               next,
 		headers:            &cfg,
 		hasCustomHeaders:   hasCustomHeaders,
+		hasCustomResp:      len(customRespOps) > 0,
 		hasCorsHeaders:     hasCorsHeaders,
 		allowOriginRegexes: regexes,
+		customReqOps:       customReqOps,
+		customRespOps:      customRespOps,
+		exposeHeaders:      strings.Join(cfg.AccessControlExposeHeaders, ","),
+		allowHeaders:       strings.Join(cfg.AccessControlAllowHeaders, ","),
+		allowMethods:       strings.Join(cfg.AccessControlAllowMethods, ","),
+		maxAge:             strconv.Itoa(int(cfg.AccessControlMaxAge)),
 	}, nil
+}
+
+func firstHeaderValue(h http.Header, canonicalKey string) string {
+	if vs := h[canonicalKey]; len(vs) > 0 {
+		return vs[0]
+	}
+	return ""
 }
 
 func (s *Header) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	// Handle Cors headers and preflight if configured.
 	if isPreflight := s.processCorsHeaders(rw, req); isPreflight {
-		rw.Header().Set("Content-Length", "0")
+		rw.Header()["Content-Length"] = []string{"0"}
 		rw.WriteHeader(http.StatusOK)
 		return
 	}
 
-	if s.hasCustomHeaders {
+	if len(s.customReqOps) > 0 {
 		s.modifyCustomRequestHeaders(req)
 	}
 
 	// If there is a next, call it.
 	if s.next != nil {
+		if !s.hasCustomResp && !s.hasCorsHeaders {
+			s.next.ServeHTTP(rw, req)
+			return
+		}
 		nextRW := rw
 		var corsRW *corsResponseWriter
 		if s.hasCorsHeaders {
-			if origin := req.Header.Get("Origin"); origin != "" {
+			if origin := firstHeaderValue(req.Header, "Origin"); origin != "" {
 				corsRW = newCorsResponseWriter(rw, s, origin)
 				nextRW = corsRW
 			}
@@ -81,21 +140,33 @@ func (s *Header) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 // This method is called AFTER the response is generated from the backend
 // and can merge/override headers from the backend response.
 func (s *Header) PostRequestModifyResponseHeaders(res *http.Response) error {
-	// Loop through Custom response headers
-	for header, value := range s.headers.CustomResponseHeaders {
-		if value == "" {
-			res.Header.Del(header)
-		} else {
-			res.Header.Set(header, value)
+	h := res.Header
+	// Pre-sized single backing slab for custom response header slices (cap=1
+	// prevents downstream append aliasing).
+	if n := len(s.customRespOps); n > 0 {
+		slab := make([]string, n)
+		si := 0
+		for _, op := range s.customRespOps {
+			if op.value == "" {
+				delete(h, op.key)
+			} else {
+				slab[si] = op.value
+				h[op.key] = slab[si : si+1 : si+1]
+				si++
+			}
 		}
+	}
+
+	if !s.hasCorsHeaders {
+		return nil
 	}
 
 	hasOriginReq := res != nil && res.Request != nil
 	var originHeader string
 	if hasOriginReq {
-		originHeader = res.Request.Header.Get("Origin")
+		originHeader = firstHeaderValue(res.Request.Header, "Origin")
 	}
-	s.applyCorsHeaders(res.Header, originHeader, hasOriginReq, true)
+	s.applyCorsHeaders(h, originHeader, hasOriginReq, true)
 	return nil
 }
 
@@ -105,6 +176,14 @@ func (s *Header) PostRequestModifyResponseHeaders(res *http.Response) error {
 // false (direct/error ResponseWriter fallback), existing headers are preserved
 // so nothing is duplicated.
 func (s *Header) applyCorsHeaders(h http.Header, originHeader string, checkOrigin bool, overwrite bool) {
+	var hv [4]string
+	hi := 0
+	setHdr := func(k, v string) {
+		hv[hi] = v
+		h[k] = hv[hi : hi+1 : hi+1]
+		hi++
+	}
+
 	// Access-Control-Allow-Credentials MUST only be emitted alongside a matched
 	// Access-Control-Allow-Origin. Emitting it unconditionally lets a
 	// credentialed response pair with a reflected/foreign origin set by another
@@ -115,44 +194,67 @@ func (s *Header) applyCorsHeaders(h http.Header, originHeader string, checkOrigi
 		allowed, match := s.isOriginAllowed(originHeader)
 		originAllowed = allowed
 
-		if allowed && (overwrite || h.Get("Access-Control-Allow-Origin") == "") {
-			h.Set("Access-Control-Allow-Origin", match)
+		if allowed && (overwrite || firstHeaderValue(h, "Access-Control-Allow-Origin") == "") {
+			setHdr("Access-Control-Allow-Origin", match)
 		}
 	}
 
-	if originAllowed && s.headers.AccessControlAllowCredentials && (overwrite || h.Get("Access-Control-Allow-Credentials") == "") {
-		h.Set("Access-Control-Allow-Credentials", "true")
+	if originAllowed && s.headers.AccessControlAllowCredentials && (overwrite || firstHeaderValue(h, "Access-Control-Allow-Credentials") == "") {
+		setHdr("Access-Control-Allow-Credentials", "true")
 	}
 
-	if len(s.headers.AccessControlExposeHeaders) > 0 && (overwrite || h.Get("Access-Control-Expose-Headers") == "") {
-		exposeHeaders := strings.Join(s.headers.AccessControlExposeHeaders, ",")
-		h.Set("Access-Control-Expose-Headers", exposeHeaders)
+	if s.exposeHeaders != "" && (overwrite || firstHeaderValue(h, "Access-Control-Expose-Headers") == "") {
+		setHdr("Access-Control-Expose-Headers", s.exposeHeaders)
 	}
 
 	if !s.headers.AddVaryHeader {
 		return
 	}
 
-	addVaryOrigin(h)
+	addVaryOrigin(h, &hv, &hi)
 }
 
-func addVaryOrigin(h http.Header) {
-	values := h.Values("Vary")
+func addVaryOrigin(h http.Header, hv *[4]string, hi *int) {
+	values := h["Vary"]
+	if len(values) == 0 {
+		hv[*hi] = "Origin"
+		h["Vary"] = hv[*hi : *hi+1 : *hi+1]
+		*hi++
+		return
+	}
 	for _, v := range values {
-		for _, token := range strings.Split(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(token), "Origin") {
+		rem := v
+		for len(rem) > 0 {
+			var tok string
+			if i := strings.IndexByte(rem, ','); i >= 0 {
+				tok, rem = rem[:i], rem[i+1:]
+			} else {
+				tok, rem = rem, ""
+			}
+			if strings.EqualFold(strings.TrimSpace(tok), "Origin") {
 				return
 			}
 		}
 	}
 
-	varyHeader := strings.Join(values, ",")
-	if varyHeader != "" {
-		varyHeader += ","
+	var varyHeader string
+	if len(values) == 1 {
+		if values[0] != "" {
+			varyHeader = values[0] + ",Origin"
+		} else {
+			varyHeader = "Origin"
+		}
+	} else {
+		varyHeader = strings.Join(values, ",")
+		if varyHeader != "" {
+			varyHeader += ","
+		}
+		varyHeader += "Origin"
 	}
-	varyHeader += "Origin"
 
-	h.Set("Vary", varyHeader)
+	hv[*hi] = varyHeader
+	h["Vary"] = hv[*hi : *hi+1 : *hi+1]
+	*hi++
 }
 
 // corsResponseWriter guarantees validated CORS headers are applied on
@@ -232,21 +334,24 @@ func (w *corsResponseWriter) Unwrap() http.ResponseWriter {
 
 // modifyCustomRequestHeaders sets or deletes custom request headers.
 func (s *Header) modifyCustomRequestHeaders(req *http.Request) {
-	// Loop through Custom request headers
-	for header, value := range s.headers.CustomRequestHeaders {
+	slab := make([]string, len(s.customReqOps))
+	si := 0
+	for _, op := range s.customReqOps {
 		switch {
 		// Handling https://github.com/golang/go/commit/ecdbffd4ec68b509998792f120868fec319de59b.
-		case value == "" && header == forward.XForwardedFor:
-			req.Header[header] = nil
+		case op.value == "" && op.isXFF:
+			req.Header[op.rawKey] = nil
 
-		case value == "":
-			req.Header.Del(header)
+		case op.value == "":
+			delete(req.Header, op.key)
 
-		case strings.EqualFold(header, "Host"):
-			req.Host = value
+		case op.isHost:
+			req.Host = op.value
 
 		default:
-			req.Header.Set(header, value)
+			slab[si] = op.value
+			req.Header[op.key] = slab[si : si+1 : si+1]
+			si++
 		}
 	}
 }
@@ -255,44 +360,53 @@ func (s *Header) modifyCustomRequestHeaders(req *http.Request) {
 // and returns if it is a preflight request.
 // If not a preflight, it handles the preRequestModifyCorsResponseHeaders.
 func (s *Header) processCorsHeaders(rw http.ResponseWriter, req *http.Request) bool {
-	if !s.hasCorsHeaders {
+	if !s.hasCorsHeaders || req.Method != http.MethodOptions {
 		return false
 	}
 
-	reqAcMethod := req.Header.Get("Access-Control-Request-Method")
-	originHeader := req.Header.Get("Origin")
-
-	if reqAcMethod != "" && originHeader != "" && req.Method == http.MethodOptions {
-		// If the request is an OPTIONS request with an Access-Control-Request-Method header,
-		// and Origin headers, then it is a CORS preflight request,
-		// and we need to build a custom response: https://www.w3.org/TR/cors/#preflight-request
-		allowed, match := s.isOriginAllowed(originHeader)
-		if allowed {
-			rw.Header().Set("Access-Control-Allow-Origin", match)
-		}
-
-		// Only advertise credentialed CORS to an allowlisted origin. Emitting
-		// Access-Control-Allow-Credentials for an unmatched origin is the
-		// near-account-takeover class (it pairs with a reflected origin).
-		if allowed && s.headers.AccessControlAllowCredentials {
-			rw.Header().Set("Access-Control-Allow-Credentials", "true")
-		}
-
-		allowHeaders := strings.Join(s.headers.AccessControlAllowHeaders, ",")
-		if allowHeaders != "" {
-			rw.Header().Set("Access-Control-Allow-Headers", allowHeaders)
-		}
-
-		allowMethods := strings.Join(s.headers.AccessControlAllowMethods, ",")
-		if allowMethods != "" {
-			rw.Header().Set("Access-Control-Allow-Methods", allowMethods)
-		}
-
-		rw.Header().Set("Access-Control-Max-Age", strconv.Itoa(int(s.headers.AccessControlMaxAge)))
-		return true
+	reqAcMethod := firstHeaderValue(req.Header, "Access-Control-Request-Method")
+	if reqAcMethod == "" {
+		return false
+	}
+	originHeader := firstHeaderValue(req.Header, "Origin")
+	if originHeader == "" {
+		return false
 	}
 
-	return false
+	// If the request is an OPTIONS request with an Access-Control-Request-Method header,
+	// and Origin headers, then it is a CORS preflight request,
+	// and we need to build a custom response: https://www.w3.org/TR/cors/#preflight-request
+	h := rw.Header()
+	var hv [5]string
+	hi := 0
+	setHdr := func(k, v string) {
+		hv[hi] = v
+		h[k] = hv[hi : hi+1 : hi+1]
+		hi++
+	}
+
+	allowed, match := s.isOriginAllowed(originHeader)
+	if allowed {
+		setHdr("Access-Control-Allow-Origin", match)
+	}
+
+	// Only advertise credentialed CORS to an allowlisted origin. Emitting
+	// Access-Control-Allow-Credentials for an unmatched origin is the
+	// near-account-takeover class (it pairs with a reflected origin).
+	if allowed && s.headers.AccessControlAllowCredentials {
+		setHdr("Access-Control-Allow-Credentials", "true")
+	}
+
+	if s.allowHeaders != "" {
+		setHdr("Access-Control-Allow-Headers", s.allowHeaders)
+	}
+
+	if s.allowMethods != "" {
+		setHdr("Access-Control-Allow-Methods", s.allowMethods)
+	}
+
+	setHdr("Access-Control-Max-Age", s.maxAge)
+	return true
 }
 
 func (s *Header) isOriginAllowed(origin string) (bool, string) {

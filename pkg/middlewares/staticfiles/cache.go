@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"math/bits"
 	"mime"
+	"net/http"
 	"os"
 	"path"
 	"runtime"
@@ -79,7 +80,7 @@ type objectCache struct {
 	fresh time.Duration
 	now   func() time.Time
 
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	index   map[string]*list.Element
 	lists   [2]*list.List // held objects, held absences; most recent first
 	bytes   [2]int64
@@ -112,6 +113,35 @@ type cacheEntry struct {
 	checked    time.Time
 	validated  time.Time // last successful HEAD, unchanged on outage fallback
 	prefetched bool
+
+	// Immutable HTTP metadata precomputed once when stored in the cache.
+	metaReady    bool
+	baseName     string
+	ext          string
+	contentType  string
+	fileKind     kind
+	lastModified string
+	etagQuoted   string
+	etagBrQuoted string
+}
+
+func (e *cacheEntry) initMeta() {
+	if e.metaReady || e.missing {
+		return
+	}
+	e.baseName = path.Base(e.info.key)
+	e.ext = path.Ext(e.baseName)
+	e.contentType = mime.TypeByExtension(e.ext)
+	e.fileKind = kindOfContentType(e.contentType)
+	e.lastModified = e.info.modTime.UTC().Format(http.TimeFormat)
+	if tag := e.info.etag; tag != "" {
+		if !strings.HasPrefix(tag, `"`) {
+			tag = `"` + tag + `"`
+		}
+		e.etagQuoted = tag
+		e.etagBrQuoted = strings.TrimSuffix(tag, `"`) + `-br"`
+	}
+	e.metaReady = true
 }
 
 func (e *cacheEntry) cost() int64 { return int64(len(e.id)+len(e.body)+len(e.br)) + entryOverhead }
@@ -137,14 +167,28 @@ func newObjectCache(limit, missLimit, objectMax int64, fills int, fresh time.Dur
 }
 
 func (c *objectCache) get(id string) *cacheEntry {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
 	el, ok := c.index[id]
 	if !ok {
+		c.mu.RUnlock()
 		return nil
 	}
 	e := el.Value.(*cacheEntry)
+	if el == c.lists[e.class()].Front() {
+		c.mu.RUnlock()
+		return e
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	el, ok = c.index[id]
+	if !ok {
+		c.mu.Unlock()
+		return nil
+	}
+	e = el.Value.(*cacheEntry)
 	c.lists[e.class()].MoveToFront(el)
+	c.mu.Unlock()
 	return e
 }
 
@@ -218,6 +262,7 @@ func sameBytes(a, b []byte) bool {
 }
 
 func (c *objectCache) putLocked(e *cacheEntry) {
+	e.initMeta()
 	if el, ok := c.index[e.id]; ok {
 		old := el.Value.(*cacheEntry)
 		c.lists[old.class()].Remove(el)
@@ -294,8 +339,37 @@ func (s *cachedStore) open(ctx context.Context, key, etag string) (readSeekClose
 	if e.body == nil {
 		return s.objectStore.open(ctx, key, etag)
 	}
-	s.cache.encode(e, key)
-	return &cachedBody{Reader: bytes.NewReader(e.body), e: e, cache: s.cache}, nil
+	if !e.tried {
+		s.cache.encode(e, key)
+	}
+	cb := &cachedBody{e: e, cache: s.cache}
+	cb.Reader.Reset(e.body)
+	return cb, nil
+}
+
+// openFile resolves stat and body in one cache lookup. On a warm in-memory hit
+// it allocates zero context timers and returns cachedBody directly as an
+// http.File.
+func (s *cachedStore) openFile(ctx context.Context, key string) (http.File, error) {
+	e, err := s.entry(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if e.body != nil {
+		if !e.tried {
+			s.cache.encode(e, key)
+		}
+		cb := &cachedBody{e: e, cache: s.cache}
+		cb.Reader.Reset(e.body)
+		return cb, nil
+	}
+	octx, ocancel := context.WithTimeout(ctx, objectServeTimeout)
+	rc, err := s.objectStore.open(octx, key, "")
+	if err != nil {
+		ocancel()
+		return nil, err
+	}
+	return &s3File{rc: rc, info: e.info, cancel: ocancel}, nil
 }
 
 // Refresh a hot SPA shell in the last quarter of its freshness window.
@@ -474,15 +548,21 @@ func compressible(key string) bool {
 	return false
 }
 
-// cachedBody is a held object's bytes as a stream, with what the cache keeps
-// beside them: the encoded twin and where the page takes the event tag.
+// cachedBody is a held object's bytes as a stream and http.File, with what the
+// cache keeps beside them: the encoded twin, precomputed HTTP metadata, and
+// where the page takes the event tag.
 type cachedBody struct {
-	*bytes.Reader
+	bytes.Reader
 	e     *cacheEntry
 	cache *objectCache
 }
 
 func (*cachedBody) Close() error               { return nil }
+func (b *cachedBody) Stat() (fs.FileInfo, error) { return b.e.info, nil }
+func (b *cachedBody) Readdir(int) ([]fs.FileInfo, error) {
+	return nil, &os.PathError{Op: "readdir", Path: b.e.info.key, Err: os.ErrInvalid}
+}
 func (b *cachedBody) brotli() []byte           { return b.e.br }
 func (b *cachedBody) placement() (int64, bool) { return b.e.at, b.e.placed }
 func (b *cachedBody) place(at int64)           { b.cache.settle(b.e, at) }
+func (b *cachedBody) cachedEntry() *cacheEntry { return b.e }

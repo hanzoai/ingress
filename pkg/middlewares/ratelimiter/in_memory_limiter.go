@@ -40,7 +40,11 @@ func newInMemoryRateLimiter(limit rate.Limit, burst int64, maxDelay time.Duratio
 	}, nil
 }
 
-func (i *inMemoryRateLimiter) Allow(_ context.Context, source string) (*time.Duration, error) {
+func (i *inMemoryRateLimiter) Allow(_ context.Context, source string) (time.Duration, bool, error) {
+	if i.rate == rate.Inf {
+		return 0, true, nil
+	}
+
 	// Get bucket which contains limiter information.
 	bucket, exists := i.buckets.Get(source)
 	if !exists {
@@ -50,9 +54,15 @@ func (i *inMemoryRateLimiter) Allow(_ context.Context, source string) (*time.Dur
 	// Refresh expiry on every access so TTL reflects inactivity.
 	i.buckets.SetWithTTL(source, bucket, i.ttl)
 
+	// Fast path: when a token is immediately available, Allow() consumes it with
+	// zero *rate.Reservation heap allocation.
+	if bucket.Allow() {
+		return 0, true, nil
+	}
+
 	res := bucket.Reserve()
 	if !res.OK() {
-		return nil, nil
+		return 0, false, nil
 	}
 
 	delay := res.Delay()
@@ -60,5 +70,5 @@ func (i *inMemoryRateLimiter) Allow(_ context.Context, source string) (*time.Dur
 		res.Cancel()
 	}
 
-	return &delay, nil
+	return delay, true, nil
 }

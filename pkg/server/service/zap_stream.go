@@ -316,26 +316,49 @@ func (t *zapStreamTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return t.doMux(ctx, muxConn, req)
 }
 
+// zapReqBufPool recycles request wire frame buffers across doMux calls.
+// OpenStream writes the init payload synchronously before returning, so buffers
+// can be safely recycled immediately after OpenStream returns.
+var zapReqBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 2048)
+		return &b
+	},
+}
+
+const maxPooledZapReqBuf = 256 << 10
+
 func (t *zapStreamTransport) doMux(ctx context.Context, conn zaptransport.Conn, req *http.Request) (*http.Response, error) {
 	trace := httptrace.ContextClientTrace(ctx)
 
 	freq := fasthttp.AcquireRequest()
-	defer fasthttp.ReleaseRequest(freq)
 	if err := httpToFastRequest(req, freq, t.maxBody); err != nil {
+		fasthttp.ReleaseRequest(freq)
 		if trace != nil && trace.WroteRequest != nil {
 			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
 		}
 		return nil, err
 	}
-	reqFrame, err := zaphttp.MarshalRequest(freq)
+	bufp := zapReqBufPool.Get().(*[]byte)
+	reqFrame, err := zaphttp.AppendRequest((*bufp)[:0], freq)
+	fasthttp.ReleaseRequest(freq)
+	putReqBuf := func() {
+		if cap(reqFrame) <= maxPooledZapReqBuf {
+			*bufp = reqFrame[:0]
+			zapReqBufPool.Put(bufp)
+		}
+	}
 	if err != nil {
+		putReqBuf()
 		if trace != nil && trace.WroteRequest != nil {
 			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
 		}
 		return nil, fmt.Errorf("zap-backend: marshal request: %w", err)
 	}
 	if len(reqFrame) == 0 || uint64(len(reqFrame)) > zaphttp.MaxFrameSize {
-		err := fmt.Errorf("zap-backend: invalid request frame size %d", len(reqFrame))
+		n := len(reqFrame)
+		putReqBuf()
+		err := fmt.Errorf("zap-backend: invalid request frame size %d", n)
 		if trace != nil && trace.WroteRequest != nil {
 			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
 		}
@@ -343,6 +366,7 @@ func (t *zapStreamTransport) doMux(ctx context.Context, conn zaptransport.Conn, 
 	}
 
 	stream, err := conn.OpenStream(zapStreamMethodHTTP, reqFrame)
+	putReqBuf()
 	if trace != nil {
 		if err == nil && trace.WroteHeaders != nil {
 			trace.WroteHeaders()
