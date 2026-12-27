@@ -25,7 +25,6 @@ import (
 	"hanzo.ai/ingress/pkg/middlewares/gatewayapi/urlrewrite"
 	"hanzo.ai/ingress/pkg/middlewares/geoblock"
 	"hanzo.ai/ingress/pkg/middlewares/govanity"
-	"hanzo.ai/ingress/pkg/middlewares/grpcweb"
 	"hanzo.ai/ingress/pkg/middlewares/headers"
 	"hanzo.ai/ingress/pkg/middlewares/inflightreq"
 	"hanzo.ai/ingress/pkg/middlewares/ingressnginx/authtlspasscertificatetoupstream"
@@ -228,16 +227,6 @@ func (b *Builder) buildConstructor(ctx context.Context, middlewareName string) (
 		}
 		middleware = func(next http.Handler) (http.Handler, error) {
 			return auth.NewIAM(ctx, next, *config.IAMAuth, middlewareName)
-		}
-	}
-
-	// GrpcWeb
-	if config.GrpcWeb != nil {
-		if middleware != nil {
-			return nil, badConf
-		}
-		middleware = func(next http.Handler) (http.Handler, error) {
-			return grpcweb.New(ctx, next, *config.GrpcWeb, middlewareName), nil
 		}
 	}
 

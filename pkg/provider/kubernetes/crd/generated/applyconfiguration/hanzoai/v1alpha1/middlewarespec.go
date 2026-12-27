@@ -28,7 +28,7 @@ package v1alpha1
 
 import (
 	dynamic "hanzo.ai/ingress/pkg/config/dynamic"
-	v1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	crdv1alpha1 "hanzo.ai/ingress/pkg/provider/kubernetes/crd/hanzoai/v1alpha1"
 )
 
 // MiddlewareSpecApplyConfiguration represents a declarative configuration of the MiddlewareSpec type for use
@@ -59,10 +59,9 @@ type MiddlewareSpecApplyConfiguration struct {
 	PassTLSClientCert *dynamic.PassTLSClientCert        `json:"passTLSClientCert,omitempty"`
 	Retry             *RetryApplyConfiguration          `json:"retry,omitempty"`
 	ContentType       *dynamic.ContentType              `json:"contentType,omitempty"`
-	GrpcWeb           *dynamic.GrpcWeb                  `json:"grpcWeb,omitempty"`
 	StaticFiles       *dynamic.StaticFiles              `json:"staticFiles,omitempty"`
 	GoVanity          *dynamic.GoVanity                 `json:"goVanity,omitempty"`
-	Plugin            map[string]v1.JSON                `json:"plugin,omitempty"`
+	Plugin            map[string]crdv1alpha1.JSON       `json:"plugin,omitempty"`
 }
 
 // MiddlewareSpecApplyConfiguration constructs a declarative configuration of the MiddlewareSpec type for use with
@@ -263,14 +262,6 @@ func (b *MiddlewareSpecApplyConfiguration) WithContentType(value dynamic.Content
 	return b
 }
 
-// WithGrpcWeb sets the GrpcWeb field in the declarative configuration to the given value
-// and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the GrpcWeb field is set to the value of the last call.
-func (b *MiddlewareSpecApplyConfiguration) WithGrpcWeb(value dynamic.GrpcWeb) *MiddlewareSpecApplyConfiguration {
-	b.GrpcWeb = &value
-	return b
-}
-
 // WithStaticFiles sets the StaticFiles field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the StaticFiles field is set to the value of the last call.
@@ -299,9 +290,9 @@ func (b *MiddlewareSpecApplyConfiguration) WithIAMAuth(value dynamic.IAMAuth) *M
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, the entries provided by each call will be put on the Plugin field,
 // overwriting an existing map entries in Plugin field with the same key.
-func (b *MiddlewareSpecApplyConfiguration) WithPlugin(entries map[string]v1.JSON) *MiddlewareSpecApplyConfiguration {
+func (b *MiddlewareSpecApplyConfiguration) WithPlugin(entries map[string]crdv1alpha1.JSON) *MiddlewareSpecApplyConfiguration {
 	if b.Plugin == nil && len(entries) > 0 {
-		b.Plugin = make(map[string]v1.JSON, len(entries))
+		b.Plugin = make(map[string]crdv1alpha1.JSON, len(entries))
 	}
 	for k, v := range entries {
 		b.Plugin[k] = v

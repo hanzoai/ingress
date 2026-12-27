@@ -16,8 +16,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	mvccpb "go.etcd.io/etcd/api/v3/mvccpb"
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"hanzo.ai/ha"
 	haingress "hanzo.ai/ha/ingress"
 	hakine "hanzo.ai/ha/kine"
@@ -927,15 +925,22 @@ func TestProvider_AllCanonicalQuasarHADomainsAndCustomDomain(t *testing.T) {
 
 type mockKineKVClient struct {
 	endpoint string
-	getFn    func(ctx context.Context, ep, key string) (*clientv3.GetResponse, error)
+	getFn    func(ctx context.Context, ep, key string) (hakine.KVRecord, error)
 }
 
-func (m *mockKineKVClient) Get(ctx context.Context, key string, _ ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+func (m *mockKineKVClient) Get(ctx context.Context, key string) (hakine.KVRecord, error) {
 	return m.getFn(ctx, m.endpoint, key)
 }
 
-func (m *mockKineKVClient) Txn(_ context.Context) clientv3.Txn { return nil }
-func (m *mockKineKVClient) Close() error                       { return nil }
+func (m *mockKineKVClient) Create(context.Context, string, []byte) (bool, hakine.KVRecord, error) {
+	return false, hakine.KVRecord{}, nil
+}
+
+func (m *mockKineKVClient) CompareAndSwap(context.Context, string, int64, []byte) (bool, hakine.KVRecord, error) {
+	return false, hakine.KVRecord{}, nil
+}
+
+func (m *mockKineKVClient) Close() error { return nil }
 
 func TestProvider_KineEndpointRotationAndTransientRPCErrorHoldsUnexpiredLease(t *testing.T) {
 	ctx := context.Background()
@@ -975,21 +980,20 @@ func TestProvider_KineEndpointRotationAndTransientRPCErrorHoldsUnexpiredLease(t 
 		Dial: func(endpoints []string, _ time.Duration) (hakine.KVClient, error) {
 			return &mockKineKVClient{
 				endpoint: endpoints[0],
-				getFn: func(_ context.Context, ep, key string) (*clientv3.GetResponse, error) {
+				getFn: func(_ context.Context, ep, key string) (hakine.KVRecord, error) {
 					if allFail.Load() {
-						return nil, context.DeadlineExceeded
+						return hakine.KVRecord{}, context.DeadlineExceeded
 					}
 					if ep == "stalled-kine:2379" {
 						ep0Calls.Add(1)
-						return nil, errors.New("rpc timeout on stalled local kine")
+						return hakine.KVRecord{}, errors.New("rpc timeout on stalled local kine")
 					}
 					ep1Calls.Add(1)
-					return &clientv3.GetResponse{
-						Kvs: []*mvccpb.KeyValue{{
-							Key:         []byte(key),
-							Value:       payload,
-							ModRevision: 7,
-						}},
+					return hakine.KVRecord{
+						Key:         key,
+						Value:       payload,
+						ModRevision: 7,
+						Exists:      true,
 					}, nil
 				},
 			}, nil

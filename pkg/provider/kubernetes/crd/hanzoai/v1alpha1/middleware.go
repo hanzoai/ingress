@@ -1,11 +1,36 @@
 package v1alpha1
 
 import (
+	"errors"
+
 	"hanzo.ai/ingress/pkg/config/dynamic"
-	apiextensionv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
+
+// JSON represents any valid JSON value for CRD plugin configuration without
+// pulling k8s.io/apiextensions-apiserver (and gogo/protobuf).
+// +k8s:deepcopy-gen=true
+type JSON struct {
+	Raw []byte `json:"-"`
+}
+
+// MarshalJSON returns the raw JSON bytes (or "null" if empty).
+func (j JSON) MarshalJSON() ([]byte, error) {
+	if len(j.Raw) == 0 {
+		return []byte("null"), nil
+	}
+	return j.Raw, nil
+}
+
+// UnmarshalJSON stores a copy of the raw JSON bytes.
+func (j *JSON) UnmarshalJSON(data []byte) error {
+	if j == nil {
+		return errors.New("v1alpha1.JSON: UnmarshalJSON on nil pointer")
+	}
+	j.Raw = append(j.Raw[:0], data...)
+	return nil
+}
 
 // +genclient
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -52,7 +77,6 @@ type MiddlewareSpec struct {
 	PassTLSClientCert *dynamic.PassTLSClientCert `json:"passTLSClientCert,omitempty"`
 	Retry             *Retry                     `json:"retry,omitempty"`
 	ContentType       *dynamic.ContentType       `json:"contentType,omitempty"`
-	GrpcWeb           *dynamic.GrpcWeb           `json:"grpcWeb,omitempty"`
 	StaticFiles       *dynamic.StaticFiles       `json:"staticFiles,omitempty"`
 	GeoBlock          *dynamic.GeoBlock          `json:"geoBlock,omitempty"`
 	GoVanity          *dynamic.GoVanity          `json:"goVanity,omitempty"`
@@ -60,7 +84,7 @@ type MiddlewareSpec struct {
 	WAF               *dynamic.WAF               `json:"waf,omitempty"`
 	// Plugin defines the middleware plugin configuration.
 	// More info: https://hanzo.ai/docs/ingress/v3.6/reference/routing-configuration/http/middlewares/overview/#community-middlewares
-	Plugin map[string]apiextensionv1.JSON `json:"plugin,omitempty"`
+	Plugin map[string]JSON `json:"plugin,omitempty"`
 }
 
 // +k8s:deepcopy-gen=true
