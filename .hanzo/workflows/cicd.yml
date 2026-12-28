@@ -24,8 +24,7 @@ jobs:
       contents: write
       packages: write
       id-token: write
-    with:
-      # dgx (arm64) is the runner git.hanzo.ai has; amd64 is cross-built
-      # there through binfmt.
-      runner: '["linux-arm64"]'
+    # Uses hanzoai/ci's default linux-amd64 runner pool (evo/van on hanzo-vm 2.2.22);
+    # Dockerfile uses --platform=$BUILDPLATFORM and pure-Go CGO_ENABLED=0 cross-builds
+    # for both linux/amd64 and linux/arm64.
     secrets: inherit
