@@ -66,10 +66,16 @@ func (p *Proxy) ServeTCP(conn WriteCloser) {
 
 	err = <-errChan
 	if err != nil {
-		// Treat connection reset error during a read operation with a lower log level.
-		// This allows to not report an RST packet sent by the peer as an error,
-		// as it is an abrupt but possible end for the TCP session
-		if isReadConnResetError(err) {
+		// Treat locally closed connections (e.g. EpochConnectionTracker draining a
+		// superseded writer epoch) as an immediate teardown: sever the backend
+		// socket right away instead of waiting TerminationDelay.
+		if errors.Is(err, net.ErrClosed) {
+			_ = connBackend.Close()
+			log.Debug().Err(err).Msg("TCP connection closed locally")
+		} else if isReadConnResetError(err) {
+			// Treat connection reset error during a read operation with a lower log level.
+			// This allows to not report an RST packet sent by the peer as an error,
+			// as it is an abrupt but possible end for the TCP session
 			log.Debug().Err(err).Msg("Error while handling TCP connection")
 		} else {
 			log.Error().Err(err).Msg("Error while handling TCP connection")
