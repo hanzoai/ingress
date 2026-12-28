@@ -345,6 +345,11 @@ type verifiedCertEntry struct {
 	cert  *haquasar.LeaseCertificate
 }
 
+type pinnedRouteMeta struct {
+	entryPoint string
+	leaseKey   string
+}
+
 // Provider integrates hanzo.ai/ha/ingress.DynamicProvider into Hanzo
 // Ingress as a native dynamic configuration provider with Quasar-backed writer
 // pinning, per-domain ML-DSA-65 verification, monotonic epoch fencing, and
@@ -370,6 +375,7 @@ type Provider struct {
 	authorities     map[haquasar.Domain]*haquasar.Authority
 	routeDomain     map[string]haquasar.Domain
 	routePort       map[string]int
+	pinnedRoutes    map[string]pinnedRouteMeta
 	routeBackendTLS map[string]*BackendTLSConfig
 	kineTLS         *tls.Config
 	store           lease.Store
@@ -377,10 +383,11 @@ type Provider struct {
 	now             func() time.Time
 	bootstrapped    bool
 
-	mu       sync.RWMutex
-	states   map[string]routeState
-	expiries map[string]*atomic.Int64
-	verified map[string]verifiedCertEntry
+	mu           sync.RWMutex
+	states       map[string]routeState
+	expiries     map[string]*atomic.Int64
+	expiryTimers map[string]*time.Timer
+	verified     map[string]verifiedCertEntry
 	// pools holds the backends each healthy-pool route last admitted, so a
 	// member that leaves can have its live connections cut.
 	pools map[string]map[string]struct{}
@@ -397,11 +404,13 @@ func New(dp *haingress.DynamicProvider, authority *haquasar.Authority) *Provider
 		authorities:     make(map[haquasar.Domain]*haquasar.Authority),
 		routeDomain:     make(map[string]haquasar.Domain),
 		routePort:       make(map[string]int),
+		pinnedRoutes:    make(map[string]pinnedRouteMeta),
 		routeBackendTLS: make(map[string]*BackendTLSConfig),
 		fence:           ha.NewEpochFence(),
 		now:             time.Now,
 		states:          make(map[string]routeState),
 		expiries:        make(map[string]*atomic.Int64),
+		expiryTimers:    make(map[string]*time.Timer),
 		verified:        make(map[string]verifiedCertEntry),
 	}
 	if dp == nil {
@@ -738,6 +747,12 @@ func (p *Provider) Init() error {
 	if p.expiries == nil {
 		p.expiries = make(map[string]*atomic.Int64)
 	}
+	if p.expiryTimers == nil {
+		p.expiryTimers = make(map[string]*time.Timer)
+	}
+	if p.pinnedRoutes == nil {
+		p.pinnedRoutes = make(map[string]pinnedRouteMeta)
+	}
 	if p.verified == nil {
 		p.verified = make(map[string]verifiedCertEntry)
 	}
@@ -864,9 +879,32 @@ func (p *Provider) Init() error {
 		}
 	}
 
-	// Bootstrap declarative Listeners (if configured).
-	if len(p.Listeners) > 0 {
-		for _, lc := range p.Listeners {
+	// Bootstrap declarative Listeners (if configured). When AutoEntryPoints is
+	// enabled with a lease store but no explicit Listeners, auto-register the
+	// canonical pinned-writer listeners so those sockets are never left unrouted.
+	listeners := p.Listeners
+	if len(listeners) == 0 && p.AutoEntryPoints && p.store != nil {
+		for _, d := range DefaultHAListeners() {
+			if d.Mode != haingress.ModePinnedWriter {
+				continue
+			}
+			listeners = append(listeners, ListenerConfig{
+				Name:          d.Name,
+				EntryPoint:    d.EntryPoint,
+				Address:       d.Address,
+				Protocol:      string(d.Protocol),
+				Mode:          string(d.Mode),
+				LeaseKey:      d.LeaseKey,
+				TargetPort:    d.TargetPort,
+				Domain:        string(d.Domain),
+				Probe:         d.Probe,
+				BackendPQ:     d.BackendPQ,
+				BackendPurePQ: d.BackendPurePQ,
+			})
+		}
+	}
+	if len(listeners) > 0 {
+		for _, lc := range listeners {
 			name := strings.TrimSpace(lc.Name)
 			if name == "" {
 				return errors.New("quasarha: listener name is required")
@@ -968,6 +1006,12 @@ func (p *Provider) Init() error {
 				}); err != nil {
 					return err
 				}
+				if proto == haingress.ProtocolTCP {
+					p.pinnedRoutes[name] = pinnedRouteMeta{
+						entryPoint: ep,
+						leaseKey:   leaseKey,
+					}
+				}
 
 			case haingress.ModeHealthyPool:
 				members := make([]ha.Member, 0, len(lc.Members))
@@ -1039,6 +1083,23 @@ func (p *Provider) Provide(configurationChan chan<- dynamic.Message, pool *safe.
 	}
 
 	pool.GoCtx(func(ctx context.Context) {
+		defer p.stopAllExpiryTimers()
+		defer p.closeStore()
+
+		// Emit an immediate fail-closed TCP config for pinned writers before the
+		// first Kine/probe reconcile completes so incoming Postgres/KV clients
+		// never fall through to TLS/STARTTLS sniffing on an unrouted entrypoint.
+		if initCfg := p.initialFailClosedConfig(); initCfg != nil {
+			select {
+			case configurationChan <- dynamic.Message{
+				ProviderName:  ProviderName,
+				Configuration: initCfg,
+			}:
+			case <-ctx.Done():
+				return
+			}
+		}
+
 		ch := p.dynamic.Watch(ctx, interval)
 		var lastCfg *dynamic.Configuration
 		for {
@@ -1408,6 +1469,7 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 			Msg("Drained stale-epoch TCP connections after writer handoff")
 	}
 
+	expUTC := route.ExpiresAt.UTC()
 	p.mu.Lock()
 	if p.expiries == nil {
 		p.expiries = make(map[string]*atomic.Int64)
@@ -1418,7 +1480,7 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 		p.expiries[route.Name] = expAtom
 	}
 	if !route.ExpiresAt.IsZero() {
-		expAtom.Store(route.ExpiresAt.UTC().UnixNano())
+		expAtom.Store(expUTC.UnixNano())
 	} else {
 		expAtom.Store(0)
 	}
@@ -1426,13 +1488,105 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 		epoch:     route.WriterEpoch,
 		lease:     leaseVal,
 		cert:      route.QuasarCert,
-		expiresAt: route.ExpiresAt.UTC(),
+		expiresAt: expUTC,
 		domain:    dom,
 		fenced:    false,
 	}
+	p.resetExpiryTimerLocked(route.Name, expUTC, nowFn)
 	p.mu.Unlock()
 
 	return []haingress.Backend{writer}
+}
+
+func (p *Provider) resetExpiryTimerLocked(routeName string, expiresAt time.Time, nowFn func() time.Time) {
+	if p.expiryTimers == nil {
+		p.expiryTimers = make(map[string]*time.Timer)
+	}
+	if old, ok := p.expiryTimers[routeName]; ok {
+		old.Stop()
+		delete(p.expiryTimers, routeName)
+	}
+	if expiresAt.IsZero() {
+		return
+	}
+	d := expiresAt.Sub(nowFn().UTC())
+	if d <= 0 {
+		return
+	}
+	p.expiryTimers[routeName] = time.AfterFunc(d, func() {
+		p.mu.RLock()
+		st, ok := p.states[routeName]
+		nf := p.now
+		p.mu.RUnlock()
+		if !ok || st.fenced || st.expiresAt.IsZero() || !st.expiresAt.Equal(expiresAt) {
+			return
+		}
+		if nf == nil {
+			nf = time.Now
+		}
+		if !nf().UTC().Before(st.expiresAt) {
+			p.failClosedRoute(routeName, fmt.Sprintf("writer lease expired at %s", st.expiresAt.UTC().Format(time.RFC3339)))
+		}
+	})
+}
+
+func (p *Provider) stopAllExpiryTimers() {
+	p.mu.Lock()
+	for k, t := range p.expiryTimers {
+		t.Stop()
+		delete(p.expiryTimers, k)
+	}
+	p.mu.Unlock()
+}
+
+func (p *Provider) closeStore() {
+	p.mu.RLock()
+	st := p.store
+	p.mu.RUnlock()
+	if closer, ok := st.(interface{ Close() }); ok {
+		closer.Close()
+	}
+}
+
+func (p *Provider) initialFailClosedConfig() *dynamic.Configuration {
+	p.mu.RLock()
+	if len(p.pinnedRoutes) == 0 {
+		p.mu.RUnlock()
+		return nil
+	}
+	routes := make(map[string]pinnedRouteMeta, len(p.pinnedRoutes))
+	for k, v := range p.pinnedRoutes {
+		routes[k] = v
+	}
+	p.mu.RUnlock()
+
+	cfg := &dynamic.Configuration{
+		TCP: &dynamic.TCPConfiguration{
+			Routers:     make(map[string]*dynamic.TCPRouter, len(routes)),
+			Services:    make(map[string]*dynamic.TCPService, len(routes)),
+			Middlewares: make(map[string]*dynamic.TCPMiddleware, len(routes)),
+		},
+	}
+	for name, meta := range routes {
+		mwName := name + "-fence"
+		cfg.TCP.Middlewares[mwName] = &dynamic.TCPMiddleware{
+			EpochFence: &dynamic.TCPEpochFence{
+				Route:        name,
+				LeaseKey:     meta.leaseKey,
+				FencedClosed: true,
+			},
+		}
+		cfg.TCP.Routers[name] = &dynamic.TCPRouter{
+			EntryPoints: []string{meta.entryPoint},
+			Rule:        "HostSNI(`*`)",
+			Service:     name,
+			Middlewares: []string{mwName},
+		}
+		cfg.TCP.Services[name] = &dynamic.TCPService{
+			LoadBalancer: &dynamic.TCPServersLoadBalancer{},
+		}
+	}
+	return cfg
 }
 
 func (p *Provider) failClosedRoute(routeName, reason string) {
@@ -1445,6 +1599,10 @@ func (p *Provider) failClosedRoute(routeName, reason string) {
 			Msg("Fenced writer route closed and drained active TCP connections")
 	}
 	p.mu.Lock()
+	if t, ok := p.expiryTimers[routeName]; ok {
+		t.Stop()
+		delete(p.expiryTimers, routeName)
+	}
 	st := p.states[routeName]
 	st.fenced = true
 	p.states[routeName] = st
@@ -1531,6 +1689,21 @@ func (p *Provider) RegisterAllListeners(writers map[string]haingress.PinnedWrite
 		}
 		if err := p.dynamic.RegisterPinnedWriter(spec); err != nil {
 			return err
+		}
+		if spec.Protocol == haingress.ProtocolTCP || spec.Protocol == "" {
+			ep := spec.EntryPoint
+			if ep == "" {
+				ep = spec.Name
+			}
+			p.mu.Lock()
+			if p.pinnedRoutes == nil {
+				p.pinnedRoutes = make(map[string]pinnedRouteMeta)
+			}
+			p.pinnedRoutes[spec.Name] = pinnedRouteMeta{
+				entryPoint: ep,
+				leaseKey:   spec.LeaseKey,
+			}
+			p.mu.Unlock()
 		}
 	}
 	for _, spec := range pools {

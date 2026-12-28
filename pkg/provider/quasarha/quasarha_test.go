@@ -1089,3 +1089,152 @@ func TestProbeDatastore_And_ProbeS3Master(t *testing.T) {
 	assert.False(t, ProbeS3Master(s3StandbySrv.Listener.Addr().String()))
 	assert.NotNil(t, probeFuncForName("s3-master"))
 }
+
+func TestProvider_RenewalNoConfigChurnAndLiveExpiryDrain(t *testing.T) {
+	ctx := context.Background()
+	auth, _ := newTestAuthority(t, haquasar.DomainDataSQL)
+	prv := New(nil, auth)
+
+	// Start an idle TCP backend to verify active-connection expiry draining.
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer backendLn.Close()
+	go func() {
+		for {
+			c, err := backendLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 64)
+				for {
+					n, rerr := conn.Read(buf)
+					if n > 0 {
+						_, _ = conn.Write(buf[:n])
+					}
+					if rerr != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	l1 := ha.Lease{Key: CanonicalPGWriterLeaseKey, Owner: ha.Member{ID: "pg-1", Addr: backendLn.Addr().String()}, Round: 1}
+	c1, err := auth.CertifyLease(ctx, l1)
+	require.NoError(t, err)
+
+	exp1 := time.Now().UTC().Add(150 * time.Millisecond)
+	cfg1 := prv.BuildDynamicConfiguration(haingress.Snapshot{
+		Revision: 1,
+		Routes: map[string]haingress.Route{
+			"pg-rw": {
+				Name:        "pg-rw",
+				Protocol:    haingress.ProtocolTCP,
+				Mode:        haingress.ModePinnedWriter,
+				EntryPoint:  "pg-rw",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
+				WriterEpoch: 1,
+				ExpiresAt:   exp1,
+				Backends:    []haingress.Backend{{NodeID: "pg-1", Address: backendLn.Addr().String(), Healthy: true, Weight: 1}},
+				QuasarCert:  c1,
+			},
+		},
+	})
+
+	// Same-epoch renewal extending ExpiresAt must NOT change dynamic.Configuration
+	// (avoids full Ingress router rebuilds every lease renewal).
+	exp2 := time.Now().UTC().Add(250 * time.Millisecond)
+	cfg2 := prv.BuildDynamicConfiguration(haingress.Snapshot{
+		Revision: 2,
+		Routes: map[string]haingress.Route{
+			"pg-rw": {
+				Name:        "pg-rw",
+				Protocol:    haingress.ProtocolTCP,
+				Mode:        haingress.ModePinnedWriter,
+				EntryPoint:  "pg-rw",
+				LeaseKey:    CanonicalPGWriterLeaseKey,
+				WriterEpoch: 1,
+				ExpiresAt:   exp2,
+				Backends:    []haingress.Backend{{NodeID: "pg-1", Address: backendLn.Addr().String(), Healthy: true, Weight: 1}},
+				QuasarCert:  c1,
+			},
+		},
+	})
+	assert.True(t, reflect.DeepEqual(cfg1, cfg2), "same-epoch lease renewal should not churn dynamic.Configuration")
+
+	// Wrap a real TCP proxy and establish a live connection.
+	dm := tcp.NewDialerManager(nil)
+	dm.Update(map[string]*dynamic.TCPServersTransport{"default@internal": {}})
+	dialer, err := dm.Build(&dynamic.TCPServersLoadBalancer{}, false)
+	require.NoError(t, err)
+	rawProxy, err := tcp.NewProxy(backendLn.Addr().String(), dialer)
+	require.NoError(t, err)
+	fenced, err := prv.WrapTCPHandler("pg-rw", rawProxy)
+	require.NoError(t, err)
+
+	frontLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer frontLn.Close()
+	go func() {
+		for {
+			c, err := frontLn.Accept()
+			if err != nil {
+				return
+			}
+			go fenced.ServeTCP(c.(*net.TCPConn))
+		}
+	}()
+
+	cli, err := net.Dial("tcp", frontLn.Addr().String())
+	require.NoError(t, err)
+	defer cli.Close()
+	_, err = cli.Write([]byte("ping"))
+	require.NoError(t, err)
+	buf := make([]byte, 4)
+	_, err = io.ReadFull(cli, buf)
+	require.NoError(t, err)
+	assert.Equal(t, "ping", string(buf))
+
+	// Without any further Watch() poll, the hard expiry timer must drain the
+	// active connection once exp2 passes.
+	_ = cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = cli.Read(buf)
+	require.Error(t, err, "active TCP connection must be drained automatically when lease expires")
+	assert.True(t, prv.Tracker().IsFenced("pg-rw"))
+}
+
+func TestProvider_AutoEntryPointsBootstrapsPinnedWritersAndEmitsInitialFailClosed(t *testing.T) {
+	store := lease.NewMemoryStore("kine-empty")
+	prv := &Provider{
+		PollInterval:    5 * 1e9,
+		AutoEntryPoints: true,
+	}
+	prv.SetStore(store)
+	require.NoError(t, prv.Init())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool := safe.NewPool(ctx)
+	defer pool.Stop()
+
+	ch := make(chan dynamic.Message, 4)
+	require.NoError(t, prv.Provide(ch, pool))
+
+	select {
+	case msg := <-ch:
+		assert.Equal(t, ProviderName, msg.ProviderName)
+		require.NotNil(t, msg.Configuration)
+		require.NotNil(t, msg.Configuration.TCP)
+		for _, name := range []string{"pg-rw", "pg-zap", "kv"} {
+			require.Contains(t, msg.Configuration.TCP.Routers, name)
+			mw := msg.Configuration.TCP.Middlewares[name+"-fence"]
+			require.NotNil(t, mw)
+			require.NotNil(t, mw.EpochFence)
+			assert.True(t, mw.EpochFence.FencedClosed, "startup route %s must be fenced closed until lease verified", name)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial fail-closed message")
+	}
+}
