@@ -11,6 +11,7 @@ require (
     hanzo.ai/ingress/dynamic/ext v0.0.0-00010101000000-000000000000
     hanzo.ai/status v1.0.0
     example.org/external v1.0.0
+    lux.network/lens v0.2.4
 )
 require zap-proto.io/go v1.0.0
 replace hanzo.ai/ingress/dynamic/ext => ./local
@@ -36,7 +37,8 @@ case "$GOPROXY:$2" in
         ;;
     https://proxy.golang.org:download)
         test "$GONOPROXY" = "$GONOSUMDB"
-        case "$GONOPROXY" in 'hanzo.ai/*,zap-proto.io/*,'*) ;; *) exit 1;; esac
+        test "$GOVCS" = "github.com/hanzoai:git,github.com/hanzozt:git,*:off"
+        test "$GONOPROXY" = "hanzo.ai/*,zap-proto.io/*,github.com/hanzoai/*,github.com/hanzozt/*,github.com/hanzo-inc/*,github.com/hanzo-ds/*"
         test "$#" = 3
         ;;
     off:verify) test "$GONOPROXY" = none ;;
