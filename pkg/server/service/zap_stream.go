@@ -58,11 +58,12 @@ type zapStreamTransport struct {
 	lanes        int
 	dialTimeout  time.Duration
 	readTimeout  time.Duration
+	probeTimeout time.Duration
 	writeTimeout time.Duration
 	maxBody      int64
 
 	mu      sync.Mutex
-	mux     zaptransport.Conn
+	mux     *zapMuxGeneration
 	legacy  *pqZapTransport
 	dialing chan struct{}
 }
@@ -77,6 +78,7 @@ func newZapStreamTransport(addr string, base *tls.Config, maxBody int64) *zapStr
 		lanes:        zaptransport.DefaultLanes(),
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
+		probeTimeout: 2 * time.Second,
 		writeTimeout: defaultZapWriteTimeout,
 		maxBody:      maxBody,
 	}
@@ -109,15 +111,24 @@ func (t *zapStreamTransport) purePQConfig(requireStreamALPN bool) *tls.Config {
 	return cfg
 }
 
+// Count admitted requests through response body completion under t.mu.
+// A stalled generation stops accepting work immediately, but live inference
+// streams must be allowed to drain before closing all of its lanes.
+type zapMuxGeneration struct {
+	zaptransport.Conn
+	users int
+}
+
 // acquire returns either an active striped zaptransport.Conn (ALPN "zap-stream/1")
 // or a legacy Pure-PQ zaphttp transport (empty ALPN). Concurrent cold-start
 // callers singleflight on t.dialing so at most t.lanes TLS handshakes execute.
 // No mutex is held across any network I/O.
-func (t *zapStreamTransport) acquire(ctx context.Context) (zaptransport.Conn, *pqZapTransport, error) {
+func (t *zapStreamTransport) acquire(ctx context.Context) (*zapMuxGeneration, *pqZapTransport, error) {
 	for {
 		t.mu.Lock()
 		if t.mux != nil && !t.mux.IsClosed() {
 			c := t.mux
+			c.users++
 			t.mu.Unlock()
 			return c, nil, nil
 		}
@@ -141,11 +152,13 @@ func (t *zapStreamTransport) acquire(ctx context.Context) (zaptransport.Conn, *p
 		t.mu.Unlock()
 
 		muxConn, leg, err := t.dialFirstAndStripe(ctx)
+		var active *zapMuxGeneration
 
 		t.mu.Lock()
 		if err == nil {
 			if muxConn != nil {
-				t.mux = muxConn
+				active = &zapMuxGeneration{Conn: muxConn, users: 1}
+				t.mux = active
 			} else if leg != nil {
 				t.legacy = leg
 			}
@@ -157,21 +170,38 @@ func (t *zapStreamTransport) acquire(ctx context.Context) (zaptransport.Conn, *p
 		if err != nil {
 			return nil, nil, err
 		}
-		return muxConn, leg, nil
+		return active, leg, nil
 	}
 }
 
-func (t *zapStreamTransport) evictMux(c zaptransport.Conn) {
+func (t *zapStreamTransport) evictMux(c *zapMuxGeneration) {
 	t.mu.Lock()
+	idle := t.mux == c && c.users == 0
 	if t.mux == c {
 		t.mux = nil
 	}
 	t.mu.Unlock()
+	if idle {
+		_ = c.Close()
+	}
+}
+
+func (t *zapStreamTransport) releaseMux(c *zapMuxGeneration) {
+	t.mu.Lock()
+	c.users--
+	drained := t.mux != c && c.users == 0
+	t.mu.Unlock()
+	if drained {
+		_ = c.Close()
+	}
 }
 
 func (t *zapStreamTransport) CloseIdle() {
 	t.mu.Lock()
 	c := t.mux
+	if c != nil && c.users != 0 {
+		c = nil
+	}
 	t.mux = nil
 	leg := t.legacy
 	t.legacy = nil
@@ -182,6 +212,29 @@ func (t *zapStreamTransport) CloseIdle() {
 	if leg != nil {
 		leg.CloseIdle()
 	}
+}
+
+// TLS serializes record writes. Arm the deadline only after stream ALPN
+// negotiation, leaving legacy socket deadlines and all readers untouched.
+// OpenStream and CloseSend both write synchronously, outside pump.next.
+type zapLaneSocket struct {
+	net.Conn
+	timeout time.Duration
+}
+
+func (s *zapLaneSocket) Write(p []byte) (int, error) {
+	if s.timeout <= 0 {
+		return s.Conn.Write(p)
+	}
+	if err := s.Conn.SetWriteDeadline(time.Now().Add(s.timeout)); err != nil {
+		_ = s.Conn.Close()
+		return 0, err
+	}
+	n, err := s.Conn.Write(p)
+	if err != nil {
+		_ = s.Conn.Close()
+	}
+	return n, err
 }
 
 func tuneZapTCP(nc net.Conn) {
@@ -200,7 +253,8 @@ func (t *zapStreamTransport) dialPurePQStreamLane(ctx context.Context, cfg *tls.
 		return nil, err
 	}
 	tuneZapTCP(raw)
-	tc := tls.Client(raw, cfg)
+	lane := &zapLaneSocket{Conn: raw}
+	tc := tls.Client(lane, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
 		_ = tc.Close()
 		return nil, err
@@ -214,6 +268,7 @@ func (t *zapStreamTransport) dialPurePQStreamLane(ctx context.Context, cfg *tls.
 		_ = tc.Close()
 		return nil, fmt.Errorf("zap-backend: negotiated ALPN %q, want %q", st.NegotiatedProtocol, ZapStreamALPN)
 	}
+	lane.timeout = min(t.writeTimeout, 2*time.Second)
 	return zaptransport.NewConn(tc, nil), nil
 }
 
@@ -232,7 +287,8 @@ func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context) (zaptranspo
 	}
 	tuneZapTCP(raw0)
 
-	tc0 := tls.Client(raw0, cfg)
+	firstLane := &zapLaneSocket{Conn: raw0}
+	tc0 := tls.Client(firstLane, cfg)
 	if err := tc0.HandshakeContext(dialCtx); err != nil {
 		_ = tc0.Close()
 		return nil, nil, fmt.Errorf("zap-backend: pure-pq handshake %s: %w", t.addr, err)
@@ -245,6 +301,7 @@ func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context) (zaptranspo
 
 	switch st.NegotiatedProtocol {
 	case ZapStreamALPN:
+		firstLane.timeout = min(t.writeTimeout, 2*time.Second)
 		lane0 := zaptransport.NewConn(tc0, nil)
 		n := t.lanes
 		if n <= 1 {
@@ -295,6 +352,21 @@ func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context) (zaptranspo
 	}
 }
 
+// Limit the first frame for cheap probes only. Inference and SSE keep their
+// existing first-token and inter-frame budgets.
+func zapShortProbe(req *http.Request) bool {
+	if (req.Method != http.MethodGet && req.Method != http.MethodHead) || (req.Body != nil && req.Body != http.NoBody) {
+		return false
+	}
+	switch req.URL.Path {
+	case "/readyz", "/livez", "/health", "/healthz", "/v1/health", "/v1/version",
+		"/.well-known/jwks.json", "/.well-known/openid-configuration", "/.well-known/oauth-authorization-server",
+		"/v1/iam/.well-known/jwks", "/v1/iam/.well-known/jwks.json", "/v1/iam/.well-known/openid-configuration":
+		return true
+	}
+	return false
+}
+
 // RoundTrip executes req over Pure-PQ mTLS 1.3 ZAP.
 //
 // Connection acquisition happens BEFORE draining req.Body so that dial or
@@ -306,14 +378,27 @@ func (t *zapStreamTransport) RoundTrip(req *http.Request) (*http.Response, error
 		return nil, context.Cause(ctx)
 	}
 
+	if t.probeTimeout > 0 && zapShortProbe(req) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.probeTimeout)
+		defer cancel()
+	}
 	muxConn, leg, err := t.acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if leg != nil {
-		return leg.DoStream(ctx, req, nil)
+		return leg.DoStream(req.Context(), req, nil)
 	}
-	return t.doMux(ctx, muxConn, req)
+	resp, err := t.doMux(ctx, muxConn, req)
+	if resp != nil {
+		if body, ok := resp.Body.(*zapMuxStreamBody); ok {
+			body.pump.release = func() { t.releaseMux(muxConn) }
+			return resp, err
+		}
+	}
+	t.releaseMux(muxConn)
+	return resp, err
 }
 
 // zapReqBufPool recycles request wire frame buffers across doMux calls.
@@ -328,7 +413,7 @@ var zapReqBufPool = sync.Pool{
 
 const maxPooledZapReqBuf = 256 << 10
 
-func (t *zapStreamTransport) doMux(ctx context.Context, conn zaptransport.Conn, req *http.Request) (*http.Response, error) {
+func (t *zapStreamTransport) doMux(ctx context.Context, conn *zapMuxGeneration, req *http.Request) (*http.Response, error) {
 	trace := httptrace.ContextClientTrace(ctx)
 
 	freq := fasthttp.AcquireRequest()
@@ -365,6 +450,10 @@ func (t *zapStreamTransport) doMux(ctx context.Context, conn zaptransport.Conn, 
 		return nil, err
 	}
 
+	if ctx.Err() != nil {
+		putReqBuf()
+		return nil, context.Cause(ctx)
+	}
 	stream, err := conn.OpenStream(zapStreamMethodHTTP, reqFrame)
 	putReqBuf()
 	if trace != nil {
@@ -376,17 +465,27 @@ func (t *zapStreamTransport) doMux(ctx context.Context, conn zaptransport.Conn, 
 		}
 	}
 	if err != nil {
-		if errors.Is(err, zaptransport.ErrClosed) || conn.IsClosed() {
-			t.evictMux(conn)
-		}
+		t.evictMux(conn)
 		return nil, fmt.Errorf("zap-backend: open stream: %w", err)
 	}
 
 	pump := newStreamPump(stream)
+	// CloseSend is a half-close. A lost peer can otherwise strand Recv on
+	// this cached connection even after the client has closed the body.
+	pump.onAbort = func() {
+		if stream.Context().Err() == nil {
+			guard := time.AfterFunc(t.readTimeout, func() {
+				if stream.Context().Err() == nil {
+					t.evictMux(conn)
+				}
+			})
+			context.AfterFunc(stream.Context(), func() { guard.Stop() })
+		}
+	}
 	first, err := pump.next(ctx, t.readTimeout)
 	if err != nil {
 		pump.cancel()
-		if errors.Is(err, zaptransport.ErrClosed) || conn.IsClosed() {
+		if !errors.Is(ctx.Err(), context.Canceled) {
 			t.evictMux(conn)
 		}
 		if ctx.Err() != nil {
@@ -413,7 +512,7 @@ func (t *zapStreamTransport) doMux(ctx context.Context, conn zaptransport.Conn, 
 		resp.ContentLength = -1
 		resp.Body = &zapMuxStreamBody{
 			pump:        pump,
-			ctx:         ctx,
+			ctx:         req.Context(),
 			readTimeout: t.readTimeout,
 		}
 		return resp, nil
@@ -470,6 +569,8 @@ type streamPump struct {
 	ch        chan streamRecvResult
 	abort     chan struct{}
 	abortOnce sync.Once
+	release   func()
+	onAbort   func()
 	timer     *time.Timer
 }
 
@@ -510,6 +611,12 @@ func (p *streamPump) cancel() {
 	p.abortOnce.Do(func() {
 		close(p.abort)
 		_ = p.stream.CloseSend()
+		if p.onAbort != nil {
+			p.onAbort()
+		}
+		if p.release != nil {
+			p.release()
+		}
 	})
 }
 
