@@ -15,6 +15,7 @@ import (
 	"net/http/httptrace"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -78,7 +79,7 @@ func newZapStreamTransport(addr string, base *tls.Config, maxBody int64) *zapStr
 		lanes:        zaptransport.DefaultLanes(),
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
-		probeTimeout: 2 * time.Second,
+		probeTimeout: defaultZapProbeTimeout,
 		writeTimeout: defaultZapWriteTimeout,
 		maxBody:      maxBody,
 	}
@@ -229,15 +230,33 @@ func (t *zapStreamTransport) CloseIdle() {
 // negotiation, leaving legacy socket deadlines and all readers untouched.
 // OpenStream and CloseSend both write synchronously, outside pump.next.
 type zapLaneSocket struct {
+	retiring atomic.Bool
 	net.Conn
 	timeout time.Duration
 }
 
+// Striped Close is synchronous and walks every lane. Keep TLS close_notify
+// for a responsive peer, but never spend a full data deadline per retired
+// lane. Only an idle, drained or incompletely constructed mux is closed.
+type zapMuxLane struct {
+	zaptransport.Conn
+	socket *zapLaneSocket
+}
+
+func (c *zapMuxLane) Close() error {
+	c.socket.retiring.Store(true)
+	return c.Conn.Close()
+}
+
 func (s *zapLaneSocket) Write(p []byte) (int, error) {
-	if s.timeout <= 0 {
+	timeout := s.timeout
+	if s.retiring.Load() {
+		timeout = 50 * time.Millisecond
+	}
+	if timeout <= 0 {
 		return s.Conn.Write(p)
 	}
-	if err := s.Conn.SetWriteDeadline(time.Now().Add(s.timeout)); err != nil {
+	if err := s.Conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
 		_ = s.Conn.Close()
 		return 0, err
 	}
@@ -280,7 +299,7 @@ func (t *zapStreamTransport) dialPurePQStreamLane(ctx context.Context, cfg *tls.
 		return nil, fmt.Errorf("zap-backend: negotiated ALPN %q, want %q", st.NegotiatedProtocol, ZapStreamALPN)
 	}
 	lane.timeout = min(t.writeTimeout, 2*time.Second)
-	return zaptransport.NewConn(tc, nil), nil
+	return &zapMuxLane{Conn: zaptransport.NewConn(tc, nil), socket: lane}, nil
 }
 
 func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context, until time.Time) (zaptransport.Conn, *pqZapTransport, error) {
@@ -318,7 +337,7 @@ func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context, until time.
 	switch st.NegotiatedProtocol {
 	case ZapStreamALPN:
 		firstLane.timeout = min(t.writeTimeout, 2*time.Second)
-		lane0 := zaptransport.NewConn(tc0, nil)
+		lane0 := &zapMuxLane{Conn: zaptransport.NewConn(tc0, nil), socket: firstLane}
 		n := t.lanes
 		if n <= 1 {
 			return lane0, nil, nil
@@ -369,7 +388,7 @@ func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context, until time.
 	}
 }
 
-// Limit the first frame for cheap probes only. Inference and SSE keep their
+// Limit the full exchange for cheap probes only. Inference and SSE keep their
 // existing first-token and inter-frame budgets.
 func zapShortProbe(req *http.Request) bool {
 	if (req.Method != http.MethodGet && req.Method != http.MethodHead) || (req.Body != nil && req.Body != http.NoBody) {
@@ -390,22 +409,56 @@ func zapShortProbe(req *http.Request) bool {
 // handshake failures never trigger httptrace WroteHeaders/WroteRequest and
 // leave POST bodies intact for retry middleware.
 func (t *zapStreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return zapProbeRoundTrip(req, t.probeTimeout, t.roundTrip)
+}
+
+const defaultZapProbeTimeout = 2 * time.Second
+
+// Ownership of the probe budget follows the response. A deferred cancel in
+// RoundTrip would abort a valid chunked response on return. Keep each concrete
+// body's stop/release hook so that EOF or Close retires the timer promptly.
+func zapProbeRoundTrip(req *http.Request, budget time.Duration, dispatch func(context.Context, *http.Request) (*http.Response, error)) (*http.Response, error) {
 	ctx := req.Context()
+	if budget <= 0 || !zapShortProbe(req) {
+		return dispatch(ctx, req)
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	resp, err := dispatch(ctx, req)
+	if err != nil || resp == nil {
+		cancel()
+		return resp, err
+	}
+	ownStop := func(stop func() bool) func() bool {
+		return func() bool {
+			stopped := stop()
+			cancel()
+			return stopped
+		}
+	}
+	switch body := resp.Body.(type) {
+	case *zapMuxStreamBody:
+		release := body.pump.release
+		body.pump.release = func() { defer cancel(); release() }
+	case *pqZapStreamBody:
+		body.stop = ownStop(body.stop)
+	case *pqNativeStreamBody:
+		body.stop = ownStop(body.stop)
+	default:
+		cancel()
+	}
+	return resp, nil
+}
+
+func (t *zapStreamTransport) roundTrip(ctx context.Context, req *http.Request) (*http.Response, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, context.Cause(ctx)
-	}
-
-	if t.probeTimeout > 0 && zapShortProbe(req) {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, t.probeTimeout)
-		defer cancel()
 	}
 	muxConn, leg, err := t.acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if leg != nil {
-		return leg.DoStream(req.Context(), req, nil)
+		return leg.DoStream(ctx, req, nil)
 	}
 	freq := fasthttp.AcquireRequest()
 	if err := httpToFastRequest(req, freq, t.maxBody); err != nil {
@@ -430,13 +483,18 @@ func (t *zapStreamTransport) RoundTrip(req *http.Request) (*http.Response, error
 		}
 		if leg != nil {
 			defer fasthttp.ReleaseRequest(freq)
-			return leg.DoStream(req.Context(), req, freq)
+			return leg.DoStream(ctx, req, freq)
 		}
 	}
 	resp, err := t.doMux(ctx, muxConn, req, freq)
 	if resp != nil {
 		if body, ok := resp.Body.(*zapMuxStreamBody); ok {
-			body.pump.release = func() { t.releaseMux(muxConn) }
+			body.pump.release = func() {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					t.evictMux(muxConn)
+				}
+				t.releaseMux(muxConn)
+			}
 			return resp, err
 		}
 	}
@@ -547,7 +605,7 @@ func (t *zapStreamTransport) doMux(ctx context.Context, conn *zapMuxGeneration, 
 		resp.ContentLength = -1
 		resp.Body = &zapMuxStreamBody{
 			pump:        pump,
-			ctx:         req.Context(),
+			ctx:         ctx,
 			readTimeout: t.readTimeout,
 		}
 		return resp, nil

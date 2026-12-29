@@ -136,12 +136,18 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 	t.mu.Lock()
 	if n := len(t.idle); n > 0 {
 		pc := t.idle[n-1]
+		t.idle[n-1] = nil
 		t.idle = t.idle[:n-1]
 		t.mu.Unlock()
 		return pc, nil
 	}
 	t.mu.Unlock()
 
+	if t.dialTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.dialTimeout)
+		defer cancel()
+	}
 	if t.wrapPQ != nil {
 		raw, err := ingressfabric.DialTCP(ctx, t.dialTimeout, t.addr)
 		if err != nil {
@@ -217,7 +223,10 @@ func (t *pqNativeZapTransport) releaseConn(pc *nativePQPooledConn) {
 // ZAP and returns either a unary *http.Response or an incremental streaming
 // *http.Response (never buffering stream chunks until EOF).
 func (t *pqNativeZapTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	ctx := req.Context()
+	return zapProbeRoundTrip(req, defaultZapProbeTimeout, t.roundTrip)
+}
+
+func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request) (*http.Response, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, context.Cause(ctx)
 	}
@@ -252,10 +261,11 @@ func (t *pqNativeZapTransport) RoundTrip(req *http.Request) (*http.Response, err
 		t.releaseConn(pc)
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = pc.c.Close() })
+	stop := context.AfterFunc(ctx, func() { abortZapConn(pc.c) })
 	fail := func(err error) (*http.Response, error) {
 		stop()
-		t.closeConn(pc)
+		abortZapConn(pc.c)
+		t.liveConns.Add(-1)
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
