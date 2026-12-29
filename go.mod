@@ -84,7 +84,7 @@ require (
 	hanzo.ai/authz v1.10.60-0.20261227084507-15fee48fc33c
 	hanzo.ai/backoff v0.1.0
 	hanzo.ai/fabric v0.1.1
-	hanzo.ai/ha v1.3.2-0.20261227084348-d58af0d03da3
+	hanzo.ai/ha v1.3.2-0.20261229024602-99c24263bc89
 	hanzo.ai/ingress/dynamic/ext v0.0.0-00010101000000-000000000000
 	hanzo.ai/ttl v0.1.0
 	k8s.io/api v0.35.0
