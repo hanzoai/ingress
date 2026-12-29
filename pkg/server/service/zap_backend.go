@@ -648,7 +648,7 @@ func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error)
 		if !zapExpired(pc.reuseUntil) {
 			return pc, nil
 		}
-		_ = pc.c.Close()
+		abortZapConn(pc.c)
 	}
 
 	cfg := zaptransport.PurePQTLSConfig(t.tlsConfig)
@@ -664,6 +664,11 @@ func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error)
 	if !until.IsZero() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, until)
+		defer cancel()
+	}
+	if t.dialTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.dialTimeout)
 		defer cancel()
 	}
 	raw, err := ingressfabric.DialTCP(ctx, t.dialTimeout, t.addr)
@@ -711,6 +716,16 @@ func (t *pqZapTransport) releaseConn(pc *pqPooledConn) {
 	t.mu.Unlock()
 }
 
+// An interrupted exchange owns this connection exclusively. A TLS Close
+// sends close_notify with its own five-second deadline, even after the
+// request deadline. Discard the failed socket directly and never pool it.
+func abortZapConn(c net.Conn) {
+	if tc, ok := c.(*tls.Conn); ok {
+		c = tc.NetConn()
+	}
+	_ = c.Close()
+}
+
 // DoStream sends freq over strict PQ / Pure-PQ TLS 1.3. For unary responses it
 // returns a buffered *http.Response and immediately recycles the connection.
 // For streaming responses (zaphttp.FrameResponseHead), it returns IMMEDIATELY
@@ -739,7 +754,7 @@ func (t *pqZapTransport) DoStream(ctx context.Context, req *http.Request, freq *
 	// The body may have taken longer than the entire drain window.
 	// No frame has been written, and freq owns the already-read body.
 	if zapExpired(pc.reuseUntil) {
-		_ = pc.c.Close()
+		abortZapConn(pc.c)
 		pc, err = t.acquireConn(ctx)
 		if err != nil {
 			if trace != nil && trace.WroteRequest != nil {
@@ -749,10 +764,10 @@ func (t *pqZapTransport) DoStream(ctx context.Context, req *http.Request, freq *
 		}
 	}
 	conn, br := pc.c, pc.br
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stop := context.AfterFunc(ctx, func() { abortZapConn(conn) })
 	fail := func(err error) (*http.Response, error) {
 		stop()
-		_ = conn.Close()
+		abortZapConn(conn)
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
@@ -829,7 +844,7 @@ func (t *pqZapTransport) DoStream(ctx context.Context, req *http.Request, freq *
 	}
 	resp := fastToHTTPResponse(fresp, req)
 	if !stop() {
-		_ = conn.Close()
+		abortZapConn(conn)
 		return nil, context.Cause(ctx)
 	}
 	_ = conn.SetDeadline(time.Time{})
@@ -927,7 +942,7 @@ func (b *pqZapStreamBody) finishCleanLocked() {
 	b.eof = true
 	if b.pc != nil {
 		if b.stop != nil && !b.stop() {
-			_ = b.pc.c.Close()
+			abortZapConn(b.pc.c)
 		} else {
 			_ = b.pc.c.SetDeadline(time.Time{})
 			b.t.releaseConn(b.pc)
@@ -943,7 +958,7 @@ func (b *pqZapStreamBody) abortLocked() {
 		b.stop()
 	}
 	if b.pc != nil {
-		_ = b.pc.c.Close()
+		abortZapConn(b.pc.c)
 		b.pc = nil
 	}
 }
