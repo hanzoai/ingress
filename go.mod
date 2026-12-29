@@ -27,6 +27,7 @@ require (
 	github.com/hanzoai/yaegi v0.16.2
 	github.com/hanzokv/go/v9 v9.22.1
 	github.com/hanzos3/go v1.0.2
+	github.com/hanzozt/channel/v4 v4.3.12
 	github.com/hashicorp/go-multierror v1.1.1
 	github.com/hashicorp/go-retryablehttp v0.7.8
 	github.com/http-wasm/http-wasm-host-go v0.7.0
@@ -234,7 +235,6 @@ require (
 	github.com/gtank/ristretto255 v0.2.0 // indirect
 	github.com/hanzos3/crc64nvme v1.1.2 // indirect
 	github.com/hanzos3/md5-simd v1.1.3 // indirect
-	github.com/hanzozt/channel/v4 v4.3.12 // indirect
 	github.com/hanzozt/edge-api v0.27.7 // indirect
 	github.com/hanzozt/foundation/v2 v2.0.92 // indirect
 	github.com/hanzozt/identity v1.0.130 // indirect
