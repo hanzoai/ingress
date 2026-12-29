@@ -234,12 +234,12 @@ require (
 	github.com/gtank/ristretto255 v0.2.0 // indirect
 	github.com/hanzos3/crc64nvme v1.1.2 // indirect
 	github.com/hanzos3/md5-simd v1.1.3 // indirect
-	github.com/hanzozt/channel/v4 v4.3.10 // indirect
+	github.com/hanzozt/channel/v4 v4.3.12 // indirect
 	github.com/hanzozt/edge-api v0.27.7 // indirect
 	github.com/hanzozt/foundation/v2 v2.0.92 // indirect
-	github.com/hanzozt/identity v1.0.129 // indirect
+	github.com/hanzozt/identity v1.0.130 // indirect
 	github.com/hanzozt/metrics v1.4.6 // indirect
-	github.com/hanzozt/sdk-golang v1.6.1 // indirect
+	github.com/hanzozt/sdk-golang v1.6.6 // indirect
 	github.com/hanzozt/secretstream v0.1.51 // indirect
 	github.com/hanzozt/transport/v2 v2.0.216 // indirect
 	github.com/hashicorp/errwrap v1.1.0 // indirect
