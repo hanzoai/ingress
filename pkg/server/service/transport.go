@@ -188,43 +188,11 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 			}
 		}
 
-		var minVersion uint16
-		if cfg.MinVersion != "" {
-			if value, exists := ingresstls.MinVersion[cfg.MinVersion]; exists {
-				minVersion = value
-			} else {
-				log.Error().Msgf("Invalid TLS minimum version: %s", cfg.MinVersion)
-			}
+		if _, ok := ingresstls.MinVersion[cfg.MinVersion]; cfg.MinVersion != "" && !ok {
+			log.Error().Msgf("Invalid TLS minimum version: %s", cfg.MinVersion)
 		}
-
-		var maxVersion uint16
-		if cfg.MaxVersion != "" {
-			if value, exists := ingresstls.MaxVersion[cfg.MaxVersion]; exists {
-				maxVersion = value
-			} else {
-				log.Error().Msgf("Invalid TLS maximum version: %s", cfg.MaxVersion)
-			}
-		}
-
-		if cfg.MinVersion != "" && cfg.MaxVersion != "" {
-			if minVersion >= maxVersion {
-				log.Error().Msgf("CipherSuite MinVersion, %s, above or equal to the MaxVersion, %s. Falling back to default MaxVersion and MinVersion", cfg.MinVersion, cfg.MaxVersion)
-				minVersion = tls.VersionTLS12
-				maxVersion = 0
-			}
-		}
-
-		var curvePreferences []tls.CurveID
-		if minVersion == 0 && maxVersion == 0 {
-			minVersion = tls.VersionTLS13
-			maxVersion = tls.VersionTLS13
-			curvePreferences = []tls.CurveID{tls.MLKEM1024}
-		} else if minVersion == 0 && maxVersion >= tls.VersionTLS13 {
-			minVersion = tls.VersionTLS13
-			maxVersion = tls.VersionTLS13
-			curvePreferences = []tls.CurveID{tls.MLKEM1024}
-		} else if minVersion >= tls.VersionTLS13 {
-			curvePreferences = []tls.CurveID{tls.MLKEM1024}
+		if _, ok := ingresstls.MaxVersion[cfg.MaxVersion]; cfg.MaxVersion != "" && !ok {
+			log.Error().Msgf("Invalid TLS maximum version: %s", cfg.MaxVersion)
 		}
 
 		config = &tls.Config{
@@ -233,9 +201,6 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 			RootCAs:            createRootCACertPool(cfg.RootCAs),
 			Certificates:       cfg.Certificates.GetCertificates(),
 			CipherSuites:       cipherSuites,
-			MinVersion:         minVersion,
-			MaxVersion:         maxVersion,
-			CurvePreferences:   curvePreferences,
 		}
 
 		if cfg.PeerCertURI != "" {
@@ -244,18 +209,14 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 			}
 		}
 	} else if config == nil {
-		// Strict post-quantum TLS 1.3 is the unconditional out-of-the-box default
-		// for default/unconfigured HTTP backend transports.
-		config = &tls.Config{
-			MinVersion:       tls.VersionTLS13,
-			MaxVersion:       tls.VersionTLS13,
-			CurvePreferences: []tls.CurveID{tls.MLKEM1024},
-		}
-	} else {
-		config.MinVersion = tls.VersionTLS13
-		config.MaxVersion = tls.VersionTLS13
-		config.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
+		config = &tls.Config{}
 	}
+
+	// Apply the backend policy after parsing, including when both bounds
+	// are invalid or explicitly set to the same supported version.
+	config.MinVersion = tls.VersionTLS13
+	config.MaxVersion = tls.VersionTLS13
+	config.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
 
 	return config, nil
 }

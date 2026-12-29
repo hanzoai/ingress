@@ -89,3 +89,41 @@ func TestTransportDefaultStrictPQOutOfBox(t *testing.T) {
 	}
 	require.Error(t, err)
 }
+
+func TestBackendTLSBoundsPreservePureKEM(t *testing.T) {
+	serverTLS, roots := backendTestTLS(t)
+	serverTLS.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("classical-only backend received a request")
+	}))
+	srv.TLS = serverTLS
+	srv.StartTLS()
+	defer srv.Close()
+
+	for _, tc := range []struct{ name, min, max string }{
+		{"equal", "VersionTLS13", "VersionTLS13"},
+		{"legacy", "VersionTLS11", "VersionTLS12"},
+		{"reversed", "VersionTLS13", "VersionTLS12"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm := NewTransportManager(nil)
+			tm.Update(map[string]*dynamic.ServersTransport{
+				"backend": {RootCAs: roots, MinVersion: tc.min, MaxVersion: tc.max},
+			})
+			cfg, err := tm.GetTLSConfig("backend")
+			require.NoError(t, err)
+			require.Equal(t, uint16(tls.VersionTLS13), cfg.MinVersion)
+			require.Equal(t, uint16(tls.VersionTLS13), cfg.MaxVersion)
+			require.Equal(t, []tls.CurveID{tls.MLKEM1024}, cfg.CurvePreferences)
+
+			rt, err := tm.GetRoundTripper("backend")
+			require.NoError(t, err)
+			client := http.Client{Transport: rt}
+			resp, err := client.Get(srv.URL)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			require.ErrorContains(t, err, "handshake failure")
+		})
+	}
+}
