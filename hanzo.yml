@@ -21,3 +21,4 @@ test:
       GOEXPERIMENT=jsonv2 go test . ./cmd/... ./pkg/api/... ./pkg/config/static/... ./pkg/kms/... ./pkg/provider/acme/... ./pkg/tls/... ./pkg/middlewares/staticfiles/... ./pkg/middlewares/govanity/... ./pkg/middlewares/gateway/...
       go test -race -count=1 ./pkg/ping ./pkg/fabric
       go test -race -count=1 -run 'Test(Zap|PQZap|PQNative|NativeZAP)' ./pkg/server/service
+      go test -race -count=1 -run 'Test(GitRelay|GitReadWait|Provider_AutoEntryPointsBootstrapsPinnedWriters|HTTPWriterLogsTransitions|HanzodLeaseStorePurePQZAP)' ./pkg/server ./pkg/provider/quasarha
