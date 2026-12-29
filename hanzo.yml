@@ -1,25 +1,28 @@
-# Canonical CI config for hanzoai/ingress — read by the hanzoai/ci reusable
-# (.hanzo/workflows/cicd.yml) and platform.hanzo.ai. ci.hanzo.ai builds this on the
-# git-runner pool (act_runner on git.hanzo.ai); hanzoai/ci pushes to `repo:` and
-# mirrors to oci.hanzo.ai/hanzoai/ingress.
-#
-# The Dockerfile is self-contained: stage 1 builds the webui bundle with pnpm
-# and overlays it onto webui/static before compiling ./cmd/ingress with
-# GOEXPERIMENT=jsonv2. Local `go build ./cmd/ingress` and `go test` also work
-# out of the box thanks to the placeholder in webui/static/.
-#
-# TAGS: `sha-<sha7>-amd64` on every main push, and the bare semver on a cut v* tag.
-# Pin the immutable digest in hanzoai/universe (infra/k8s/ingress/deployment.yaml).
+# Factory builds both platforms, then verifies the manifest in the Hanzo registry.
+# Deployments pin a reviewed digest in hanzo-inc/universe.
+version: 1.10.37
 images:
   - name: ingress
     context: .
     dockerfile: Dockerfile
-    repo: ghcr.io/hanzoai/ingress
+    repo: oci.hanzo.ai/hanzoai/ingress
     platforms: [linux/amd64, linux/arm64]
+    args:
+      VERSION: ${VERSION}
 
 test:
   - name: go
     run: |
+      set -eu
+      # The SDK commit lives on Factory under its original module name.
+      export GIT_TERMINAL_PROMPT=0
+      export GONOPROXY="github.com/hanzozt/sdk-golang,${GONOPROXY:-${GOPRIVATE:-}}"
+      export GONOSUMDB="github.com/hanzozt/sdk-golang,${GONOSUMDB:-${GOPRIVATE:-}}"
+      export "GIT_CONFIG_KEY_${GIT_CONFIG_COUNT:-0}=url.https://factory.hanzo.ai/hanzozt/sdk-golang.insteadOf"
+      export "GIT_CONFIG_VALUE_${GIT_CONFIG_COUNT:-0}=https://github.com/hanzozt/sdk-golang"
+      export GIT_CONFIG_COUNT=$((${GIT_CONFIG_COUNT:-0} + 1))
       go mod download
       GOEXPERIMENT=jsonv2 go vet . ./cmd/... ./pkg/api/... ./pkg/config/static/... ./pkg/kms/... ./pkg/provider/acme/... ./pkg/tls/... ./pkg/middlewares/staticfiles/... ./pkg/middlewares/govanity/... ./pkg/middlewares/gateway/...
       GOEXPERIMENT=jsonv2 go test . ./cmd/... ./pkg/api/... ./pkg/config/static/... ./pkg/kms/... ./pkg/provider/acme/... ./pkg/tls/... ./pkg/middlewares/staticfiles/... ./pkg/middlewares/govanity/... ./pkg/middlewares/gateway/...
+      go test -race -count=1 ./pkg/ping ./pkg/fabric
+      go test -race -count=1 -run 'Test(Zap|PQZap|PQNative|NativeZAP)' ./pkg/server/service

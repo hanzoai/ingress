@@ -239,7 +239,7 @@ require (
 	github.com/hanzozt/foundation/v2 v2.0.92 // indirect
 	github.com/hanzozt/identity v1.0.130 // indirect
 	github.com/hanzozt/metrics v1.4.6 // indirect
-	github.com/hanzozt/sdk-golang v1.6.6 // indirect
+	github.com/hanzozt/sdk-golang v1.6.7-0.20261229143855-eae31bc8f3a8 // indirect
 	github.com/hanzozt/secretstream v0.1.51 // indirect
 	github.com/hanzozt/transport/v2 v2.0.216 // indirect
 	github.com/hashicorp/errwrap v1.1.0 // indirect
