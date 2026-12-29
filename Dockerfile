@@ -22,20 +22,12 @@ ARG TARGETARCH
 ARG VERSION=v1.10.37
 
 WORKDIR /src
-# Public source on Factory includes revisions absent from the GitHub mirror.
-# The checked-in module sums pin the same bytes in CI and the image build.
-ENV GOPRIVATE=hanzo.ai/*,zap-proto.io/*,github.com/hanzoai/*,github.com/hanzozt/*,github.com/luxfi/* \
-    GIT_CONFIG_COUNT=2 \
-    GIT_CONFIG_KEY_0=url.https://factory.hanzo.ai/hanzoai/.insteadOf \
-    GIT_CONFIG_VALUE_0=https://github.com/hanzoai/ \
-    GIT_CONFIG_KEY_1=url.https://factory.hanzo.ai/hanzozt/.insteadOf \
-    GIT_CONFIG_VALUE_1=https://github.com/hanzozt/ \
-    GIT_TERMINAL_PROMPT=0
-# Copy go.mod, go.sum, and the local replace target first for layer caching.
+ENV GOENV=off GOWORK=off GOPROXY=off GONOPROXY=none GOAUTH=off
+COPY scripts/download-modules.sh scripts/
 COPY go.mod go.sum ./
 COPY pkg/config/dynamic/ext/ ./pkg/config/dynamic/ext/
 RUN --mount=type=cache,target=/go/pkg/mod \
-    go mod download
+    sh scripts/download-modules.sh
 
 # Copy full source.
 COPY . .

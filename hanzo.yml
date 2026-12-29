@@ -14,14 +14,9 @@ test:
   - name: go
     run: |
       set -eu
-      # The SDK commit lives on Factory under its original module name.
-      export GIT_TERMINAL_PROMPT=0
-      export GONOPROXY="github.com/hanzozt/sdk-golang,${GONOPROXY:-${GOPRIVATE:-}}"
-      export GONOSUMDB="github.com/hanzozt/sdk-golang,${GONOSUMDB:-${GOPRIVATE:-}}"
-      export "GIT_CONFIG_KEY_${GIT_CONFIG_COUNT:-0}=url.https://factory.hanzo.ai/hanzozt/sdk-golang.insteadOf"
-      export "GIT_CONFIG_VALUE_${GIT_CONFIG_COUNT:-0}=https://github.com/hanzozt/sdk-golang"
-      export GIT_CONFIG_COUNT=$((${GIT_CONFIG_COUNT:-0} + 1))
-      go mod download
+      sh scripts/test-download-modules.sh
+      sh scripts/download-modules.sh
+      export GOWORK=off GOPROXY=off GONOPROXY=none GOAUTH=off GOFLAGS=-mod=readonly
       GOEXPERIMENT=jsonv2 go vet . ./cmd/... ./pkg/api/... ./pkg/config/static/... ./pkg/kms/... ./pkg/provider/acme/... ./pkg/tls/... ./pkg/middlewares/staticfiles/... ./pkg/middlewares/govanity/... ./pkg/middlewares/gateway/...
       GOEXPERIMENT=jsonv2 go test . ./cmd/... ./pkg/api/... ./pkg/config/static/... ./pkg/kms/... ./pkg/provider/acme/... ./pkg/tls/... ./pkg/middlewares/staticfiles/... ./pkg/middlewares/govanity/... ./pkg/middlewares/gateway/...
       go test -race -count=1 ./pkg/ping ./pkg/fabric
