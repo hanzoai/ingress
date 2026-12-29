@@ -9,12 +9,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"math/big"
 	"net"
 	"testing"
 	"time"
 
 	"hanzo.ai/ha/lease"
+	"hanzo.ai/ingress/pkg/types"
 )
 
 func makeIngressPurePQPKI(t *testing.T) (srvTLS, cliTLS *tls.Config) {
@@ -181,5 +183,137 @@ func TestHanzodLeaseStorePurePQZAP(t *testing.T) {
 	absent, err := store.Get(context.Background(), "/hanzo/ha/missing")
 	if err != nil || absent.Exists {
 		t.Fatalf("expected absent record: absent=%+v err=%v", absent, err)
+	}
+}
+
+func TestClientTLSServerNamePreservedInHanzodLeaseStore(t *testing.T) {
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(-time.Minute)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "ingress-sni-ca"},
+		NotBefore:             now,
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeLeaf := func(cn string, serial int64, dns []string) (tls.Certificate, []byte, []byte) {
+		k, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			DNSNames:     dns,
+			NotBefore:    now,
+			NotAfter:     now.Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, k.Public(), caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyDER, err := x509.MarshalPKCS8PrivateKey(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+		return tls.Certificate{Certificate: [][]byte{der, caDER}, PrivateKey: k}, certPEM, keyPEM
+	}
+
+	// Server leaf ONLY carries DNS:hanzo-pq-zap.internal (no 127.0.0.1 IP SAN),
+	// mirroring bare-metal hanzod before .zt SANs are reloaded.
+	srvLeaf, _, _ := makeLeaf("hanzo-pq-zap.internal", 2, []string{"hanzo-pq-zap.internal"})
+	_, cliCertPEM, cliKeyPEM := makeLeaf("ingress", 3, []string{"ingress"})
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	roots := x509.NewCertPool()
+	roots.AddCert(caCert)
+	srvTLS := &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+		Certificates:     []tls.Certificate{srvLeaf},
+		ClientCAs:        roots,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", srvTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				hs, err := readLEFrame(conn)
+				if err != nil {
+					return
+				}
+				if _, ok := decodeZAPNodeIDHandshake(hs); !ok {
+					return
+				}
+				_ = writeLEFrame(conn, encodeZAPNodeIDHandshake("mock-hanzod"))
+				raw, err := readLEFrame(conn)
+				if err != nil {
+					return
+				}
+				corrID, flag, inner, ok := unwrapZAPCorrelated(raw)
+				if !ok || flag != zapReqFlagReq {
+					return
+				}
+				op, _, ok := decodeZAPRaw(inner)
+				if !ok || op != zapOpLeaseGet {
+					return
+				}
+				rpay := encodeTestIngressLeaseResp(true, false, zapLeaseErrOK, 0, nil, "")
+				_ = writeLEFrame(conn, wrapZAPCorrelated(corrID, zapReqFlagResp, encodeZAPRaw(zapOpLeaseGetResp, rpay)))
+			}(c)
+		}
+	}()
+
+	cliCfg, err := (&types.ClientTLS{
+		CA:         string(caPEM),
+		Cert:       string(cliCertPEM),
+		Key:        string(cliKeyPEM),
+		ServerName: "hanzo-pq-zap.internal",
+	}).CreateTLSConfig(context.Background())
+	if err != nil {
+		t.Fatalf("CreateTLSConfig: %v", err)
+	}
+	if cliCfg.ServerName != "hanzo-pq-zap.internal" {
+		t.Fatalf("expected ServerName hanzo-pq-zap.internal, got %q", cliCfg.ServerName)
+	}
+	store, err := newHanzodLeaseStore([]string{"zap+pq://" + ln.Addr().String()}, cliCfg, "", true, true)
+	if err != nil {
+		t.Fatalf("newHanzodLeaseStore: %v", err)
+	}
+	defer store.Close()
+
+	rec, err := store.Get(context.Background(), "/hanzo/ha/git/writer")
+	if err != nil {
+		t.Fatalf("Get over IP addr with ClientTLS.ServerName failed: %v", err)
+	}
+	if rec.Exists {
+		t.Fatalf("expected absent record, got %+v", rec)
 	}
 }
