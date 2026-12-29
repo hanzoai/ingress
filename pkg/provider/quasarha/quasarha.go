@@ -18,6 +18,7 @@ import (
 	"time"
 
 	ptypes "github.com/hanzoai/ingress-parser/types"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"hanzo.ai/ha"
 	haingress "hanzo.ai/ha/ingress"
@@ -370,6 +371,7 @@ type Provider struct {
 	Listeners       []ListenerConfig `description:"Declarative HA listener definitions (pinned writers and healthy pools)." json:"listeners,omitempty" toml:"listeners,omitempty" yaml:"listeners,omitempty" export:"true"`
 
 	dynamic         *haingress.DynamicProvider
+	writerLogger    *zerolog.Logger
 	tracker         *haingress.EpochConnectionTracker
 	authority       *haquasar.Authority
 	authorities     map[haquasar.Domain]*haquasar.Authority
@@ -994,7 +996,7 @@ func (p *Provider) Init() error {
 				if lc.TargetPort > 0 {
 					p.routePort[name] = lc.TargetPort
 				}
-				if err := p.dynamic.RegisterPinnedWriter(haingress.PinnedWriterSpec{
+				spec := haingress.PinnedWriterSpec{
 					Name:       name,
 					Protocol:   proto,
 					EntryPoint: ep,
@@ -1003,7 +1005,15 @@ func (p *Provider) Init() error {
 					TargetPort: lc.TargetPort,
 					Authority:  auth,
 					Probe:      probe,
-				}); err != nil {
+				}
+				// Older HA modules retain their single TCP probe. A retry must
+				// happen inside the lease observer, never in the HTTP proxy.
+				if strings.EqualFold(strings.TrimSpace(lc.Probe), "tcp") {
+					if tcp, ok := any(&spec).(interface{ UseWriterTCPProbe() }); ok {
+						tcp.UseWriterTCPProbe()
+					}
+				}
+				if err := p.dynamic.RegisterPinnedWriter(spec); err != nil {
 					return err
 				}
 				if proto == haingress.ProtocolTCP {
@@ -1379,7 +1389,7 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 	// Pinned writer route: FAIL CLOSED on quorum loss, missing backend, zero
 	// epoch, expired lease, invalid Quasar cert, or stale/regressive fencing epoch.
 	if route.FencedClosed || route.WriterEpoch == 0 || len(route.Backends) == 0 {
-		p.failClosedRoute(route.Name, "quorum loss or no healthy writer")
+		p.failClosedRoute(route.Name, writerFailureReason(route.Error))
 		return nil
 	}
 
@@ -1436,7 +1446,7 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 			reflect.DeepEqual(prev.cert, route.QuasarCert)
 		if !alreadyVerified {
 			if err := auth.VerifyBoundLeaseGrant(route.QuasarCert, leaseVal); err != nil {
-				p.failClosedRoute(route.Name, fmt.Sprintf("invalid quasar cert: %v", err))
+				p.failClosedRoute(route.Name, "invalid quasar certificate")
 				return nil
 			}
 			p.mu.Lock()
@@ -1454,7 +1464,7 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 	}
 
 	if err := p.fence.Admit(leaseVal); err != nil {
-		p.failClosedRoute(route.Name, fmt.Sprintf("stale fencing epoch: %v", err))
+		p.failClosedRoute(route.Name, "stale fencing epoch")
 		return nil
 	}
 
@@ -1484,6 +1494,7 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 	} else {
 		expAtom.Store(0)
 	}
+	wasFenced := p.states[route.Name].fenced
 	p.states[route.Name] = routeState{
 		epoch:     route.WriterEpoch,
 		lease:     leaseVal,
@@ -1494,6 +1505,10 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 	}
 	p.resetExpiryTimerLocked(route.Name, expUTC, nowFn)
 	p.mu.Unlock()
+	if wasFenced {
+		p.writerLog().Info().Str("route", route.Name).Uint64("epoch", route.WriterEpoch).
+			Msg("Writer route recovered")
+	}
 
 	return []haingress.Backend{writer}
 }
@@ -1589,25 +1604,46 @@ func (p *Provider) initialFailClosedConfig() *dynamic.Configuration {
 	return cfg
 }
 
+// Store errors can contain transport details. Log a bounded category only.
+func writerFailureReason(detail string) string {
+	switch {
+	case detail == "active lease holder failed live probe":
+		return "writer probe failed"
+	case strings.HasPrefix(detail, "lease store read failed:"):
+		return "lease store read failed"
+	case strings.HasPrefix(detail, "writer lease expired at "):
+		return "writer lease expired"
+	case detail == "no active writer lease":
+		return detail
+	default:
+		return "quorum loss or no healthy writer"
+	}
+}
+
+func (p *Provider) writerLog() *zerolog.Logger {
+	if p.writerLogger != nil {
+		return p.writerLogger
+	}
+	return &log.Logger
+}
+
 func (p *Provider) failClosedRoute(routeName, reason string) {
 	closed := p.tracker.Fence(routeName)
-	if closed > 0 {
-		log.Warn().
-			Str("route", routeName).
-			Str("reason", reason).
-			Int("drainedConnections", closed).
-			Msg("Fenced writer route closed and drained active TCP connections")
-	}
 	p.mu.Lock()
 	if t, ok := p.expiryTimers[routeName]; ok {
 		t.Stop()
 		delete(p.expiryTimers, routeName)
 	}
 	st := p.states[routeName]
+	wasFenced := st.fenced
 	st.fenced = true
 	p.states[routeName] = st
 	delete(p.verified, routeName)
 	p.mu.Unlock()
+	if !wasFenced || closed > 0 {
+		p.writerLog().Warn().Str("route", routeName).Str("reason", reason).
+			Int("drainedConnections", closed).Msg("Writer route fenced closed")
+	}
 }
 
 // WrapTCPHandler wraps next in a tcp.FencedProxy bound to the latest admitted
