@@ -293,7 +293,7 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 		dialer.Timeout = time.Duration(cfg.ForwardingTimeouts.DialTimeout)
 	}
 
-	dialCtx := ingressfabric.WrapDialContext(dialer.DialContext)
+	dialCtx := ingressfabric.HTTPDialer(dialer)
 
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
