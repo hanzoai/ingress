@@ -38,6 +38,7 @@ type RouterFactory struct {
 	dialerManager *tcp.DialerManager
 
 	quasarFencer tcpmiddleware.EpochFenceWrapper
+	gitReads     *gitReadGate
 
 	cancelPrevState func()
 
@@ -93,6 +94,7 @@ func NewRouterFactory(staticConfiguration static.Configuration, managerFactory *
 		pluginBuilder:    pluginBuilder,
 		dialerManager:    dialerManager,
 		quasarFencer:     quasarFencer,
+		gitReads:         newGitReadGate(staticConfiguration),
 		allowACMEByPass:  allowACMEByPass,
 		parser:           parser,
 	}, nil
@@ -119,6 +121,7 @@ func (f *RouterFactory) CreateRouters(rtConf *runtime.Configuration) (map[string
 	routerManager.ParseRouterTree()
 
 	handlersNonTLS := routerManager.BuildHandlers(ctx, f.entryPointsTCP, false)
+	f.gitReads.mark(ctx, rtConf, handlersNonTLS)
 	handlersTLS := routerManager.BuildHandlers(ctx, f.entryPointsTCP, true)
 
 	serviceManager.LaunchHealthCheck(ctx)

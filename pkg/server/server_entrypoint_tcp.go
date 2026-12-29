@@ -295,6 +295,9 @@ func (e *TCPEntryPoint) Shutdown(ctx context.Context) {
 	logger := log.Ctx(ctx)
 
 	e.inShutdown.Store(true)
+	if e.httpServer != nil && e.httpServer.Switcher != nil {
+		signalGitReaders(e.httpServer.Switcher.GetHandler())
+	}
 
 	reqAcceptGraceTimeOut := time.Duration(e.transportConfiguration.LifeCycle.RequestAcceptGraceTimeout)
 	if reqAcceptGraceTimeOut > 0 {
@@ -366,7 +369,7 @@ func (e *TCPEntryPoint) SwitchRouter(rt *tcprouter.Router) {
 		httpHandler = http.NotFoundHandler()
 	}
 
-	e.httpServer.Switcher.UpdateHandler(httpHandler)
+	e.publishHTTP(httpHandler)
 
 	rt.SetHTTPSForwarder(e.httpsServer.Forwarder)
 

@@ -311,6 +311,8 @@ type BackendTLSConfig struct {
 // ListenerConfig declares a pinned-writer or healthy-pool listener in static
 // Hanzo Ingress configuration (replacing hanzo-ha-proxy listeners).
 type ListenerConfig struct {
+	WaitForGitReads bool `description:"Allow a bounded pre-dispatch read wait on the dedicated Git HTTP writer relay." json:"waitForGitReads,omitempty" toml:"waitForGitReads,omitempty" yaml:"waitForGitReads,omitempty" export:"true"`
+
 	Name          string            `description:"Route and service name (e.g. pg-rw, pg-zap, kv-zap, s3-zap, datastore-zap, pg-ro, kv, s3, ai-8085)." json:"name,omitempty" toml:"name,omitempty" yaml:"name,omitempty" export:"true"`
 	EntryPoint    string            `description:"Hanzo Ingress entrypoint name (defaults to name)." json:"entryPoint,omitempty" toml:"entryPoint,omitempty" yaml:"entryPoint,omitempty" export:"true"`
 	Address       string            `description:"Bind address when autoEntryPoints is enabled (e.g. :5435)." json:"address,omitempty" toml:"address,omitempty" yaml:"address,omitempty" export:"true"`
@@ -1775,4 +1777,16 @@ func (p *Provider) drainDepartedMembers(route string, admitted []haingress.Backe
 				Msg("Pool member left; closed its live connections")
 		}
 	}
+}
+
+// GitWriterCurrent confirms a newly published relay still names the writer
+// admitted by the provider. Never block waiting for admission or renew here.
+func (p *Provider) GitWriterCurrent(serverURL string) bool {
+	if !p.mu.TryRLock() {
+		return false
+	}
+	defer p.mu.RUnlock()
+	s, ok := p.states["git-http"]
+	return ok && !s.fenced && s.epoch != 0 && s.lease.Key == "/hanzo/ha/git/writer" &&
+		serverURL == "http://"+s.lease.Owner.Addr && p.now != nil && p.now().Before(s.expiresAt)
 }
