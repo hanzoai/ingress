@@ -1006,12 +1006,9 @@ func (p *Provider) Init() error {
 					Authority:  auth,
 					Probe:      probe,
 				}
-				// Older HA modules retain their single TCP probe. A retry must
-				// happen inside the lease observer, never in the HTTP proxy.
+				// Retry a transient TCP failure inside the lease observer only.
 				if strings.EqualFold(strings.TrimSpace(lc.Probe), "tcp") {
-					if tcp, ok := any(&spec).(interface{ UseWriterTCPProbe() }); ok {
-						tcp.UseWriterTCPProbe()
-					}
+					spec.UseWriterTCPProbe()
 				}
 				if err := p.dynamic.RegisterPinnedWriter(spec); err != nil {
 					return err
