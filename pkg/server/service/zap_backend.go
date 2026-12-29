@@ -579,10 +579,26 @@ func (z *zapBackendRoundTripper) nativeTransportFor(addr string) *pqNativeZapTra
 }
 
 type pqPooledConn struct {
-	c    *tls.Conn
-	br   *bufio.Reader
-	wbuf []byte
-	rbuf []byte
+	reuseUntil time.Time
+	c          *tls.Conn
+	br         *bufio.Reader
+	wbuf       []byte
+	rbuf       []byte
+}
+
+// A fabric dial pins one endpoint even after it leaves the ready set.
+// Leave five seconds of Cloud's 15s preStop for routing convergence.
+// This is an admission deadline measured from dial start, never a deadline
+// on an active response. Ordinary direct backends keep their existing policy.
+func zapReuseUntil(addr string) time.Time {
+	if ingressfabric.IsTarget(addr) {
+		return time.Now().Add(10 * time.Second)
+	}
+	return time.Time{}
+}
+
+func zapExpired(until time.Time) bool {
+	return !until.IsZero() && !time.Now().Before(until)
 }
 
 // pqZapTransport speaks length-prefixed zap-proto.io/http frames unconditionally
@@ -618,14 +634,22 @@ func newPQZapTransport(addr string, base *tls.Config, maxBody int64) *pqZapTrans
 }
 
 func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error) {
-	t.mu.Lock()
-	if n := len(t.idle); n > 0 {
+	for {
+		t.mu.Lock()
+		n := len(t.idle)
+		if n == 0 {
+			t.mu.Unlock()
+			break
+		}
 		pc := t.idle[n-1]
+		t.idle[n-1] = nil
 		t.idle = t.idle[:n-1]
 		t.mu.Unlock()
-		return pc, nil
+		if !zapExpired(pc.reuseUntil) {
+			return pc, nil
+		}
+		_ = pc.c.Close()
 	}
-	t.mu.Unlock()
 
 	cfg := zaptransport.PurePQTLSConfig(t.tlsConfig)
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
@@ -636,6 +660,12 @@ func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error)
 		}
 	}
 
+	until := zapReuseUntil(t.addr)
+	if !until.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, until)
+		defer cancel()
+	}
 	raw, err := ingressfabric.DialTCP(ctx, t.dialTimeout, t.addr)
 	if err != nil {
 		return nil, err
@@ -652,8 +682,9 @@ func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error)
 		return nil, err
 	}
 	return &pqPooledConn{
-		c:  tc,
-		br: bufio.NewReaderSize(tc, zapConnReadBufSize),
+		reuseUntil: until,
+		c:          tc,
+		br:         bufio.NewReaderSize(tc, zapConnReadBufSize),
 	}, nil
 }
 
@@ -671,7 +702,7 @@ func (t *pqZapTransport) CloseIdle() {
 
 func (t *pqZapTransport) releaseConn(pc *pqPooledConn) {
 	t.mu.Lock()
-	if len(t.idle) >= t.maxIdleConns {
+	if len(t.idle) >= t.maxIdleConns || zapExpired(pc.reuseUntil) {
 		t.mu.Unlock()
 		_ = pc.c.Close()
 		return
@@ -703,6 +734,18 @@ func (t *pqZapTransport) DoStream(ctx context.Context, req *http.Request, freq *
 			}
 			t.releaseConn(pc)
 			return nil, err
+		}
+	}
+	// The body may have taken longer than the entire drain window.
+	// No frame has been written, and freq owns the already-read body.
+	if zapExpired(pc.reuseUntil) {
+		_ = pc.c.Close()
+		pc, err = t.acquireConn(ctx)
+		if err != nil {
+			if trace != nil && trace.WroteRequest != nil {
+				trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+			}
+			return nil, fmt.Errorf("zap-backend: refresh before dispatch: %w", err)
 		}
 	}
 	conn, br := pc.c, pc.br
