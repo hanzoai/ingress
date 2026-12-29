@@ -116,7 +116,8 @@ func (t *zapStreamTransport) purePQConfig(requireStreamALPN bool) *tls.Config {
 // streams must be allowed to drain before closing all of its lanes.
 type zapMuxGeneration struct {
 	zaptransport.Conn
-	users int
+	reuseUntil time.Time
+	users      int
 }
 
 // acquire returns either an active striped zaptransport.Conn (ALPN "zap-stream/1")
@@ -128,6 +129,15 @@ func (t *zapStreamTransport) acquire(ctx context.Context) (*zapMuxGeneration, *p
 		t.mu.Lock()
 		if t.mux != nil && !t.mux.IsClosed() {
 			c := t.mux
+			if zapExpired(c.reuseUntil) {
+				t.mux = nil
+				idle := c.users == 0
+				t.mu.Unlock()
+				if idle {
+					_ = c.Close()
+				}
+				continue
+			}
 			c.users++
 			t.mu.Unlock()
 			return c, nil, nil
@@ -151,13 +161,14 @@ func (t *zapStreamTransport) acquire(ctx context.Context) (*zapMuxGeneration, *p
 		t.dialing = ch
 		t.mu.Unlock()
 
-		muxConn, leg, err := t.dialFirstAndStripe(ctx)
+		until := zapReuseUntil(t.addr)
+		muxConn, leg, err := t.dialFirstAndStripe(ctx, until)
 		var active *zapMuxGeneration
 
 		t.mu.Lock()
 		if err == nil {
 			if muxConn != nil {
-				active = &zapMuxGeneration{Conn: muxConn, users: 1}
+				active = &zapMuxGeneration{Conn: muxConn, users: 1, reuseUntil: until}
 				t.mux = active
 			} else if leg != nil {
 				t.legacy = leg
@@ -272,7 +283,12 @@ func (t *zapStreamTransport) dialPurePQStreamLane(ctx context.Context, cfg *tls.
 	return zaptransport.NewConn(tc, nil), nil
 }
 
-func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context) (zaptransport.Conn, *pqZapTransport, error) {
+func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context, until time.Time) (zaptransport.Conn, *pqZapTransport, error) {
+	if !until.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, until)
+		defer cancel()
+	}
 	dialCtx := ctx
 	var cancel context.CancelFunc
 	if t.dialTimeout > 0 {
@@ -341,8 +357,9 @@ func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context) (zaptranspo
 		leg.readTimeout = t.readTimeout
 		leg.writeTimeout = t.writeTimeout
 		leg.releaseConn(&pqPooledConn{
-			c:  tc0,
-			br: bufio.NewReaderSize(tc0, zapConnReadBufSize),
+			reuseUntil: until,
+			c:          tc0,
+			br:         bufio.NewReaderSize(tc0, zapConnReadBufSize),
 		})
 		return nil, leg, nil
 
@@ -390,7 +407,33 @@ func (t *zapStreamTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if leg != nil {
 		return leg.DoStream(req.Context(), req, nil)
 	}
-	resp, err := t.doMux(ctx, muxConn, req)
+	freq := fasthttp.AcquireRequest()
+	if err := httpToFastRequest(req, freq, t.maxBody); err != nil {
+		t.releaseMux(muxConn)
+		fasthttp.ReleaseRequest(freq)
+		if trace := httptrace.ContextClientTrace(ctx); trace != nil && trace.WroteRequest != nil {
+			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+		}
+		return nil, err
+	}
+	// A slow upload can outlast preStop. Re-select only before OpenStream,
+	// passing the buffered request once, never retrying a dispatched frame.
+	if zapExpired(muxConn.reuseUntil) {
+		t.releaseMux(muxConn)
+		muxConn, leg, err = t.acquire(ctx)
+		if err != nil {
+			fasthttp.ReleaseRequest(freq)
+			if trace := httptrace.ContextClientTrace(ctx); trace != nil && trace.WroteRequest != nil {
+				trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+			}
+			return nil, err
+		}
+		if leg != nil {
+			defer fasthttp.ReleaseRequest(freq)
+			return leg.DoStream(req.Context(), req, freq)
+		}
+	}
+	resp, err := t.doMux(ctx, muxConn, req, freq)
 	if resp != nil {
 		if body, ok := resp.Body.(*zapMuxStreamBody); ok {
 			body.pump.release = func() { t.releaseMux(muxConn) }
@@ -413,17 +456,9 @@ var zapReqBufPool = sync.Pool{
 
 const maxPooledZapReqBuf = 256 << 10
 
-func (t *zapStreamTransport) doMux(ctx context.Context, conn *zapMuxGeneration, req *http.Request) (*http.Response, error) {
+func (t *zapStreamTransport) doMux(ctx context.Context, conn *zapMuxGeneration, req *http.Request, freq *fasthttp.Request) (*http.Response, error) {
 	trace := httptrace.ContextClientTrace(ctx)
 
-	freq := fasthttp.AcquireRequest()
-	if err := httpToFastRequest(req, freq, t.maxBody); err != nil {
-		fasthttp.ReleaseRequest(freq)
-		if trace != nil && trace.WroteRequest != nil {
-			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
-		}
-		return nil, err
-	}
 	bufp := zapReqBufPool.Get().(*[]byte)
 	reqFrame, err := zaphttp.AppendRequest((*bufp)[:0], freq)
 	fasthttp.ReleaseRequest(freq)
