@@ -2,11 +2,12 @@ package service
 
 import (
 	"bytes"
+	"crypto/mldsa"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -65,61 +66,16 @@ QPZ6VGR7+w1jB5BQXqEZcpHQIPSzeQJBAIy9tZJ/AYNlNbcegxEnsSjy/6VdlLsY
 rqPRSAtd/h6oZbs=
 -----END PRIVATE KEY-----`)
 
-//	openssl req -newkey rsa:2048 \
-//	   -new -nodes -x509 \
-//	   -days 3650 \
-//	   -out cert.pem \
-//	   -keyout key.pem \
-//	   -subj "/CN=example.com"
-//	   -addext "subjectAltName = DNS:example.com"
-var mTLSCert = []byte(`-----BEGIN CERTIFICATE-----
-MIIDJTCCAg2gAwIBAgIUYKnGcLnmMosOSKqTn4ydAMURE4gwDQYJKoZIhvcNAQEL
-BQAwFjEUMBIGA1UEAwwLZXhhbXBsZS5jb20wHhcNMjAwODEzMDkyNzIwWhcNMzAw
-ODExMDkyNzIwWjAWMRQwEgYDVQQDDAtleGFtcGxlLmNvbTCCASIwDQYJKoZIhvcN
-AQEBBQADggEPADCCAQoCggEBAOAe+QM1c9lZ2TPRgoiuPAq2A3Pfu+i82lmqrTJ0
-PR2Cx1fPbccCUTFJPlxSDiaMrwtvqw1yP9L2Pu/vJK5BY4YDVDtFGKjpRBau1otJ
-iY50O5qMo3sfLqR4/1VsQGlLVZYLD3dyc4ZTmOp8+7tJ2SyGorojbIKfimZT7XD7
-dzrVr4h4Gn+SzzOnoKyx29uaNRP+XuMYHmHyQcJE03pUGhkTOvMwBlF96QdQ9WG0
-D+1CxRciEsZXE+imKBHoaTgrTkpnFHzsrIEw+OHQYf30zuT/k/lkgv1vqEwINHjz
-W2VeTur5eqVvA7zZdoEXMRy7BUvh/nZk5AXkXAmZLn0eUg8CAwEAAaNrMGkwHQYD
-VR0OBBYEFEDrbhPDt+hi3ZOzk6S/CFAVHwk0MB8GA1UdIwQYMBaAFEDrbhPDt+hi
-3ZOzk6S/CFAVHwk0MA8GA1UdEwEB/wQFMAMBAf8wFgYDVR0RBA8wDYILZXhhbXBs
-ZS5jb20wDQYJKoZIhvcNAQELBQADggEBAG/JRJWeUNx2mDJAk8W7Syq3gmQB7s9f
-+yY/XVRJZGahOPilABqFpC6GVn2HWuvuOqy8/RGk9ja5abKVXqE6YKrljqo3XfzB
-KQcOz4SFirpkHvNCiEcK3kggN3wJWqL2QyXAxWldBBBCO9yx7a3cux31C//sTUOG
-xq4JZDg171U1UOpfN1t0BFMdt05XZFEM247N7Dcf7HoXwAa7eyLKgtKWqPDqGrFa
-fvGDDKK9X/KVsU2x9V3pG+LsJg7ogUnSyD2r5G1F3Y8OVs2T/783PaN0M35fDL38
-09VbsxA2GasOHZrghUzT4UvZWWZbWEmG975hFYvdj6DlK9K0s5TdKIs=
------END CERTIFICATE-----`)
-
-var mTLSKey = []byte(`-----BEGIN PRIVATE KEY-----
-MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDgHvkDNXPZWdkz
-0YKIrjwKtgNz37vovNpZqq0ydD0dgsdXz23HAlExST5cUg4mjK8Lb6sNcj/S9j7v
-7ySuQWOGA1Q7RRio6UQWrtaLSYmOdDuajKN7Hy6keP9VbEBpS1WWCw93cnOGU5jq
-fPu7SdkshqK6I2yCn4pmU+1w+3c61a+IeBp/ks8zp6CssdvbmjUT/l7jGB5h8kHC
-RNN6VBoZEzrzMAZRfekHUPVhtA/tQsUXIhLGVxPopigR6Gk4K05KZxR87KyBMPjh
-0GH99M7k/5P5ZIL9b6hMCDR481tlXk7q+XqlbwO82XaBFzEcuwVL4f52ZOQF5FwJ
-mS59HlIPAgMBAAECggEAAKLV3hZ2v7UrkqQTlMO50+X0WI3YAK8Yh4yedTgzPDQ0
-0KD8FMaC6HrmvGhXNfDMRmIIwD8Ew1qDjzbEieIRoD2+LXTivwf6c34HidmplEfs
-K2IezKin/zuArgNio2ndUlGxt4sRnN373x5/sGZjQWcYayLSmgRN5kByuhFco0Qa
-oSrXcXNUlb+KgRQXPDU4+M35tPHvLdyg+tko/m/5uK9dc9MNvGZHOMBKg0VNURJb
-V1l3dR+evwvpqHzBvWiqN/YOiUUvIxlFKA35hJkfCl7ivFs4CLqqFNCKDao95fWe
-s0UR9iMakT48jXV76IfwZnyX10OhIWzKls5trjDL8QKBgQD3thQJ8e0FL9y1W+Ph
-mCdEaoffSPkgSn64wIsQ9bMmv4y+KYBK5AhqaHgYm4LgW4x1+CURNFu+YFEyaNNA
-kNCXFyRX3Em3vxcShP5jIqg+f07mtXPKntWP/zBeKQWgdHX371oFTfaAlNuKX/7S
-n0jBYjr4Iof1bnquMQvUoHCYWwKBgQDnntFU9/AQGaQIvhfeU1XKFkQ/BfhIsd27
-RlmiCi0ee9Ce74cMAhWr/9yg0XUxzrh+Ui1xnkMVTZ5P8tWIxROokznLUTGJA5rs
-zB+ovCPFZcquTwNzn7SBnpHTR0OqJd8sd89P5ST2SqufeSF/gGi5sTs4EocOLCpZ
-EPVIfm47XQKBgB4d5RHQeCDJUOw739jtxthqm1pqZN+oLwAHaOEG/mEXqOT15sM0
-NlG5oeBcB+1/M/Sj1t3gn8blrvmSBR00fifgiGqmPdA5S3TU9pjW/d2bXNxv80QP
-S6fWPusz0ZtQjYc3cppygCXh808/nJu/AfmBF+pTSHRumjvTery/RPFBAoGBAMi/
-zCta4cTylEvHhqR5kiefePMu120aTFYeuV1KeKStJ7o5XNE5lVMIZk80e+D5jMpf
-q2eIhhgWuBoPHKh4N3uqbzMbYlWgvEx09xOmTVKv0SWW8iTqzOZza2y1nZ4BSRcf
-mJ1ku86EFZAYysHZp+saA3usA0ZzXRjpK87zVdM5AoGBAOSqI+t48PnPtaUDFdpd
-taNNVDbcecJatm3w8VDWnarahfWe66FIqc9wUkqekqAgwZLa0AGdUalvXfGrHfNs
-PtvuNc5EImfSkuPBYLBslNxtjbBvAYgacEdY+gRhn2TeIUApnND58lCWsKbNHLFZ
-ajIPbTY+Fe9OTOFTN48ujXNn
------END PRIVATE KEY-----`)
+func backendTestTLS(t *testing.T) (*tls.Config, []types.FileOrContent) {
+	t.Helper()
+	ca, _, _, _, pair := genZapMLDSA65PKI(t, t.TempDir())
+	return &tls.Config{
+		Certificates:     []tls.Certificate{pair},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+	}, []types.FileOrContent{types.FileOrContent(ca)}
+}
 
 func TestKeepConnectionWhenSameConfiguration(t *testing.T) {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
@@ -133,18 +89,17 @@ func TestKeepConnectionWhenSameConfiguration(t *testing.T) {
 		}
 	}
 
-	cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
-	require.NoError(t, err)
-
-	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	serverTLS, roots := backendTestTLS(t)
+	srv.TLS = serverTLS
 	srv.StartTLS()
+	defer srv.Close()
 
 	transportManager := NewTransportManager(nil)
 
 	dynamicConf := map[string]*dynamic.ServersTransport{
 		"test": {
-			ServerName: "example.com",
-			RootCAs:    []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+			ServerName: "127.0.0.1",
+			RootCAs:    roots,
 		},
 	}
 
@@ -158,6 +113,7 @@ func TestKeepConnectionWhenSameConfiguration(t *testing.T) {
 
 		resp, err := client.Get(srv.URL)
 		require.NoError(t, err)
+		_ = resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 	}
 
@@ -166,8 +122,8 @@ func TestKeepConnectionWhenSameConfiguration(t *testing.T) {
 
 	dynamicConf = map[string]*dynamic.ServersTransport{
 		"test": {
-			ServerName: "www.example.com",
-			RootCAs:    []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+			// Let net/http infer the host from the URL after reconfiguration.
+			RootCAs: roots,
 		},
 	}
 
@@ -180,6 +136,7 @@ func TestKeepConnectionWhenSameConfiguration(t *testing.T) {
 
 	resp, err := client.Get(srv.URL)
 	require.NoError(t, err)
+	_ = resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	count = atomic.LoadInt32(connCount)
@@ -191,35 +148,35 @@ func TestValidCipherSuites(t *testing.T) {
 		rw.WriteHeader(http.StatusOK)
 	}))
 
-	cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
-	require.NoError(t, err)
-
-	srv.TLS = &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		CipherSuites: []uint16{
-			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-		},
-	}
+	serverTLS, roots := backendTestTLS(t)
+	srv.TLS = serverTLS
 	srv.StartTLS()
+	defer srv.Close()
 
 	transportManager := NewTransportManager(nil)
 
 	dynamicConf := map[string]*dynamic.ServersTransport{
 		"test": {
-			ServerName:   "example.com",
-			RootCAs:      []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+			ServerName:   "127.0.0.1",
+			RootCAs:      roots,
 			CipherSuites: []string{"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
 		},
 	}
 
 	transportManager.Update(dynamicConf)
+	// Go negotiates TLS 1.3 ciphers independently of the legacy list.
+	cfg, err := transportManager.GetTLSConfig("test")
 	require.NoError(t, err)
+	assert.Equal(t, []uint16{tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384}, cfg.CipherSuites)
 	tr, err := transportManager.GetRoundTripper("test")
 	require.NoError(t, err)
 	client := http.Client{Transport: tr}
 	resp, err := client.Get(srv.URL)
 	require.NoError(t, err)
+	_ = resp.Body.Close()
 
+	assert.Equal(t, tls.MLKEM1024, resp.TLS.CurveID)
+	assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
@@ -279,22 +236,17 @@ func TestInvalidMaxTLSVersions(t *testing.T) {
 			rw.WriteHeader(http.StatusOK)
 		}))
 
-		cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
-		require.NoError(t, err)
-
-		srv.TLS = &tls.Config{
-			Certificates:     []tls.Certificate{cert},
-			MinVersion:       tls.VersionTLS13,
-			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
-		}
+		serverTLS, roots := backendTestTLS(t)
+		srv.TLS = serverTLS
 		srv.StartTLS()
+		defer srv.Close()
 
 		transportManager := NewTransportManager(nil)
 
 		dynamicConf := map[string]*dynamic.ServersTransport{
 			"test": {
-				ServerName:   "example.com",
-				RootCAs:      []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+				ServerName:   "127.0.0.1",
+				RootCAs:      roots,
 				MaxVersion:   "VersionTLS16",
 				CipherSuites: []string{"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
 			},
@@ -306,6 +258,7 @@ func TestInvalidMaxTLSVersions(t *testing.T) {
 		client := http.Client{Transport: tr}
 		resp, err := client.Get(srv.URL)
 		require.NoError(t, err)
+		_ = resp.Body.Close()
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 	}
 
@@ -333,24 +286,17 @@ func TestInvalidMinTLSVersions(t *testing.T) {
 			rw.WriteHeader(http.StatusOK)
 		}))
 
-		cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
-		require.NoError(t, err)
-
-		srv.TLS = &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS11,
-			CipherSuites: []uint16{
-				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			},
-		}
+		serverTLS, roots := backendTestTLS(t)
+		srv.TLS = serverTLS
 		srv.StartTLS()
+		defer srv.Close()
 
 		transportManager := NewTransportManager(nil)
 
 		dynamicConf := map[string]*dynamic.ServersTransport{
 			"test": {
-				ServerName:   "example.com",
-				RootCAs:      []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+				ServerName:   "127.0.0.1",
+				RootCAs:      roots,
 				MinVersion:   "VersionTLS09",
 				CipherSuites: []string{"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
 			},
@@ -362,6 +308,7 @@ func TestInvalidMinTLSVersions(t *testing.T) {
 		client := http.Client{Transport: tr}
 		resp, err := client.Get(srv.URL)
 		require.NoError(t, err)
+		_ = resp.Body.Close()
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 	}
 
@@ -378,15 +325,8 @@ func TestInvalidCipherSuites(t *testing.T) {
 		rw.WriteHeader(http.StatusOK)
 	}))
 
-	cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
-	require.NoError(t, err)
-
-	srv.TLS = &tls.Config{
-		Certificates:     []tls.Certificate{cert},
-		MinVersion:       tls.VersionTLS13,
-		MaxVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
-	}
+	serverTLS, roots := backendTestTLS(t)
+	srv.TLS = serverTLS
 	srv.StartTLS()
 	defer srv.Close()
 
@@ -394,8 +334,8 @@ func TestInvalidCipherSuites(t *testing.T) {
 
 	dynamicConf := map[string]*dynamic.ServersTransport{
 		"test": {
-			ServerName:   "example.com",
-			RootCAs:      []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+			ServerName:   "127.0.0.1",
+			RootCAs:      roots,
 			CipherSuites: []string{"TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA385", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
 		},
 	}
@@ -406,6 +346,7 @@ func TestInvalidCipherSuites(t *testing.T) {
 	client := http.Client{Transport: tr}
 	resp, err := client.Get(srv.URL)
 	require.NoError(t, err)
+	defer resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	require.NotNil(t, resp.TLS)
 	assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
@@ -422,15 +363,8 @@ func TestMinMaxCipherSuites(t *testing.T) {
 		rw.WriteHeader(http.StatusOK)
 	}))
 
-	cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
-	require.NoError(t, err)
-
-	srv.TLS = &tls.Config{
-		Certificates:     []tls.Certificate{cert},
-		MinVersion:       tls.VersionTLS13,
-		MaxVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
-	}
+	serverTLS, roots := backendTestTLS(t)
+	srv.TLS = serverTLS
 	srv.StartTLS()
 	defer srv.Close()
 
@@ -438,8 +372,8 @@ func TestMinMaxCipherSuites(t *testing.T) {
 
 	dynamicConf := map[string]*dynamic.ServersTransport{
 		"test": {
-			ServerName:   "example.com",
-			RootCAs:      []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+			ServerName:   "127.0.0.1",
+			RootCAs:      roots,
 			MinVersion:   "VersionTLS12",
 			MaxVersion:   "VersionTLS10",
 			CipherSuites: []string{"TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA"},
@@ -452,6 +386,7 @@ func TestMinMaxCipherSuites(t *testing.T) {
 	client := http.Client{Transport: tr}
 	resp, err := client.Get(srv.URL)
 	require.NoError(t, err)
+	defer resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	require.NotNil(t, resp.TLS)
 	assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
@@ -478,6 +413,7 @@ func TestEmptyCipherSuites(t *testing.T) {
 		},
 	}
 	srv.StartTLS()
+	defer srv.Close()
 
 	transportManager := NewTransportManager(nil)
 
@@ -503,35 +439,31 @@ func TestMTLS(t *testing.T) {
 		rw.WriteHeader(http.StatusOK)
 	}))
 
-	cert, err := tls.X509KeyPair(LocalhostCert, LocalhostKey)
-	require.NoError(t, err)
-
-	clientPool := x509.NewCertPool()
-	clientPool.AppendCertsFromPEM(mTLSCert)
-
+	ca, cert, key, clientPool, pair := genZapMLDSA65PKI(t, t.TempDir())
 	srv.TLS = &tls.Config{
-		// For TLS
-		Certificates: []tls.Certificate{cert},
-
-		// For mTLS
-		ClientAuth: tls.RequireAndVerifyClientCert,
-		ClientCAs:  clientPool,
+		Certificates:     []tls.Certificate{pair},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		ClientCAs:        clientPool,
 	}
 	srv.StartTLS()
+	defer srv.Close()
 
 	transportManager := NewTransportManager(nil)
 
 	dynamicConf := map[string]*dynamic.ServersTransport{
 		"test": {
-			ServerName: "example.com",
+			ServerName: "127.0.0.1",
 			// For TLS
-			RootCAs: []types.FileOrContent{types.FileOrContent(LocalhostCert)},
+			RootCAs: []types.FileOrContent{types.FileOrContent(ca)},
 
 			// For mTLS
 			Certificates: ingresstls.Certificates{
 				ingresstls.Certificate{
-					CertFile: types.FileOrContent(mTLSCert),
-					KeyFile:  types.FileOrContent(mTLSKey),
+					CertFile: types.FileOrContent(cert),
+					KeyFile:  types.FileOrContent(key),
 				},
 			},
 		},
@@ -547,6 +479,7 @@ func TestMTLS(t *testing.T) {
 	resp, err := client.Get(srv.URL)
 	require.NoError(t, err)
 
+	defer resp.Body.Close()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
@@ -586,6 +519,8 @@ func TestSpiffeMTLS(t *testing.T) {
 		&serverSource,
 		tlsconfig.AuthorizeAny(),
 	)
+	srv.TLS.MinVersion, srv.TLS.MaxVersion = tls.VersionTLS13, tls.VersionTLS13
+	srv.TLS.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
 	srv.StartTLS()
 	defer srv.Close()
 
@@ -680,6 +615,7 @@ func TestSpiffeMTLS(t *testing.T) {
 			}
 
 			require.NoError(t, err)
+			defer resp.Body.Close()
 			assert.Equal(t, test.wantStatusCode, resp.StatusCode)
 		})
 	}
@@ -722,15 +658,18 @@ func TestDisableHTTP2(t *testing.T) {
 				rw.WriteHeader(http.StatusOK)
 			}))
 
+			serverTLS, roots := backendTestTLS(t)
+			srv.TLS = serverTLS
 			srv.EnableHTTP2 = test.serverHTTP2
 			srv.StartTLS()
+			defer srv.Close()
 
 			transportManager := NewTransportManager(nil)
 
 			dynamicConf := map[string]*dynamic.ServersTransport{
 				"test": {
-					DisableHTTP2:       test.disableHTTP2,
-					InsecureSkipVerify: true,
+					DisableHTTP2: test.disableHTTP2,
+					RootCAs:      roots,
 				},
 			}
 
@@ -744,6 +683,7 @@ func TestDisableHTTP2(t *testing.T) {
 			resp, err := client.Get(srv.URL)
 			require.NoError(t, err)
 
+			defer resp.Body.Close()
 			assert.Equal(t, http.StatusOK, resp.StatusCode)
 			assert.Equal(t, test.expectedProto, resp.Proto)
 		})
@@ -752,13 +692,13 @@ func TestDisableHTTP2(t *testing.T) {
 
 // fakeSpiffePKI simulates a SPIFFE aware PKI and allows generating multiple valid SVIDs.
 type fakeSpiffePKI struct {
-	caPrivateKey *rsa.PrivateKey
+	caPrivateKey *mldsa.PrivateKey
 
 	bundle *x509bundle.Bundle
 }
 
 func newFakeSpiffePKI(trustDomain spiffeid.TrustDomain) (fakeSpiffePKI, error) {
-	caPrivateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	caPrivateKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		return fakeSpiffePKI{}, err
 	}
@@ -805,7 +745,7 @@ func newFakeSpiffePKI(trustDomain spiffeid.TrustDomain) (fakeSpiffePKI, error) {
 }
 
 func (f *fakeSpiffePKI) genSVID(id spiffeid.ID) (*x509svid.SVID, error) {
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	privateKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		return nil, err
 	}
@@ -816,15 +756,13 @@ func (f *fakeSpiffePKI) genSVID(id spiffeid.ID) (*x509svid.SVID, error) {
 		NotBefore:    time.Now(),
 		NotAfter:     time.Now().Add(time.Hour),
 		SubjectKeyId: []byte("svid"),
-		KeyUsage: x509.KeyUsageKeyEncipherment |
-			x509.KeyUsageKeyAgreement |
-			x509.KeyUsageDigitalSignature,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{
 			x509.ExtKeyUsageServerAuth,
 			x509.ExtKeyUsageClientAuth,
 		},
 		BasicConstraintsValid: true,
-		PublicKey:             privateKey.PublicKey,
+		PublicKey:             privateKey.Public(),
 	}
 
 	certDER, err := x509.CreateCertificate(
@@ -838,12 +776,22 @@ func (f *fakeSpiffePKI) genSVID(id spiffeid.ID) (*x509svid.SVID, error) {
 		return nil, err
 	}
 
-	keyPKCS8, err := x509.MarshalPKCS8PrivateKey(privateKey)
+	// go-spiffe v2.6.0 ParseRaw only recognizes classical private key
+	// types. Verify the signed SVID and its ML-DSA key before serving it.
+	leaf, err := x509.ParseCertificate(certDER)
 	if err != nil {
 		return nil, err
 	}
-
-	return x509svid.ParseRaw(certDER, keyPKCS8)
+	chain := []*x509.Certificate{leaf}
+	verifiedID, _, err := x509svid.Verify(chain, f.bundle)
+	if err != nil {
+		return nil, err
+	}
+	pub, ok := leaf.PublicKey.(*mldsa.PublicKey)
+	if !ok || !pub.Equal(privateKey.Public()) || verifiedID != id {
+		return nil, errors.New("SPIFFE fixture identity or public key mismatch")
+	}
+	return &x509svid.SVID{Certificates: chain, PrivateKey: privateKey, ID: verifiedID}, nil
 }
 
 // fakeSpiffeSource allows retrieving statically an SVID and its associated bundle.
