@@ -6,7 +6,8 @@ trap 'rm -f "$work/pins.mod" "$work/pins.sum"; rmdir "$work"' EXIT
 cp go.mod "$work/pins.mod"
 cp go.sum "$work/pins.sum"
 vanity='hanzo.ai/*,zap-proto.io/*'
-factory='github.com/hanzoai/*,github.com/hanzozt/*,lux.network/*'
+# Public Lux pins match the Go checksum log. Direct Git may synthesize a different go.mod.
+factory='github.com/hanzoai/*,github.com/hanzozt/*'
 private="$vanity,$factory,github.com/hanzo-inc/*,github.com/hanzo-ds/*"
 # Do not inherit CI auth headers, Git URL rewrites, netrc or proxy fallbacks.
 modules() {
@@ -36,6 +37,6 @@ pins=$(awk '$1=="require" {sub(/^require[[:space:]]+/, "")}
 modules GOPROXY=https://pkg.hanzo.ai/v1/packages/hanzoai/go GONOPROXY=none 'GOVCS=*:off' \
     go mod download -modfile="$work/pins.mod" $pins
 modules GOPROXY=https://proxy.golang.org GONOPROXY="$private" \
-    'GOVCS=github.com/hanzoai:git,github.com/hanzozt:git,lux.network:git,*:off' \
+    'GOVCS=github.com/hanzoai:git,github.com/hanzozt:git,*:off' \
     go mod download -modfile="$work/pins.mod"
 modules GOPROXY=off GONOPROXY=none 'GOVCS=*:off' go mod verify -modfile="$work/pins.mod"
