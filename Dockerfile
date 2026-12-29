@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- Stage 1: Build WebUI dashboard ----
-FROM --platform=$BUILDPLATFORM node:24-alpine3.22 AS webui
+FROM --platform=$BUILDPLATFORM node:24-alpine3.22@sha256:191c9f0080fcbbc6547a85dc0ff7988072214a355aabdc1d2ec55a7dae5eea8a AS webui
 
 RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
 
@@ -12,31 +12,29 @@ COPY webui/ ./
 RUN pnpm build
 
 # ---- Stage 2: Build Go binary ----
-FROM --platform=$BUILDPLATFORM ghcr.io/hanzoai/mirror/golang:1.27.1-alpine@sha256:cf6fca6641884b8433441b2b0652976f975e1d0fdd26d177eaaf8596087f3125 AS builder
-# go.mod pins the toolchain. The golang base image sets GOTOOLCHAIN=local,
-# which turns a `go` directive newer than the image into a hard build
-# failure instead of a download.
-ENV GOTOOLCHAIN=auto
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
+ENV GOTOOLCHAIN=local
 
 RUN apk add --no-cache git tzdata ca-certificates
 
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=v0.1.0
+ARG VERSION=v1.10.37
 
 WORKDIR /src
-# github.com/hanzoai/gateway/v2 is private and fetched via authenticated git (gh_token secret).
-ENV GOPRIVATE=hanzo.ai/*,zap-proto.io/*,github.com/hanzoai/*,github.com/luxfi/*
+# Public source on Factory includes revisions absent from the GitHub mirror.
+# The checked-in module sums pin the same bytes in CI and the image build.
+ENV GOPRIVATE=hanzo.ai/*,zap-proto.io/*,github.com/hanzoai/*,github.com/hanzozt/*,github.com/luxfi/* \
+    GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0=url.https://factory.hanzo.ai/hanzoai/.insteadOf \
+    GIT_CONFIG_VALUE_0=https://github.com/hanzoai/ \
+    GIT_CONFIG_KEY_1=url.https://factory.hanzo.ai/hanzozt/.insteadOf \
+    GIT_CONFIG_VALUE_1=https://github.com/hanzozt/ \
+    GIT_TERMINAL_PROMPT=0
 # Copy go.mod, go.sum, and the local replace target first for layer caching.
 COPY go.mod go.sum ./
 COPY pkg/config/dynamic/ext/ ./pkg/config/dynamic/ext/
-RUN --mount=type=secret,id=gh_token \
-    --mount=type=cache,target=/go/pkg/mod \
-    if [ -s /run/secrets/gh_token ]; then \
-      export GIT_CONFIG_COUNT=1 \
-             GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/gh_token)@github.com/.insteadOf" \
-             GIT_CONFIG_VALUE_0="https://github.com/"; \
-    fi; \
+RUN --mount=type=cache,target=/go/pkg/mod \
     go mod download
 
 # Copy full source.
@@ -44,15 +42,9 @@ COPY . .
 # Overlay built webui assets.
 COPY --from=webui /src/webui/static ./webui/static
 
-RUN --mount=type=secret,id=gh_token \
-    --mount=type=cache,target=/go/pkg/mod \
+RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    if [ -s /run/secrets/gh_token ]; then \
-      export GIT_CONFIG_COUNT=1 \
-             GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/gh_token)@github.com/.insteadOf" \
-             GIT_CONFIG_VALUE_0="https://github.com/"; \
-    fi; \
-    GOEXPERIMENT=jsonv2 CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
+    GOEXPERIMENT=jsonv2 CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -mod=readonly \
     -ldflags="-w -s \
       -X hanzo.ai/ingress/pkg/version.Version=${VERSION} \
       -X hanzo.ai/ingress/pkg/version.Codename=hanzo \
