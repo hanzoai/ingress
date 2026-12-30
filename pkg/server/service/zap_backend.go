@@ -19,6 +19,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
@@ -75,10 +78,14 @@ const (
 	hanzoPQTLSDIR            = "HANZO_PQ_TLS_DIR"
 	defaultPQTLSDIR          = "/etc/hanzo/pq-tls"
 
-	ingressRequirePQEnv        = "INGRESS_REQUIRE_PQ"
-	hanzoZapRequirePQEnv       = "HANZO_ZAP_REQUIRE_PQ"
-	edgeRequirePQEnv           = "EDGE_REQUIRE_PQ"
-	ingressDenyLoopbackHTTPEnv = "INGRESS_DENY_LOOPBACK_HTTP"
+	ingressRequirePQEnv          = "INGRESS_REQUIRE_PQ"
+	hanzoZapRequirePQEnv         = "HANZO_ZAP_REQUIRE_PQ"
+	edgeRequirePQEnv             = "EDGE_REQUIRE_PQ"
+	ingressAllowPlaintextHTTPEnv = "INGRESS_ALLOW_PLAINTEXT_HTTP"
+	edgeAllowPlaintextHTTPEnv    = "EDGE_ALLOW_PLAINTEXT_HTTP"
+	ingressDenyLoopbackHTTPEnv   = "INGRESS_DENY_LOOPBACK_HTTP"
+	hanzoAllowHybridCryptoEnv    = "HANZO_ALLOW_HYBRID_CRYPTO"
+	hanzoAllowLegacyCryptoEnv    = "HANZO_ALLOW_LEGACY_CRYPTO"
 
 	zapScheme         = "zap"
 	zapsScheme        = "zaps"
@@ -100,16 +107,44 @@ const (
 // oversized request OOM the ingress. 64 MiB is generous for API backends.
 const defaultMaxZapBodyBytes int64 = 64 << 20
 
-// ErrPlaintextHTTPForbidden is returned fail-closed when INGRESS_REQUIRE_PQ,
-// HANZO_ZAP_REQUIRE_PQ, or EDGE_REQUIRE_PQ is enabled and a request attempts
-// to dial a plaintext HTTP backend.
+// ErrPlaintextHTTPForbidden is returned fail-closed when Strict Pure-PQ
+// transport enforcement is active (the default) and a request attempts to dial
+// a non-loopback plaintext HTTP backend. Explicit opt-in via
+// INGRESS_ALLOW_PLAINTEXT_HTTP=true, EDGE_ALLOW_PLAINTEXT_HTTP=true, or
+// INGRESS_REQUIRE_PQ=false / HANZO_ZAP_REQUIRE_PQ=false / EDGE_REQUIRE_PQ=false
+// is required to permit non-loopback plaintext HTTP.
 var ErrPlaintextHTTPForbidden = errors.New("zap-backend: plaintext HTTP backend forbidden when PQ transport is required")
+
+// ErrP256Forbidden is returned unconditionally whenever NIST P-256
+// (secp256r1 / tls.CurveP256 / tls.SecP256r1MLKEM768 / elliptic.P256()) is
+// configured, offered, or negotiated — even if HANZO_ALLOW_HYBRID_CRYPTO=true
+// or HANZO_ALLOW_LEGACY_CRYPTO=true is set.
+var ErrP256Forbidden = errors.New("zap-backend: NIST P-256 (secp256r1) is strictly banned unconditionally")
+
+// zapCryptoPolicy controls optional non-Pure-PQ crypto opt-ins.
+// The zero value is Strict Pure-PQ (ML-KEM-1024 + FIPS 204 ML-DSA only).
+// NIST P-256 is strictly banned unconditionally in ALL modes.
+type zapCryptoPolicy struct {
+	allowHybrid bool // HANZO_ALLOW_HYBRID_CRYPTO=true (adds X25519MLKEM768)
+	allowLegacy bool // HANZO_ALLOW_LEGACY_CRYPTO=true (adds X25519, CurveP384; NEVER P-256)
+}
+
+func zapCryptoPolicyFromEnv() zapCryptoPolicy {
+	return zapCryptoPolicy{
+		allowHybrid: allowHybridCryptoFromEnv(),
+		allowLegacy: allowLegacyCryptoFromEnv(),
+	}
+}
+
+func (p zapCryptoPolicy) isStrictPurePQ() bool {
+	return !p.allowHybrid && !p.allowLegacy
+}
 
 // zapBackendRoundTripper routes requests to Pure-PQ mTLS 1.3 ZAP when the
 // request uses a zap:// or zap+pq:// scheme (or matches INGRESS_ZAP_BACKENDS);
 // everything else is delegated unchanged to the wrapped RoundTripper (or
-// rejected fail-closed when requirePQ is enabled and the backend uses
-// plaintext HTTP).
+// rejected fail-closed when requirePQ is enabled — the default — and the
+// backend uses non-loopback plaintext HTTP).
 type zapBackendRoundTripper struct {
 	next             http.RoundTripper
 	allowlist        map[string]struct{}
@@ -117,11 +152,12 @@ type zapBackendRoundTripper struct {
 	nativeAllow      map[string]struct{} // host:port entries speaking zero-JSON native ZAP (zap+native:// / zap+native+pq://)
 	nativePorts      map[string]struct{}
 	portsOnce        sync.Once
-	nativeDefault    bool        // INGRESS_ZAP_PROTOCOL=native routes all allowlisted backends via zero-JSON native ZAP
-	requirePQ        bool        // INGRESS_REQUIRE_PQ / HANZO_ZAP_REQUIRE_PQ / EDGE_REQUIRE_PQ
-	denyLoopbackHTTP bool        // INGRESS_DENY_LOOPBACK_HTTP
-	tlsConfig        *tls.Config // Pure-PQ mTLS 1.3 config (MLKEM1024 + ML-DSA)
-	initErr          error       // fail-closed error if Pure-PQ TLS config parsing failed (applies only to ZAP requests)
+	nativeDefault    bool            // INGRESS_ZAP_PROTOCOL=native routes all allowlisted backends via zero-JSON native ZAP
+	requirePQ        bool            // Default true; opt out via INGRESS_ALLOW_PLAINTEXT_HTTP / EDGE_ALLOW_PLAINTEXT_HTTP / *_REQUIRE_PQ=false
+	denyLoopbackHTTP bool            // INGRESS_DENY_LOOPBACK_HTTP
+	cryptoPolicy     zapCryptoPolicy // Default strict Pure-PQ; opt in via HANZO_ALLOW_HYBRID_CRYPTO / HANZO_ALLOW_LEGACY_CRYPTO
+	tlsConfig        *tls.Config     // Hardened TLS 1.3 config (Pure-PQ by default; P-256 always banned)
+	initErr          error           // fail-closed error if TLS config parsing/validation failed (applies only to ZAP requests)
 	maxBody          int64
 	streamClients    sync.Map // host:port -> *zapStreamTransport (Pure-PQ mTLS 1.3 ALPN "zap-stream/1" striped mux)
 	nativeClients    sync.Map // host:port -> *pqNativeZapTransport (zero-JSON native Pure-PQ ZAP)
@@ -186,18 +222,21 @@ func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) h
 	nativeDefault := strings.EqualFold(strings.TrimSpace(os.Getenv(zapProtocolEnv)), "native")
 	requirePQ := requirePQFromEnv()
 	denyLoopbackHTTP := denyLoopbackHTTPFromEnv()
+	cryptoPolicy := zapCryptoPolicyFromEnv()
 	if requirePQ {
 		log.Info().
 			Bool("deny_loopback_http", denyLoopbackHTTP).
+			Bool("allow_hybrid_crypto", cryptoPolicy.allowHybrid).
+			Bool("allow_legacy_crypto", cryptoPolicy.allowLegacy).
 			Msg("[ZAP-BACKEND] zero-plaintext-HTTP enforcement active (require_pq=true)")
 	}
 	var base *tls.Config
 	if len(baseTLS) > 0 {
 		base = baseTLS[0]
 	}
-	tlsCfg, initErr := loadZapPurePQTLSConfig(base)
+	tlsCfg, initErr := loadZapTLSConfigForPolicy(base, cryptoPolicy)
 	if initErr != nil && len(allow) > 0 {
-		log.Error().Err(initErr).Msg("[ZAP-BACKEND] failed to load Pure-PQ TLS config (failing closed for ZAP backends)")
+		log.Error().Err(initErr).Msg("[ZAP-BACKEND] failed to load PQ TLS config (failing closed for ZAP backends)")
 	}
 
 	rt := &zapBackendRoundTripper{
@@ -209,6 +248,7 @@ func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) h
 		nativeDefault:    nativeDefault,
 		requirePQ:        requirePQ,
 		denyLoopbackHTTP: denyLoopbackHTTP,
+		cryptoPolicy:     cryptoPolicy,
 		tlsConfig:        tlsCfg,
 		initErr:          initErr,
 		maxBody:          parseMaxBody(os.Getenv(zapMaxBodyEnv)),
@@ -218,9 +258,24 @@ func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) h
 }
 
 func requirePQFromEnv() bool {
-	return parseEnvBool(os.Getenv(ingressRequirePQEnv)) ||
-		parseEnvBool(os.Getenv(hanzoZapRequirePQEnv)) ||
-		parseEnvBool(os.Getenv(edgeRequirePQEnv))
+	if parseEnvBool(os.Getenv(ingressAllowPlaintextHTTPEnv)) ||
+		parseEnvBool(os.Getenv(edgeAllowPlaintextHTTPEnv)) {
+		return false
+	}
+	for _, key := range []string{ingressRequirePQEnv, hanzoZapRequirePQEnv, edgeRequirePQEnv} {
+		if val, ok := parseEnvBoolState(os.Getenv(key)); ok {
+			return val
+		}
+	}
+	return true
+}
+
+func allowHybridCryptoFromEnv() bool {
+	return parseEnvBool(os.Getenv(hanzoAllowHybridCryptoEnv))
+}
+
+func allowLegacyCryptoFromEnv() bool {
+	return parseEnvBool(os.Getenv(hanzoAllowLegacyCryptoEnv))
 }
 
 func denyLoopbackHTTPFromEnv() bool {
@@ -292,11 +347,18 @@ func (z *zapBackendRoundTripper) enforceRequirePQ(req *http.Request) error {
 }
 
 func parseEnvBool(raw string) bool {
+	val, _ := parseEnvBoolState(raw)
+	return val
+}
+
+func parseEnvBoolState(raw string) (val bool, set bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "1", "true", "yes", "on":
-		return true
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
 	default:
-		return false
+		return false, false
 	}
 }
 
@@ -373,20 +435,242 @@ func parseZapBackendSpec(raw string) (addr string, isPQ, isPurePQ, isNative bool
 	}
 }
 
+// isBannedP256Curve reports whether c is NIST P-256 (secp256r1) or a P-256
+// hybrid KEM. NIST P-256 is strictly banned unconditionally in all modes.
+func isBannedP256Curve(c tls.CurveID) bool {
+	return c == tls.CurveP256 || c == tls.SecP256r1MLKEM768
+}
+
+// isBannedP256PublicKey reports whether pub uses NIST P-256 (elliptic.P256() /
+// ecdh.P256()).
+func isBannedP256PublicKey(pub any) bool {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		return k != nil && k.Curve == elliptic.P256()
+	case *ecdh.PublicKey:
+		return k != nil && k.Curve() == ecdh.P256()
+	default:
+		return false
+	}
+}
+
+func checkCertNoP256(cert *x509.Certificate, label string) error {
+	if cert == nil {
+		return nil
+	}
+	if isBannedP256PublicKey(cert.PublicKey) {
+		return fmt.Errorf("%w: %s uses NIST P-256 (elliptic.P256())", ErrP256Forbidden, label)
+	}
+	return nil
+}
+
+func checkRawCertChainNoP256(chain [][]byte, label string) error {
+	for i, der := range chain {
+		parsed, err := x509.ParseCertificate(der)
+		if err != nil {
+			return fmt.Errorf("%w: parse %s[%d]: %v", ErrP256Forbidden, label, i, err)
+		}
+		if err := checkCertNoP256(parsed, fmt.Sprintf("%s[%d]", label, i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkTLSCertNoP256(cert *tls.Certificate, label string) error {
+	if cert == nil {
+		return nil
+	}
+	if len(cert.Certificate) > 0 {
+		return checkRawCertChainNoP256(cert.Certificate, label)
+	}
+	if cert.Leaf != nil {
+		return checkCertNoP256(cert.Leaf, label)
+	}
+	return nil
+}
+
+func checkTLSStateNoP256(st *tls.ConnectionState) error {
+	if st == nil {
+		return nil
+	}
+	if isBannedP256Curve(st.CurveID) {
+		return fmt.Errorf("%w: negotiated curve %v", ErrP256Forbidden, st.CurveID)
+	}
+	for i, cert := range st.PeerCertificates {
+		if err := checkCertNoP256(cert, fmt.Sprintf("peer certificate[%d]", i)); err != nil {
+			return err
+		}
+	}
+	for ci, chain := range st.VerifiedChains {
+		for i, cert := range chain {
+			if err := checkCertNoP256(cert, fmt.Sprintf("verified chain[%d][%d]", ci, i)); err != nil {
+				return err
+			}
+		}
+	}
+	if len(st.LocalCertificate) > 0 {
+		if err := checkRawCertChainNoP256(st.LocalCertificate, "local certificate"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyZapTLSState(st *tls.ConnectionState, pol zapCryptoPolicy) error {
+	if st == nil {
+		return fmt.Errorf("%w: missing TLS connection state", zaptransport.ErrPurePQRequired)
+	}
+	if err := checkTLSStateNoP256(st); err != nil {
+		if pol.isStrictPurePQ() {
+			return fmt.Errorf("%w: %w", zaptransport.ErrPurePQRequired, err)
+		}
+		return err
+	}
+	if pol.isStrictPurePQ() {
+		return zaptransport.VerifyPurePQTLSState(st)
+	}
+	if st.Version != tls.VersionTLS13 {
+		return fmt.Errorf("%w: negotiated TLS version 0x%04x, want TLS 1.3", zaptransport.ErrPQRequired, st.Version)
+	}
+	if pol.allowLegacy {
+		switch st.CurveID {
+		case tls.MLKEM1024, tls.X25519MLKEM768, tls.X25519, tls.CurveP384:
+			return nil
+		default:
+			return fmt.Errorf("%w: negotiated curve %v not allowed (P-256 strictly banned)", zaptransport.ErrPQRequired, st.CurveID)
+		}
+	}
+	// Hybrid opt-in: MLKEM1024 or X25519MLKEM768 only (zero classical, zero P-256).
+	return zaptransport.VerifyPQTLSState(st)
+}
+
+func zapCurvePreferencesForPolicy(pol zapCryptoPolicy) []tls.CurveID {
+	switch {
+	case pol.allowLegacy:
+		// Explicit legacy opt-in: still strictly excludes CurveP256 and SecP256r1MLKEM768.
+		return []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768, tls.X25519, tls.CurveP384}
+	case pol.allowHybrid:
+		return []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+	default:
+		return []tls.CurveID{tls.MLKEM1024}
+	}
+}
+
+func zapTLSConfigForPolicy(base *tls.Config, pol zapCryptoPolicy) *tls.Config {
+	if pol.isStrictPurePQ() {
+		c := zaptransport.PurePQTLSConfig(base)
+		prevVerify := c.VerifyConnection
+		c.VerifyConnection = func(cs tls.ConnectionState) error {
+			if err := checkTLSStateNoP256(&cs); err != nil {
+				return fmt.Errorf("%w: %w", zaptransport.ErrPurePQRequired, err)
+			}
+			if prevVerify != nil {
+				return prevVerify(cs)
+			}
+			return nil
+		}
+		return c
+	}
+
+	c := base.Clone()
+	if c == nil {
+		c = &tls.Config{}
+	}
+	c.MinVersion = tls.VersionTLS13
+	c.MaxVersion = tls.VersionTLS13
+	c.CurvePreferences = zapCurvePreferencesForPolicy(pol)
+
+	certErr := validateZapCertsForPolicy(c, pol)
+	if certErr != nil {
+		if c.GetCertificate == nil {
+			c.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				return nil, certErr
+			}
+		}
+		if c.GetClientCertificate == nil {
+			c.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return nil, certErr
+			}
+		}
+	}
+	if prevGetCert := c.GetCertificate; prevGetCert != nil && certErr == nil {
+		c.GetCertificate = func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			cert, err := prevGetCert(chi)
+			if err != nil || cert == nil {
+				return cert, err
+			}
+			if err := checkTLSCertNoP256(cert, "server certificate"); err != nil {
+				return nil, err
+			}
+			return cert, nil
+		}
+	}
+	if prevGetClientCert := c.GetClientCertificate; prevGetClientCert != nil && certErr == nil {
+		c.GetClientCertificate = func(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := prevGetClientCert(cri)
+			if err != nil || cert == nil {
+				return cert, err
+			}
+			if err := checkTLSCertNoP256(cert, "client certificate"); err != nil {
+				return nil, err
+			}
+			return cert, nil
+		}
+	}
+
+	prevVerify := c.VerifyConnection
+	c.VerifyConnection = func(cs tls.ConnectionState) error {
+		if certErr != nil {
+			return certErr
+		}
+		if err := verifyZapTLSState(&cs, pol); err != nil {
+			return err
+		}
+		if prevVerify != nil {
+			return prevVerify(cs)
+		}
+		return nil
+	}
+	if prevGetCfg := c.GetConfigForClient; prevGetCfg != nil {
+		c.GetConfigForClient = func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			sub, err := prevGetCfg(chi)
+			if err != nil || sub == nil {
+				return sub, err
+			}
+			return zapTLSConfigForPolicy(sub, pol), nil
+		}
+	}
+	return c
+}
+
 func validateZapPurePQCerts(cfg *tls.Config) error {
+	return validateZapCertsForPolicy(cfg, zapCryptoPolicy{})
+}
+
+func validateZapCertsForPolicy(cfg *tls.Config, pol zapCryptoPolicy) error {
 	if cfg == nil {
 		return nil
 	}
 	for ci, cert := range cfg.Certificates {
 		if len(cert.Certificate) == 0 {
-			return fmt.Errorf("%w: zap-backend certificate[%d] has empty chain", zaptransport.ErrPurePQRequired, ci)
+			if pol.isStrictPurePQ() {
+				return fmt.Errorf("%w: zap-backend certificate[%d] has empty chain", zaptransport.ErrPurePQRequired, ci)
+			}
+			continue
 		}
 		for i, der := range cert.Certificate {
 			parsed, err := x509.ParseCertificate(der)
 			if err != nil {
 				return fmt.Errorf("%w: zap-backend parse certificate[%d][%d]: %v", zaptransport.ErrPurePQRequired, ci, i, err)
 			}
-			if !zaptransport.IsPQCert(parsed) {
+			if err := checkCertNoP256(parsed, fmt.Sprintf("zap-backend certificate[%d][%d]", ci, i)); err != nil {
+				if pol.isStrictPurePQ() {
+					return fmt.Errorf("%w: %w", zaptransport.ErrPurePQRequired, err)
+				}
+				return err
+			}
+			if pol.isStrictPurePQ() && !zaptransport.IsPQCert(parsed) {
 				return fmt.Errorf("%w: zap-backend certificate[%d][%d] uses %v/%v, want FIPS 204 ML-DSA",
 					zaptransport.ErrPurePQRequired, ci, i, parsed.PublicKeyAlgorithm, parsed.SignatureAlgorithm)
 			}
@@ -396,6 +680,10 @@ func validateZapPurePQCerts(cfg *tls.Config) error {
 }
 
 func validateZapPurePQCA(ca string) error {
+	return validateZapCAForPolicy(ca, zapCryptoPolicy{})
+}
+
+func validateZapCAForPolicy(ca string, pol zapCryptoPolicy) error {
 	if ca == "" {
 		return nil
 	}
@@ -421,7 +709,13 @@ func validateZapPurePQCA(ca string) error {
 		if err != nil {
 			return fmt.Errorf("%w: zap-backend parse CA cert[%d]: %v", zaptransport.ErrPurePQRequired, found, err)
 		}
-		if !zaptransport.IsPQCert(parsed) {
+		if err := checkCertNoP256(parsed, fmt.Sprintf("zap-backend CA cert[%d]", found)); err != nil {
+			if pol.isStrictPurePQ() {
+				return fmt.Errorf("%w: %w", zaptransport.ErrPurePQRequired, err)
+			}
+			return err
+		}
+		if pol.isStrictPurePQ() && !zaptransport.IsPQCert(parsed) {
 			return fmt.Errorf("%w: zap-backend CA cert[%d] uses %v/%v, want FIPS 204 ML-DSA",
 				zaptransport.ErrPurePQRequired, found, parsed.PublicKeyAlgorithm, parsed.SignatureAlgorithm)
 		}
@@ -443,6 +737,10 @@ func firstNonEmptyEnv(keys ...string) string {
 }
 
 func loadZapPurePQTLSConfig(fallback *tls.Config) (*tls.Config, error) {
+	return loadZapTLSConfigForPolicy(fallback, zapCryptoPolicy{})
+}
+
+func loadZapTLSConfigForPolicy(fallback *tls.Config, pol zapCryptoPolicy) (*tls.Config, error) {
 	ca := firstNonEmptyEnv(zapTLSCAEnv, hanzoZAPTLSCAEnv)
 	cert := firstNonEmptyEnv(zapTLSCertEnv, hanzoZAPTLSCertEnv)
 	key := firstNonEmptyEnv(zapTLSKeyEnv, hanzoZAPTLSKeyEnv)
@@ -465,10 +763,10 @@ func loadZapPurePQTLSConfig(fallback *tls.Config) (*tls.Config, error) {
 		if fallback == nil {
 			return nil, nil
 		}
-		if err := validateZapPurePQCerts(fallback); err != nil {
+		if err := validateZapCertsForPolicy(fallback, pol); err != nil {
 			return nil, err
 		}
-		return zaptransport.PurePQTLSConfig(fallback), nil
+		return zapTLSConfigForPolicy(fallback, pol), nil
 	}
 	if (cert == "") != (key == "") {
 		return nil, errors.New("zap-backend: INGRESS_ZAP_TLS_CERT and INGRESS_ZAP_TLS_KEY must both be set")
@@ -489,13 +787,13 @@ func loadZapPurePQTLSConfig(fallback *tls.Config) (*tls.Config, error) {
 	}
 	base.ServerName = serverName
 
-	if err := validateZapPurePQCerts(base); err != nil {
+	if err := validateZapCertsForPolicy(base, pol); err != nil {
 		return nil, err
 	}
-	if err := validateZapPurePQCA(ca); err != nil {
+	if err := validateZapCAForPolicy(ca, pol); err != nil {
 		return nil, err
 	}
-	return zaptransport.PurePQTLSConfig(base), nil
+	return zapTLSConfigForPolicy(base, pol), nil
 }
 
 func pqBundlePresent(dir string) bool {
@@ -676,7 +974,7 @@ func (z *zapBackendRoundTripper) streamTransportFor(addr string) *zapStreamTrans
 	if v, ok := z.streamClients.Load(addr); ok {
 		return v.(*zapStreamTransport)
 	}
-	t := newZapStreamTransport(addr, z.tlsConfig, z.maxBody)
+	t := newZapStreamTransportWithPolicy(addr, z.tlsConfig, z.maxBody, z.cryptoPolicy)
 	actual, _ := z.streamClients.LoadOrStore(addr, t)
 	return actual.(*zapStreamTransport)
 }
@@ -686,7 +984,7 @@ func (z *zapBackendRoundTripper) nativeTransportFor(addr string) *pqNativeZapTra
 	if v, ok := z.nativeClients.Load(addr); ok {
 		return v.(*pqNativeZapTransport)
 	}
-	t := newPQNativeZapTransport(addr, z.tlsConfig, z.maxBody)
+	t := newPQNativeZapTransportWithPolicy(addr, z.tlsConfig, z.maxBody, z.cryptoPolicy)
 	actual, _ := z.nativeClients.LoadOrStore(addr, t)
 	return actual.(*pqNativeZapTransport)
 }
@@ -721,6 +1019,7 @@ func zapExpired(until time.Time) bool {
 type pqZapTransport struct {
 	addr         string
 	tlsConfig    *tls.Config
+	cryptoPolicy zapCryptoPolicy
 	dialTimeout  time.Duration
 	readTimeout  time.Duration
 	writeTimeout time.Duration
@@ -732,12 +1031,17 @@ type pqZapTransport struct {
 }
 
 func newPQZapTransport(addr string, base *tls.Config, maxBody int64) *pqZapTransport {
+	return newPQZapTransportWithPolicy(addr, base, maxBody, zapCryptoPolicy{})
+}
+
+func newPQZapTransportWithPolicy(addr string, base *tls.Config, maxBody int64, pol zapCryptoPolicy) *pqZapTransport {
 	if maxBody <= 0 {
 		maxBody = defaultMaxZapBodyBytes
 	}
 	return &pqZapTransport{
 		addr:         addr,
-		tlsConfig:    zaptransport.PurePQTLSConfig(base),
+		tlsConfig:    zapTLSConfigForPolicy(base, pol),
+		cryptoPolicy: pol,
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
 		writeTimeout: defaultZapWriteTimeout,
@@ -764,7 +1068,7 @@ func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error)
 		abortZapConn(pc.c)
 	}
 
-	cfg := zaptransport.PurePQTLSConfig(t.tlsConfig)
+	cfg := zapTLSConfigForPolicy(t.tlsConfig, t.cryptoPolicy)
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
 		if host, _, err := net.SplitHostPort(t.addr); err == nil && host != "" {
 			cfg.ServerName = host
@@ -795,7 +1099,7 @@ func (t *pqZapTransport) acquireConn(ctx context.Context) (*pqPooledConn, error)
 		return nil, err
 	}
 	st := tc.ConnectionState()
-	if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
+	if err := verifyZapTLSState(&st, t.cryptoPolicy); err != nil {
 		_ = tc.Close()
 		return nil, err
 	}

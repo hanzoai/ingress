@@ -56,6 +56,7 @@ const (
 type zapStreamTransport struct {
 	addr         string
 	tlsConfig    *tls.Config
+	cryptoPolicy zapCryptoPolicy
 	lanes        int
 	dialTimeout  time.Duration
 	readTimeout  time.Duration
@@ -70,12 +71,17 @@ type zapStreamTransport struct {
 }
 
 func newZapStreamTransport(addr string, base *tls.Config, maxBody int64) *zapStreamTransport {
+	return newZapStreamTransportWithPolicy(addr, base, maxBody, zapCryptoPolicy{})
+}
+
+func newZapStreamTransportWithPolicy(addr string, base *tls.Config, maxBody int64, pol zapCryptoPolicy) *zapStreamTransport {
 	if maxBody <= 0 {
 		maxBody = defaultMaxZapBodyBytes
 	}
 	return &zapStreamTransport{
 		addr:         addr,
-		tlsConfig:    zaptransport.PurePQTLSConfig(base),
+		tlsConfig:    zapTLSConfigForPolicy(base, pol),
+		cryptoPolicy: pol,
 		lanes:        zaptransport.DefaultLanes(),
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
@@ -86,7 +92,7 @@ func newZapStreamTransport(addr string, base *tls.Config, maxBody int64) *zapStr
 }
 
 func (t *zapStreamTransport) purePQConfig(requireStreamALPN bool) *tls.Config {
-	cfg := zaptransport.PurePQTLSConfig(t.tlsConfig)
+	cfg := zapTLSConfigForPolicy(t.tlsConfig, t.cryptoPolicy)
 	cfg.NextProtos = []string{ZapStreamALPN}
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
 		if host, _, err := net.SplitHostPort(t.addr); err == nil && host != "" {
@@ -290,7 +296,7 @@ func (t *zapStreamTransport) dialPurePQStreamLane(ctx context.Context, cfg *tls.
 		return nil, err
 	}
 	st := tc.ConnectionState()
-	if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
+	if err := verifyZapTLSState(&st, t.cryptoPolicy); err != nil {
 		_ = tc.Close()
 		return nil, err
 	}
@@ -329,7 +335,7 @@ func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context, until time.
 		return nil, nil, fmt.Errorf("zap-backend: pure-pq handshake %s: %w", t.addr, err)
 	}
 	st := tc0.ConnectionState()
-	if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
+	if err := verifyZapTLSState(&st, t.cryptoPolicy); err != nil {
 		_ = tc0.Close()
 		return nil, nil, fmt.Errorf("zap-backend: pure-pq verify %s: %w", t.addr, err)
 	}
@@ -371,7 +377,7 @@ func (t *zapStreamTransport) dialFirstAndStripe(ctx context.Context, until time.
 		// Rolling-upgrade compatibility: backend verified 100% Pure-PQ
 		// (MLKEM1024 + ML-DSA) but did not advertise zap-stream/1 yet.
 		// Reuse tc0 directly inside pqZapTransport without wasting a handshake.
-		leg := newPQZapTransport(t.addr, t.tlsConfig, t.maxBody)
+		leg := newPQZapTransportWithPolicy(t.addr, t.tlsConfig, t.maxBody, t.cryptoPolicy)
 		leg.dialTimeout = t.dialTimeout
 		leg.readTimeout = t.readTimeout
 		leg.writeTimeout = t.writeTimeout

@@ -25,7 +25,6 @@ import (
 	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	zaplib "lux.network/zap"
 	"lux.network/zap/handshake"
-	zaptransport "zap-proto.io/go/transport"
 	zaphttp "zap-proto.io/http"
 )
 
@@ -65,6 +64,7 @@ type nativePQPooledConn struct {
 type pqNativeZapTransport struct {
 	addr         string
 	tlsConfig    *tls.Config
+	cryptoPolicy zapCryptoPolicy
 	wrapPQ       *wrapPQConfig // optional lux.network/zap v1.2.14 WrapPQ handshake config
 	dialTimeout  time.Duration
 	readTimeout  time.Duration
@@ -84,12 +84,17 @@ type wrapPQConfig struct {
 }
 
 func newPQNativeZapTransport(addr string, base *tls.Config, maxBody int64) *pqNativeZapTransport {
+	return newPQNativeZapTransportWithPolicy(addr, base, maxBody, zapCryptoPolicy{})
+}
+
+func newPQNativeZapTransportWithPolicy(addr string, base *tls.Config, maxBody int64, pol zapCryptoPolicy) *pqNativeZapTransport {
 	if maxBody <= 0 {
 		maxBody = defaultMaxZapBodyBytes
 	}
 	return &pqNativeZapTransport{
 		addr:         addr,
-		tlsConfig:    zaptransport.PurePQTLSConfig(base),
+		tlsConfig:    zapTLSConfigForPolicy(base, pol),
+		cryptoPolicy: pol,
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
 		writeTimeout: defaultZapWriteTimeout,
@@ -177,7 +182,7 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 		}, nil
 	}
 
-	cfg := zaptransport.PurePQTLSConfig(t.tlsConfig)
+	cfg := zapTLSConfigForPolicy(t.tlsConfig, t.cryptoPolicy)
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
 		if host, _, err := net.SplitHostPort(t.addr); err == nil && host != "" {
 			cfg.ServerName = host
@@ -197,7 +202,7 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 		return nil, err
 	}
 	st := tc.ConnectionState()
-	if err := zaptransport.VerifyPurePQTLSState(&st); err != nil {
+	if err := verifyZapTLSState(&st, t.cryptoPolicy); err != nil {
 		_ = tc.Close()
 		return nil, err
 	}
