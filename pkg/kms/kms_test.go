@@ -1,14 +1,17 @@
 package kms
 
 import (
+	"bufio"
 	"context"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -20,10 +23,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/valyala/fasthttp"
+	gwedge "github.com/hanzoai/gateway/v2/edge"
 	ingressfabric "hanzo.ai/ingress/pkg/fabric"
+	zaplib "lux.network/zap"
 	zaptransport "zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 )
 
 // fakeKMS answers the two calls the client makes, and records what it was
@@ -307,39 +310,77 @@ func TestClient_GetOverPurePQZAPFabric(t *testing.T) {
 		Certificates: []tls.Certificate{srvPair},
 		ClientCAs:    caPool,
 		ClientAuth:   tls.RequireAndVerifyClientCert,
-		NextProtos:   []string{zapStreamALPN},
 	})
+	t.Cleanup(func() { _ = pqLn.Close() })
 
 	wantSeal := strings.Repeat("ab", 32)
-	srv := zaptransport.ServeStream(pqLn, nil, func(method uint32, init []byte, s zaptransport.Stream) {
-		if method != zapStreamMethodHTTP {
-			return
-		}
-		var ctx fasthttp.RequestCtx
-		if err := zaphttp.UnmarshalRequest(init, &ctx.Request); err != nil {
-			return
-		}
-		switch string(ctx.Path()) {
-		case "/v1/kms/auth/login":
-			ctx.SetStatusCode(fasthttp.StatusOK)
-			ctx.Response.Header.Set("Content-Type", "application/json")
-			ctx.SetBodyString(`{"accessToken":"zap-pq-token"}`)
-		case "/v1/kms/secrets/ingress/" + AccountSeal:
-			if string(ctx.Request.Header.Peek("Authorization")) != "Bearer zap-pq-token" {
-				ctx.SetStatusCode(fasthttp.StatusUnauthorized)
-				break
+	go func() {
+		for {
+			conn, aerr := pqLn.Accept()
+			if aerr != nil {
+				return
 			}
-			ctx.SetStatusCode(fasthttp.StatusOK)
-			ctx.Response.Header.Set("Content-Type", "application/json")
-			ctx.SetBodyString(`{"secret":{"value":"` + wantSeal + `"}}`)
-		default:
-			ctx.SetStatusCode(fasthttp.StatusNotFound)
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				br := bufio.NewReader(c)
+				var lenHdr [4]byte
+				if _, rerr := io.ReadFull(br, lenHdr[:]); rerr != nil {
+					return
+				}
+				n := binary.BigEndian.Uint32(lenHdr[:])
+				if n == 0 || n > zapMaxFrameSize {
+					return
+				}
+				buf := make([]byte, n)
+				if _, rerr := io.ReadFull(br, buf); rerr != nil {
+					return
+				}
+				reqMsg, perr := zaplib.Parse(buf)
+				if perr != nil {
+					return
+				}
+				opReq, rerr := gwedge.ReadOpRequest(reqMsg)
+				if rerr != nil {
+					return
+				}
+				_, rawTarget, _ := strings.Cut(opReq.OpID, " ")
+				reqPath, _, _ := strings.Cut(rawTarget, "?")
+				var authHdr string
+				for _, kv := range opReq.Headers {
+					if strings.EqualFold(kv.Key, "Authorization") {
+						authHdr = kv.Value
+						break
+					}
+				}
+				resp := gwedge.OpResponse{
+					Headers: []gwedge.HeaderPair{{Key: "Content-Type", Value: "application/json"}},
+				}
+				switch reqPath {
+				case "/v1/kms/auth/login":
+					resp.Status = http.StatusOK
+					resp.Payload = []byte(`{"accessToken":"zap-pq-token"}`)
+				case "/v1/kms/secrets/ingress/" + AccountSeal:
+					if authHdr != "Bearer zap-pq-token" {
+						resp.Status = http.StatusUnauthorized
+						break
+					}
+					resp.Status = http.StatusOK
+					resp.Payload = []byte(`{"secret":{"value":"` + wantSeal + `"}}`)
+				default:
+					resp.Status = http.StatusNotFound
+				}
+				respMsg, berr := gwedge.BuildOpResponse(resp)
+				if berr != nil {
+					return
+				}
+				rawResp := respMsg.Bytes()
+				var rh [4]byte
+				binary.BigEndian.PutUint32(rh[:], uint32(len(rawResp)))
+				_, _ = c.Write(rh[:])
+				_, _ = c.Write(rawResp)
+			}(conn)
 		}
-		if frame, merr := zaphttp.MarshalResponse(&ctx.Response); merr == nil {
-			_ = s.Send(frame)
-		}
-	})
-	t.Cleanup(func() { _ = srv.Close() })
+	}()
 
 	var (
 		mu       sync.Mutex
