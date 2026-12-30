@@ -17,8 +17,6 @@ theme:
   product: proxy
   language: en
   include_sidebar: true
-  favicon: assets/img/traefikproxy-icon-color.png
-  logo: assets/img/traefikproxy-vertical-logo-color.svg
   feature:
     tabs: false
   features:
