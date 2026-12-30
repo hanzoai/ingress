@@ -266,8 +266,8 @@ func (shc *ServiceHealthChecker) executeHealthCheck(ctx context.Context, config 
 	}
 }
 
-// checkHealthZAP performs a Pure-PQ ZAP health check via shc.client (which
-// routes zap*:// targets over zap-proto.io/go/transport + zap-proto.io/http).
+// checkHealthZAP performs a Pure Native Binary PQ ZAP health check via
+// shc.client (which routes zap*:// targets over Strict Pure-PQ mTLS 1.3).
 func (shc *ServiceHealthChecker) checkHealthZAP(ctx context.Context, target *url.URL) error {
 	zapTarget := *target
 	if shc.config.Scheme == "" && !isZapHealthScheme(zapTarget.Scheme) {

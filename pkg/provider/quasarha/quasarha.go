@@ -1174,11 +1174,28 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 				Rule:        "PathPrefix(`/`)",
 				Service:     route.Name,
 			}
+			p.mu.RLock()
+			bt, hasPQ := p.routeBackendTLS[route.Name]
+			p.mu.RUnlock()
+
+			var httpServersTransport string
+			if hasPQ && hasCustomHTTPBackendTLS(bt) {
+				httpServersTransport = route.Name + "-pq"
+				if cfg.HTTP.ServersTransports == nil {
+					cfg.HTTP.ServersTransports = make(map[string]*dynamic.ServersTransport)
+				}
+				cfg.HTTP.ServersTransports[httpServersTransport] = buildPQHTTPServersTransport(bt)
+			}
+
 			servers := make([]dynamic.Server, 0, len(admittedBackends))
 			for _, b := range admittedBackends {
 				u := b.Address
 				if !strings.Contains(u, "://") {
-					u = "http://" + u
+					if hasPQ {
+						u = "zap+native+pq://" + u
+					} else {
+						u = "http://" + u
+					}
 				}
 				srv := dynamic.Server{URL: u}
 				if b.Weight > 0 {
@@ -1189,7 +1206,8 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 			}
 			cfg.HTTP.Services[route.Name] = &dynamic.Service{
 				LoadBalancer: &dynamic.ServersLoadBalancer{
-					Servers: servers,
+					Servers:          servers,
+					ServersTransport: httpServersTransport,
 				},
 			}
 
@@ -1290,6 +1308,31 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 	}
 
 	return cfg
+}
+
+func hasCustomHTTPBackendTLS(bt *BackendTLSConfig) bool {
+	if bt == nil {
+		return false
+	}
+	return bt.CAFile != "" || bt.CertFile != "" || bt.KeyFile != "" || bt.ServerName != "" || bt.InsecureSkipVerify
+}
+
+func buildPQHTTPServersTransport(bt *BackendTLSConfig) *dynamic.ServersTransport {
+	st := &dynamic.ServersTransport{}
+	if bt != nil {
+		st.ServerName = bt.ServerName
+		st.InsecureSkipVerify = bt.InsecureSkipVerify
+		if bt.CAFile != "" {
+			st.RootCAs = []types.FileOrContent{types.FileOrContent(bt.CAFile)}
+		}
+		if bt.CertFile != "" && bt.KeyFile != "" {
+			st.Certificates = ingresstls.Certificates{{
+				CertFile: types.FileOrContent(bt.CertFile),
+				KeyFile:  types.FileOrContent(bt.KeyFile),
+			}}
+		}
+	}
+	return st
 }
 
 func buildPQServersTransport(bt *BackendTLSConfig) *dynamic.TCPServersTransport {

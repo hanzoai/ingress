@@ -10,17 +10,19 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/textproto"
 	"strings"
 	"time"
 
-	"github.com/valyala/fasthttp"
+	gwedge "github.com/hanzoai/gateway/v2/edge"
+	zaplib "lux.network/zap"
 	zaptransport "zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 )
 
 const (
-	zapHealthDialTimeout = 5 * time.Second
-	zapHealthReadBufSize = 16 << 10
+	zapHealthDialTimeout  = 5 * time.Second
+	zapHealthReadBufSize  = 16 << 10
+	zapHealthMaxFrameSize = 64 << 20
 )
 
 func isZapHealthScheme(scheme string) bool {
@@ -29,9 +31,9 @@ func isZapHealthScheme(scheme string) bool {
 		s == "zap+tls" || s == "zap+native" || s == "zap+native+pq"
 }
 
-// NewPurePQZAPRoundTripper returns an http.RoundTripper that speaks
-// length-prefixed zap-proto.io/http frames unconditionally over Pure-PQ mTLS
-// 1.3 (FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA) via zap-proto.io/go/transport.
+// NewPurePQZAPRoundTripper returns an http.RoundTripper that speaks Pure Native
+// Binary PQ ZAP (gwedge.OpRequest 0x82 / gwedge.OpResponse 0x83) unconditionally
+// over Strict Pure-PQ mTLS 1.3 (FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA).
 func NewPurePQZAPRoundTripper(baseTLS *tls.Config) http.RoundTripper {
 	return &purePQZAPHealthTransport{
 		tlsConfig: zaptransport.PurePQTLSConfig(baseTLS),
@@ -85,35 +87,41 @@ func (t *purePQZAPHealthTransport) RoundTrip(req *http.Request) (*http.Response,
 	stop := context.AfterFunc(ctx, func() { _ = tc.Close() })
 	defer stop()
 
-	freq := fasthttp.AcquireRequest()
-	defer fasthttp.ReleaseRequest(freq)
 	method := req.Method
 	if method == "" {
 		method = http.MethodGet
 	}
-	freq.Header.SetMethod(method)
-	freq.SetRequestURI(req.URL.RequestURI())
+	pairs := make([]gwedge.HeaderPair, 0, len(req.Header)+1)
 	if req.Host != "" {
-		freq.Header.SetHost(req.Host)
-	} else {
-		freq.Header.SetHost(addr)
+		pairs = append(pairs, gwedge.HeaderPair{Key: "Host", Value: req.Host})
+	} else if addr != "" {
+		pairs = append(pairs, gwedge.HeaderPair{Key: "Host", Value: addr})
 	}
 	for k, vals := range req.Header {
+		ck := textproto.CanonicalMIMEHeaderKey(k)
+		if ck == "Host" {
+			continue
+		}
 		for _, v := range vals {
-			freq.Header.Add(k, v)
+			pairs = append(pairs, gwedge.HeaderPair{Key: ck, Value: v})
 		}
 	}
 
-	wbuf := make([]byte, 4, 256)
-	wbuf, err = zaphttp.AppendRequest(wbuf, freq)
+	msg, err := gwedge.BuildOpRequest(gwedge.OpRequest{
+		OpID:    method + " " + req.URL.RequestURI(),
+		Headers: pairs,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("zap health marshal request: %w", err)
+		return nil, fmt.Errorf("zap health build op request: %w", err)
 	}
-	bodyLen := len(wbuf) - 4
-	if bodyLen <= 0 || uint64(bodyLen) > zaphttp.MaxFrameSize {
-		return nil, fmt.Errorf("zap health invalid request frame size %d", bodyLen)
+	wire := msg.Bytes()
+	if len(wire) == 0 || uint64(len(wire)) > zapHealthMaxFrameSize {
+		return nil, fmt.Errorf("zap health invalid request frame size %d", len(wire))
 	}
-	binary.BigEndian.PutUint32(wbuf[0:4], uint32(bodyLen))
+
+	wbuf := make([]byte, 0, 4+len(wire))
+	wbuf = binary.BigEndian.AppendUint32(wbuf, uint32(len(wire)))
+	wbuf = append(wbuf, wire...)
 
 	if _, err := tc.Write(wbuf); err != nil {
 		if ctx.Err() != nil {
@@ -131,7 +139,7 @@ func (t *purePQZAPHealthTransport) RoundTrip(req *http.Request) (*http.Response,
 		return nil, fmt.Errorf("zap health read response length: %w", err)
 	}
 	frameLen := binary.BigEndian.Uint32(lenHdr[:])
-	if frameLen == 0 || uint64(frameLen) > zaphttp.MaxFrameSize {
+	if frameLen == 0 || uint64(frameLen) > zapHealthMaxFrameSize {
 		return nil, fmt.Errorf("zap health invalid response frame size %d", frameLen)
 	}
 	frame := make([]byte, frameLen)
@@ -142,35 +150,29 @@ func (t *purePQZAPHealthTransport) RoundTrip(req *http.Request) (*http.Response,
 		return nil, fmt.Errorf("zap health read response frame: %w", err)
 	}
 
-	fresp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseResponse(fresp)
-
-	ft, err := zaphttp.FrameTypeOf(frame)
+	respMsg, err := zaplib.Parse(frame)
 	if err != nil {
-		return nil, fmt.Errorf("zap health frame type: %w", err)
+		return nil, fmt.Errorf("zap health parse response: %w", err)
 	}
-	switch ft {
-	case zaphttp.FrameResponseHead:
-		if err := zaphttp.UnmarshalResponseHead(frame, fresp); err != nil {
-			return nil, fmt.Errorf("zap health unmarshal response head: %w", err)
-		}
-	default:
-		if err := zaphttp.UnmarshalResponse(frame, fresp); err != nil {
-			return nil, fmt.Errorf("zap health unmarshal response: %w", err)
-		}
+	opResp, err := gwedge.ReadOpResponse(respMsg)
+	if err != nil {
+		return nil, fmt.Errorf("zap health read op response: %w", err)
 	}
 
-	statusCode := fresp.StatusCode()
-	respHeader := make(http.Header)
-	fresp.Header.VisitAll(func(k, v []byte) {
-		respHeader.Add(string(k), string(v))
-	})
-	respBody := append([]byte(nil), fresp.Body()...)
+	statusCode := int(opResp.Status)
+	if statusCode == 0 {
+		statusCode = http.StatusOK
+	}
+	respHeader := make(http.Header, len(opResp.Headers))
+	for _, kv := range opResp.Headers {
+		respHeader.Add(textproto.CanonicalMIMEHeaderKey(kv.Key), kv.Value)
+	}
+	respBody := append([]byte(nil), opResp.Payload...)
 
 	return &http.Response{
 		StatusCode:    statusCode,
 		Status:        fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode)),
-		Proto:         "ZAP-HTTP/1.0",
+		Proto:         "ZAP/1.0",
 		ProtoMajor:    1,
 		ProtoMinor:    0,
 		Header:        respHeader,
