@@ -119,10 +119,28 @@ type StaticFiles struct {
 	// Root is where the files live.
 	// A local path (e.g. /var/www) serves from disk.
 	// An "s3://bucket/prefix" URL serves from an object store. The prefix must be
-	// non-empty. The store's endpoint, region and credentials come only from the
-	// ingress environment (one shared store for the whole fleet), never from this
+	// non-empty unless HostLookup is enabled, in which case "s3://bucket" is
+	// allowed and every request is strictly scoped to its resolved host prefix.
+	// The store's endpoint, region and credentials come only from the ingress
+	// environment (one shared store for the whole fleet), never from this
 	// resource.
 	Root string `json:"root,omitempty" toml:"root,omitempty" yaml:"root,omitempty" export:"true"`
+	// HostLookup resolves each request's Host header dynamically under an s3://
+	// Root so a single catch-all route can serve arbitrary static sites without
+	// per-site Middleware or IngressRoute resources.
+	HostLookup bool `json:"hostLookup,omitempty" toml:"hostLookup,omitempty" yaml:"hostLookup,omitempty" export:"true"`
+	// HostManifest is an optional S3 object key inside the Root bucket (e.g.
+	// "_sites.json") mapping lowercased hostnames to per-site prefixes, aliases,
+	// redirects, headers, and StaticFiles overrides. When set with HostLookup,
+	// only declared hosts are served (fail-closed, zero S3 call on unknown hosts).
+	HostManifest string `json:"hostManifest,omitempty" toml:"hostManifest,omitempty" yaml:"hostManifest,omitempty" export:"true"`
+	// HostAliases maps alias hostnames to canonical hostnames (or explicit S3
+	// prefixes containing '/') in HostLookup mode.
+	HostAliases map[string]string `json:"hostAliases,omitempty" toml:"hostAliases,omitempty" yaml:"hostAliases,omitempty" export:"true"`
+	// HostCacheTTL bounds how long the host manifest, resolved host prefixes,
+	// and negative host lookups stay cached before revalidating via S3 ETag.
+	// Default: 30s (negative host cache capped at min(HostCacheTTL, 15s)).
+	HostCacheTTL ptypes.Duration `json:"hostCacheTTL,omitempty" toml:"hostCacheTTL,omitempty" yaml:"hostCacheTTL,omitempty" export:"true"`
 	// EnableDirectoryListing enables directory browsing.
 	EnableDirectoryListing bool `json:"enableDirectoryListing,omitempty" toml:"enableDirectoryListing,omitempty" yaml:"enableDirectoryListing,omitempty" export:"true"`
 	// IndexFiles is a list of filenames to try when a directory is requested.
