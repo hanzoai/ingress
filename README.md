@@ -8,7 +8,9 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.md)
 [![OCI](https://img.shields.io/badge/oci-hanzoai%2Fingress-blue)](https://oci.hanzo.ai/hanzoai/ingress)
 
-Cloud-native L7 reverse proxy and load balancer for Hanzo AI infrastructure. Kubernetes-native with automatic TLS, dynamic configuration, and zero-downtime reloads.
+Cloud-native L4/L7 reverse proxy, Pure-PQ TLS 1.3 (`MLKEM1024` + `ML-DSA-65`) terminator, and native binary ZAP traffic plane for Hanzo AI infrastructure. Kubernetes-native with automatic TLS, `.zt` Zero-Trust backend routing, dynamic configuration, and zero-downtime reloads.
+
+[hanzo.ai/ingress](https://hanzo.ai/ingress) · [docs.hanzo.ai/docs/ingress](https://docs.hanzo.ai/docs/ingress) · [platform.hanzo.ai](https://platform.hanzo.ai)
 
 ## Build dependency: `GOEXPERIMENT=jsonv2`
 
@@ -164,10 +166,10 @@ binary, run `make build-with-webui` (uses local `pnpm` if installed, or Docker).
 
 ### Request Flow
 
-1. DNS resolves `*.hanzo.ai` to Cloudflare
-2. Cloudflare proxies to hanzo-k8s cluster LB (`24.199.76.156`)
-3. Hanzo Ingress terminates TLS, matches host/path rules
-4. Request forwarded to the matching backend service
+1. DNS resolves `*.hanzo.ai` to the edge CDN
+2. Edge CDN proxies to the cluster load balancer
+3. Hanzo Ingress terminates Pure-PQ TLS 1.3 (`MLKEM1024` + `ML-DSA-65`), matches host/path rules
+4. Request is forwarded over the `.zt` Zero-Trust fabric (with `/etc/hanzo/pki/ca.crt` mTLS or native binary ZAP) to the matching backend service (`iam.zt`, `kms.zt`, `sql.zt:5432`, `datastore.zt`, `s3.zt:18901`)
 5. For API traffic (`api.hanzo.ai`), Ingress routes to Hanzo Gateway for endpoint-level routing
 
 ## Middleware Reference
@@ -284,7 +286,7 @@ spec:
 
 The workload Deployment and Service are declared in `hanzoai/universe` (`infra/k8s/ingress/`, pinned by immutable image digest) and reconciled by `cd.hanzo.ai`. Cluster-level prerequisites live in `k8s/hanzo/` (RBAC, default `IngressClass`, `security-headers` Middleware).
 
-TLS defaults enforce strict post-quantum TLS 1.3 (`MLKEM1024`, `X25519MLKEM768`; zero classical EC curves).
+TLS defaults enforce strict post-quantum TLS 1.3 (`MLKEM1024` + `ML-DSA-65`, CA `/etc/hanzo/pki/ca.crt`; zero classical EC curves) with native Pure-PQ binary ZAP healthchecks and Quasar HA lease observation (`:9182`).
 
 ### Deploy / Verify
 
@@ -392,9 +394,11 @@ Hanzo Ingress serves as the ingress layer for [Hanzo Platform](https://github.co
 - Load balancing across application replicas
 - Access logging and metrics
 
-## Documentation
+## Documentation & Links
 
-Full documentation is available at [docs.hanzo.ai/docs/services/ingress](https://docs.hanzo.ai/docs/services/ingress).
+- [hanzo.ai/ingress](https://hanzo.ai/ingress) — Hanzo Ingress product page
+- [docs.hanzo.ai/docs/ingress](https://docs.hanzo.ai/docs/ingress) — Hanzo Ingress documentation
+- [platform.hanzo.ai](https://platform.hanzo.ai) — Hanzo Platform console
 
 ## Related Projects
 
@@ -414,14 +418,8 @@ Internet -> Ingress (TLS/L7) -> Gateway (identity) -> Cloud API -> Engine (infer
 
 ## License
 
-MIT -- see [LICENSE.md](LICENSE.md) and [NOTICE](NOTICE).
-
-Hanzo Ingress is a fork of [Traefik](https://github.com/traefik/traefik)
-(Containous SAS, Traefik Labs), which is where the provider model, the
-middleware set and the entrypoint/router/service vocabulary come from. The
-upstream copyright is preserved in `LICENSE.md`. Anything above that describes
-Hanzo-specific deployment, naming or the HIP-0106 in-process mount is ours; the
-proxy core is theirs.
+MIT — see [LICENSE.md](LICENSE.md) and [NOTICE](NOTICE) for full license terms and
+third-party copyright notices.
 
 ## Hanzo HA & Quasar Consensus architecture
 
