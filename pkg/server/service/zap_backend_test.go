@@ -16,11 +16,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -721,4 +724,307 @@ func TestZapBackendRoundTripper_PurePQ_MLKEM1024_MLDSA65_RejectsP256AndHybrid(t 
 			t.Fatalf("Pure-PQ ZAP transport MUST reject %s server", name)
 		}
 	}
+}
+
+func TestCheckBackendRequirePQ(t *testing.T) {
+	// Default (requirePQ=false) permits everything for backwards compatibility.
+	for _, tc := range []struct {
+		scheme string
+		host   string
+	}{
+		{"http", "s3-http.zt:9005"},
+		{"http", "10.0.0.19:19630"},
+		{"http", "explorer-api-lan.lux-mainnet.svc.cluster.local:8090"},
+		{"http", "127.0.0.1:8096"},
+	} {
+		if err := checkBackendRequirePQ(tc.scheme, tc.host, false, false); err != nil {
+			t.Fatalf("requirePQ=false rejected %s://%s: %v", tc.scheme, tc.host, err)
+		}
+	}
+
+	// requirePQ=true, denyLoopbackHTTP=false.
+	rejected := []struct {
+		scheme string
+		host   string
+	}{
+		{"http", "s3-http.zt:9005"},
+		{"HTTP", "s3-http.zt:9005"},
+		{"http", "10.0.0.19:19630"},
+		{"http", "explorer-api-lan.lux-mainnet.svc.cluster.local:8090"},
+		{"http", "127.0.0.1.evil.com:8096"},
+		{"http", "0.0.0.0:8096"},
+		{"http", ""},
+		{"", "10.0.0.19:19630"},
+		{"h2c", "10.0.0.19:19630"},
+		{"ws", "s3-http.zt:9005"},
+		{"zt", "s3-http.zt"},
+	}
+	for _, tc := range rejected {
+		err := checkBackendRequirePQ(tc.scheme, tc.host, true, false)
+		if !errors.Is(err, ErrPlaintextHTTPForbidden) {
+			t.Errorf("checkBackendRequirePQ(%q, %q, true, false) = %v, want ErrPlaintextHTTPForbidden", tc.scheme, tc.host, err)
+		}
+	}
+
+	allowed := []struct {
+		scheme string
+		host   string
+	}{
+		{"zap+pq", "s3.zt:9005"},
+		{"zap+purepq", "cloud.zt:9653"},
+		{"zap+pq+zt", "cloud:9653"},
+		{"zap+native+pq", "gateway.zt:9653"},
+		{"https", "s3.zt:9005"},
+		{"https", "api.hanzo.ai:443"},
+		{"zt+https", "s3:9005"},
+		{"wss", "stream.zt:8443"},
+		{"http", "127.0.0.1:8096"},
+		{"http", "[::1]:8096"},
+		{"http", "::1"},
+		{"http", "localhost:8096"},
+		{"http", "LOCALHOST:8096"},
+	}
+	for _, tc := range allowed {
+		if err := checkBackendRequirePQ(tc.scheme, tc.host, true, false); err != nil {
+			t.Errorf("checkBackendRequirePQ(%q, %q, true, false) unexpected error: %v", tc.scheme, tc.host, err)
+		}
+	}
+
+	// denyLoopbackHTTP=true rejects even loopback HTTP while keeping zap+pq:// and https://.
+	for _, host := range []string{"127.0.0.1:8096", "[::1]:8096", "localhost:8096"} {
+		if err := checkBackendRequirePQ("http", host, true, true); !errors.Is(err, ErrPlaintextHTTPForbidden) {
+			t.Errorf("denyLoopbackHTTP=true should reject http://%s, got %v", host, err)
+		}
+	}
+	for _, tc := range []struct{ scheme, host string }{
+		{"zap+pq", "cloud.zt:9653"},
+		{"https", "127.0.0.1:8443"},
+	} {
+		if err := checkBackendRequirePQ(tc.scheme, tc.host, true, true); err != nil {
+			t.Errorf("denyLoopbackHTTP=true unexpectedly rejected %s://%s: %v", tc.scheme, tc.host, err)
+		}
+	}
+}
+
+func TestZapBackendRoundTripper_RequirePQFailClosed(t *testing.T) {
+	// Stand up a real Pure-PQ ZAP server to verify zap+pq:// still succeeds end-to-end
+	// when INGRESS_REQUIRE_PQ / HANZO_ZAP_REQUIRE_PQ / EDGE_REQUIRE_PQ is enabled.
+	dir := t.TempDir()
+	pqCAFile, pqCliCert, pqCliKey, _, pqSrvPair := genZapMLDSA65PKI(t, dir)
+	pqCAPEM, err := os.ReadFile(pqCAFile)
+	if err != nil {
+		t.Fatalf("read ca: %v", err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(pqCAPEM)
+
+	pqRawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen pq: %v", err)
+	}
+	pqLn := zaptransport.WrapPurePQListener(pqRawLn, &tls.Config{
+		Certificates: []tls.Certificate{pqSrvPair},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	pqSrv := &zaphttp.Server{
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			ctx.SetBodyString("pq-allowed")
+		},
+		ReadTimeout: 5 * time.Second,
+	}
+	go func() { _ = pqSrv.Serve(pqLn) }()
+	defer pqSrv.Close()
+	pqAddr := pqRawLn.Addr().String()
+
+	rejectedURLs := []string{
+		"http://s3-http.zt:9005/bucket/key",
+		"http://10.0.0.19:19630/ext/bc/C/rpc",
+		"http://explorer-api-lan.lux-mainnet.svc.cluster.local:8090/api/v2/blocks",
+		"zt://s3-http/bucket/key",
+		"h2c://10.0.0.19:19630/rpc",
+		"ws://s3-http.zt:9005/stream",
+	}
+
+	for _, envVar := range []string{ingressRequirePQEnv, hanzoZapRequirePQEnv, edgeRequirePQEnv} {
+		t.Run(envVar, func(t *testing.T) {
+			t.Setenv(zapBackendEnv, "")
+			t.Setenv(ingressRequirePQEnv, "")
+			t.Setenv(hanzoZapRequirePQEnv, "")
+			t.Setenv(edgeRequirePQEnv, "")
+			t.Setenv(ingressDenyLoopbackHTTPEnv, "")
+			t.Setenv(envVar, "true")
+			t.Setenv(zapTLSCAEnv, pqCAFile)
+			t.Setenv(zapTLSCertEnv, pqCliCert)
+			t.Setenv(zapTLSKeyEnv, pqCliKey)
+
+			var nextCalls atomic.Int64
+			next := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				nextCalls.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("next:" + req.URL.String())),
+				}, nil
+			})
+			rt := newZapBackendRoundTripper(next)
+			if closer, ok := rt.(interface{ CloseIdleConnections() }); ok {
+				defer closer.CloseIdleConnections()
+			}
+
+			// 1. All non-loopback plaintext HTTP URLs MUST be rejected fail-closed
+			//    without ever invoking next, including concurrent calls (-race).
+			var wg sync.WaitGroup
+			for _, rawURL := range rejectedURLs {
+				wg.Add(1)
+				go func(u string) {
+					defer wg.Done()
+					req, err := http.NewRequest(http.MethodGet, u, nil)
+					if err != nil {
+						t.Errorf("new req %s: %v", u, err)
+						return
+					}
+					// Even a spoofed client Host header pointing to loopback MUST NOT bypass.
+					req.Host = "127.0.0.1:8096"
+					resp, err := rt.RoundTrip(req)
+					if !errors.Is(err, ErrPlaintextHTTPForbidden) {
+						if resp != nil {
+							_ = resp.Body.Close()
+						}
+						t.Errorf("%s=true MUST reject %s with ErrPlaintextHTTPForbidden, got resp=%v err=%v", envVar, u, resp, err)
+					}
+				}(rawURL)
+			}
+			wg.Wait()
+
+			// WebSocket upgrade to non-loopback plaintext HTTP MUST also be rejected fail-closed.
+			wsReq, _ := http.NewRequest(http.MethodGet, "http://10.0.0.19:19630/ws", nil)
+			wsReq.Header.Set("Connection", "Upgrade")
+			wsReq.Header.Set("Upgrade", "websocket")
+			if resp, err := rt.RoundTrip(wsReq); !errors.Is(err, ErrPlaintextHTTPForbidden) {
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				t.Fatalf("%s=true MUST reject plaintext upgrade request, got err=%v", envVar, err)
+			}
+
+			if got := nextCalls.Load(); got != 0 {
+				t.Fatalf("next RoundTripper was invoked %d times for rejected plaintext requests, want 0", got)
+			}
+
+			// 2. ReverseProxy translates the RoundTrip error to HTTP 502 Bad Gateway.
+			target, _ := url.Parse("http://s3-http.zt:9005")
+			proxy := httputil.NewSingleHostReverseProxy(target)
+			proxy.Transport = rt
+			rec := httptest.NewRecorder()
+			inReq := httptest.NewRequest(http.MethodGet, "https://s3.hanzo.ai/bucket/key", nil)
+			proxy.ServeHTTP(rec, inReq)
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("ReverseProxy status for rejected plaintext backend = %d, want 502 Bad Gateway", rec.Code)
+			}
+
+			// 3. Allowed: https://, loopback http://127.0.0.1:8096 / [::1]:8096 / localhost:8096, and zap+pq://.
+			for _, allowedURL := range []string{
+				"https://api.hanzo.ai/v1/health",
+				"https://s3.zt:9005/bucket/key",
+				"http://127.0.0.1:8096/health",
+				"http://[::1]:8096/health",
+				"http://localhost:8096/health",
+			} {
+				req, err := http.NewRequest(http.MethodGet, allowedURL, nil)
+				if err != nil {
+					t.Fatalf("new req %s: %v", allowedURL, err)
+				}
+				req.Host = "status.hanzo.ai"
+				resp, err := rt.RoundTrip(req)
+				if err != nil {
+					t.Fatalf("%s=true unexpectedly rejected allowed URL %s: %v", envVar, allowedURL, err)
+				}
+				_ = resp.Body.Close()
+			}
+			if got := nextCalls.Load(); got != 5 {
+				t.Fatalf("next RoundTripper calls for allowed URLs = %d, want 5", got)
+			}
+
+			pqReq, err := http.NewRequest(http.MethodGet, "zap+pq://"+pqAddr+"/healthz", nil)
+			if err != nil {
+				t.Fatalf("new zap+pq req: %v", err)
+			}
+			pqResp, err := rt.RoundTrip(pqReq)
+			if err != nil {
+				t.Fatalf("%s=true unexpectedly rejected zap+pq:// backend: %v", envVar, err)
+			}
+			pqBody, _ := io.ReadAll(pqResp.Body)
+			_ = pqResp.Body.Close()
+			if string(pqBody) != "pq-allowed" {
+				t.Fatalf("zap+pq:// body = %q, want pq-allowed", pqBody)
+			}
+		})
+	}
+
+	t.Run("INGRESS_DENY_LOOPBACK_HTTP", func(t *testing.T) {
+		t.Setenv(zapBackendEnv, "")
+		t.Setenv(ingressRequirePQEnv, "true")
+		t.Setenv(hanzoZapRequirePQEnv, "")
+		t.Setenv(edgeRequirePQEnv, "")
+		t.Setenv(ingressDenyLoopbackHTTPEnv, "true")
+
+		var nextCalls atomic.Int64
+		next := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			nextCalls.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+		})
+		rt := newZapBackendRoundTripper(next)
+
+		for _, u := range []string{"http://127.0.0.1:8096/health", "http://[::1]:8096/health", "http://localhost:8096/health"} {
+			req, _ := http.NewRequest(http.MethodGet, u, nil)
+			if resp, err := rt.RoundTrip(req); !errors.Is(err, ErrPlaintextHTTPForbidden) {
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				t.Fatalf("INGRESS_DENY_LOOPBACK_HTTP=true MUST reject %s, got err=%v", u, err)
+			}
+		}
+		if got := nextCalls.Load(); got != 0 {
+			t.Fatalf("next called %d times for denied loopback HTTP, want 0", got)
+		}
+
+		// https:// still succeeds.
+		httpsReq, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:8443/health", nil)
+		resp, err := rt.RoundTrip(httpsReq)
+		if err != nil {
+			t.Fatalf("INGRESS_DENY_LOOPBACK_HTTP=true unexpectedly rejected https://: %v", err)
+		}
+		_ = resp.Body.Close()
+	})
+
+	t.Run("DefaultUnsetPreservesBackwardsCompatibility", func(t *testing.T) {
+		t.Setenv(zapBackendEnv, "")
+		t.Setenv(ingressRequirePQEnv, "")
+		t.Setenv(hanzoZapRequirePQEnv, "")
+		t.Setenv(edgeRequirePQEnv, "")
+		t.Setenv(ingressDenyLoopbackHTTPEnv, "")
+
+		var nextCalls atomic.Int64
+		next := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			nextCalls.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+		})
+		rt := newZapBackendRoundTripper(next)
+
+		for _, u := range []string{
+			"http://s3-http.zt:9005/bucket/key",
+			"http://10.0.0.19:19630/ext/bc/C/rpc",
+			"http://explorer-api-lan.lux-mainnet.svc.cluster.local:8090/api/v2/blocks",
+		} {
+			req, _ := http.NewRequest(http.MethodGet, u, nil)
+			resp, err := rt.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("default env unset must allow %s for backwards compat, got %v", u, err)
+			}
+			_ = resp.Body.Close()
+		}
+		if got := nextCalls.Load(); got != 3 {
+			t.Fatalf("default env unset next calls = %d, want 3", got)
+		}
+	})
 }
