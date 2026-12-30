@@ -113,8 +113,8 @@ func TestZapBackendRoutesZTSchemesThroughFabricWithZeroDNS(t *testing.T) {
 	if !IsZapScheme("zap+pq+zt") || !IsZapScheme("zap+purepq+zt") || !IsZapScheme("zap+native+pq+zt") {
 		t.Fatal("IsZapScheme must accept +zt ZAP schemes")
 	}
-	if addr, _, _, isNative := parseZapBackendSpec("zap+purepq+zt://cloud"); addr != "cloud.zt" || isNative {
-		t.Fatalf("parseZapBackendSpec(zap+purepq+zt://cloud) = (%q, native=%v), want (cloud.zt, false)", addr, isNative)
+	if addr, _, _, isNative := parseZapBackendSpec("zap+purepq+zt://cloud"); addr != "cloud.zt" || !isNative {
+		t.Fatalf("parseZapBackendSpec(zap+purepq+zt://cloud) = (%q, native=%v), want (cloud.zt, true)", addr, isNative)
 	}
 	if addr, _, _, isNative := parseZapBackendSpec("zap+native+pq+zt://cloud:9653"); addr != "cloud.zt:9653" || !isNative {
 		t.Fatalf("parseZapBackendSpec(zap+native+pq+zt://cloud:9653) = (%q, native=%v), want (cloud.zt:9653, true)", addr, isNative)
@@ -132,18 +132,8 @@ func TestZapBackendRoutesZTSchemesThroughFabricWithZeroDNS(t *testing.T) {
 	})
 	defer restore()
 
-	// Exercise all 3 ZAP transports (stream, legacy pqZap, and native pqZap)
-	// against unresolvable *.zt addresses — all must dial fabric with zero DNS.
-	streamT := newZapStreamTransport("cloud.zt:9653", nil, defaultMaxZapBodyBytes)
-	if _, _, err := streamT.acquire(context.Background()); err == nil || !strings.Contains(err.Error(), "EOF") {
-		t.Fatalf("zapStreamTransport.acquire(cloud.zt:9653) err = %v, want EOF from fabric dialer", err)
-	}
-
-	legacyT := newPQZapTransport("cloud.zt:9653", nil, defaultMaxZapBodyBytes)
-	if _, err := legacyT.acquireConn(context.Background()); err == nil || !strings.Contains(err.Error(), "EOF") {
-		t.Fatalf("pqZapTransport.acquireConn(cloud.zt:9653) err = %v, want EOF from fabric dialer", err)
-	}
-
+	// Pure Native Binary PQ ZAP is the ONLY ZAP transport and must dial fabric
+	// with zero DNS for unresolvable *.zt addresses.
 	nativeT := newPQNativeZapTransport("cloud.zt:9653", nil, defaultMaxZapBodyBytes)
 	if _, err := nativeT.acquireConn(context.Background()); err == nil || !strings.Contains(err.Error(), "EOF") {
 		t.Fatalf("pqNativeZapTransport.acquireConn(cloud.zt:9653) err = %v, want EOF from fabric dialer", err)
@@ -151,13 +141,7 @@ func TestZapBackendRoutesZTSchemesThroughFabricWithZeroDNS(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{"cloud", "cloud", "cloud"}
-	if len(services) != len(want) {
-		t.Fatalf("fabric services dialed = %v, want %v", services, want)
-	}
-	for i := range want {
-		if services[i] != want[i] {
-			t.Errorf("services[%d] = %q, want %q", i, services[i], want[i])
-		}
+	if len(services) != 1 || services[0] != "cloud" {
+		t.Fatalf("fabric services dialed = %v, want [cloud]", services)
 	}
 }

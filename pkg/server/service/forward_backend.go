@@ -8,14 +8,13 @@
 //
 // This is the sibling of zap_backend.go. They are DIFFERENT protocols:
 //
-//   - zap_backend.go routes by upstream host:port over
-//     zap-proto.io/http (zaphttp) — a transparent HTTP transport
-//     swap to a zaphttp.Server backend.
+//   - zap_backend.go routes by upstream host:port (or zap*:// scheme) over
+//     Pure Native Zero-Copy Binary PQ ZAP (gwedge OpRequest 0x82 / OpResponse 0x83
+//     / StreamFrame 0x84 over Strict Pure-PQ mTLS 1.3).
 //   - forward_backend.go routes by request-path prefix over
 //     lux.network/zap/forward — it packages the request into the
 //     Forward ENVELOPE that the gateway-relay (forward.Relay) authenticates
-//     and forwards. The gateway-relay speaks the lux.network/zap Forward protocol,
-//     not zaphttp, so this needs forward.Forwarder, not zaphttp.Transport.
+//     and forwards. The gateway-relay speaks the lux.network/zap Forward protocol.
 //
 // TLS termination is unaffected: the ingress still terminates the client TLS at
 // the edge. This only changes what happens to the DECRYPTED request for the
@@ -112,8 +111,8 @@ type forwardPeer struct {
 //
 //  1. Forward leg (this file) — path-prefix routing of AI requests into the
 //     HIP-0110 Forward envelope to the gateway-relay (lux.network/zap/forward).
-//  2. ZAP-backend leg (zap_backend.go) — host:port routing of selected
-//     backends over zaphttp (zap-proto.io/http).
+//  2. ZAP-backend leg (zap_backend.go) — host:port / zap*:// routing of
+//     backends over Pure Native Zero-Copy Binary PQ ZAP.
 //
 // Each leg returns next unchanged when its env is empty, so with neither env
 // set this is exactly next — additive, non-breaking. The Forward leg is
