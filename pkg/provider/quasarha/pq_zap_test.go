@@ -676,3 +676,113 @@ func TestQuasarHA_PurePQ_MLKEM1024_MLDSA65_SucceedsAndRejectsP256AndHybrid(t *te
 	_, err = dialerTrustP256.DialContext(ctx, "tcp", p256CertAddr, nil)
 	require.Error(t, err, "Pure-PQ dialer MUST reject P-256 server cert even when CA is trusted and curve is MLKEM1024")
 }
+
+// TestQuasarHA_GitHTTP_PinnedWriter_NativeBinaryPQZAP verifies that an HTTP
+// pinned-writer listener with BackendPurePQ=true (such as git-http on
+// /hanzo/ha/git/writer -> :9653) emits a zap+native+pq:// backend URL (ZERO
+// plaintext http:// between edge and git!) and optional PQ HTTP
+// ServersTransport config.
+func TestQuasarHA_GitHTTP_PinnedWriter_NativeBinaryPQZAP(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	pqCA := newMLDSA65CA(t, dir)
+	_, _, pqSrvPair := pqCA.leaf(t, dir, "git-writer-zap")
+	pqCliCertFile, pqCliKeyFile, _ := pqCA.leaf(t, dir, "edge-client")
+
+	purePQServerTLS := zaptransport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{pqSrvPair},
+		ClientCAs:    pqCA.pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	gitZAPAddr, gitZAPPort, _, stopGit := startTaggedTLSBackend(t, "git-zap", purePQServerTLS)
+	defer stopGit()
+
+	store := lease.NewMemoryStore("s1")
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	wl := lease.WriterLease{
+		Key:       "/hanzo/ha/git/writer",
+		Node:      "git-dgx",
+		Addr:      "127.0.0.1:3030",
+		Epoch:     1,
+		TTLSec:    30,
+		UpdatedAt: now,
+		ExpiresAt: now.Add(30 * time.Second),
+	}
+	ok, _, err := store.Create(ctx, "/hanzo/ha/git/writer", wl)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	t.Run("DefaultEnvTLS_EmitsNativeBinaryPQZAPURL", func(t *testing.T) {
+		prv := &Provider{
+			Listeners: []ListenerConfig{
+				{
+					Name:          "git-http",
+					EntryPoint:    "git-http",
+					Address:       "127.0.0.1:3035",
+					Protocol:      "http",
+					Mode:          "pinned_writer",
+					LeaseKey:      "/hanzo/ha/git/writer",
+					TargetPort:    gitZAPPort,
+					Probe:         "tcp",
+					BackendPurePQ: true,
+				},
+			},
+		}
+		prv.SetStore(store)
+		prv.SetClock(func() time.Time { return now })
+		require.NoError(t, prv.Init())
+
+		snap := prv.Dynamic().Reconcile(ctx)
+		cfg := prv.BuildDynamicConfiguration(snap)
+
+		svc := cfg.HTTP.Services["git-http"]
+		require.NotNil(t, svc)
+		require.NotNil(t, svc.LoadBalancer)
+		require.Len(t, svc.LoadBalancer.Servers, 1)
+		assert.Equal(t, "zap+native+pq://"+gitZAPAddr, svc.LoadBalancer.Servers[0].URL)
+		assert.Empty(t, svc.LoadBalancer.ServersTransport)
+	})
+
+	t.Run("ExplicitBackendTLS_EmitsNativeBinaryPQZAPURLAndServersTransport", func(t *testing.T) {
+		prv := &Provider{
+			Listeners: []ListenerConfig{
+				{
+					Name:          "git-http",
+					EntryPoint:    "git-http",
+					Address:       "127.0.0.1:3035",
+					Protocol:      "http",
+					Mode:          "pinned_writer",
+					LeaseKey:      "/hanzo/ha/git/writer",
+					TargetPort:    gitZAPPort,
+					Probe:         "tcp",
+					BackendPurePQ: true,
+					BackendTLS: &BackendTLSConfig{
+						CAFile:     pqCA.caFile,
+						CertFile:   pqCliCertFile,
+						KeyFile:    pqCliKeyFile,
+						ServerName: "hanzo-pq-zap.internal",
+					},
+				},
+			},
+		}
+		prv.SetStore(store)
+		prv.SetClock(func() time.Time { return now })
+		require.NoError(t, prv.Init())
+
+		snap := prv.Dynamic().Reconcile(ctx)
+		cfg := prv.BuildDynamicConfiguration(snap)
+
+		svc := cfg.HTTP.Services["git-http"]
+		require.NotNil(t, svc)
+		require.Len(t, svc.LoadBalancer.Servers, 1)
+		assert.Equal(t, "zap+native+pq://"+gitZAPAddr, svc.LoadBalancer.Servers[0].URL)
+		assert.Equal(t, "git-http-pq", svc.LoadBalancer.ServersTransport)
+
+		st := cfg.HTTP.ServersTransports["git-http-pq"]
+		require.NotNil(t, st)
+		assert.Equal(t, "hanzo-pq-zap.internal", st.ServerName)
+		require.Len(t, st.RootCAs, 1)
+		require.Len(t, st.Certificates, 1)
+	})
+}
