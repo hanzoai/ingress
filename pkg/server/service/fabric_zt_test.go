@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -46,16 +47,40 @@ func TestTransportManagerRoutesZTThroughFabricWithZeroDNS(t *testing.T) {
 		},
 	})
 
-	rt, err := tm.GetRoundTripper("default")
+	// Under the Strict Pure-PQ default, plaintext http://cloud-http.zt:8000
+	// fails closed without dialing fabric.
+	strictRT, err := tm.GetRoundTripper("default")
 	if err != nil {
 		t.Fatalf("GetRoundTripper: %v", err)
 	}
-
-	// Unresolvable *.zt hostname succeeds strictly via fabric dialer (zero DNS).
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://cloud-http.zt:8000/healthz", nil)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
+	if resp, err := strictRT.RoundTrip(req); !errors.Is(err, ErrPlaintextHTTPForbidden) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("default Strict Pure-PQ must reject http://cloud-http.zt:8000 fail-closed, got err=%v", err)
+	}
+
+	// Explicit plaintext opt-in permits testing the fabric HTTP dialer over http://*.zt.
+	t.Setenv(ingressAllowPlaintextHTTPEnv, "true")
+	tmOptIn := NewTransportManager(nil)
+	tmOptIn.Update(map[string]*dynamic.ServersTransport{
+		"default": {
+			MaxIdleConnsPerHost: 4,
+			ForwardingTimeouts: &dynamic.ForwardingTimeouts{
+				DialTimeout: ptypes.Duration(5 * time.Second),
+			},
+		},
+	})
+	rt, err := tmOptIn.GetRoundTripper("default")
+	if err != nil {
+		t.Fatalf("GetRoundTripper(opt-in): %v", err)
+	}
+
+	// Unresolvable *.zt hostname succeeds strictly via fabric dialer (zero DNS).
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
 		t.Fatalf("RoundTrip(cloud-http.zt): %v", err)

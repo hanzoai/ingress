@@ -214,9 +214,24 @@ func (t *TransportManager) createTLSConfig(cfg *dynamic.ServersTransport) (*tls.
 
 	// Apply the backend policy after parsing, including when both bounds
 	// are invalid or explicitly set to the same supported version.
+	// Strict Pure-PQ (MLKEM1024) is the default; hybrid/legacy require explicit
+	// opt-in via HANZO_ALLOW_HYBRID_CRYPTO / HANZO_ALLOW_LEGACY_CRYPTO.
+	// NIST P-256 (CurveP256 / SecP256r1MLKEM768 / elliptic.P256()) is strictly
+	// banned unconditionally in ALL modes.
+	pol := zapCryptoPolicyFromEnv()
 	config.MinVersion = tls.VersionTLS13
 	config.MaxVersion = tls.VersionTLS13
-	config.CurvePreferences = []tls.CurveID{tls.MLKEM1024}
+	config.CurvePreferences = zapCurvePreferencesForPolicy(pol)
+	prevVerify := config.VerifyConnection
+	config.VerifyConnection = func(cs tls.ConnectionState) error {
+		if err := checkTLSStateNoP256(&cs); err != nil {
+			return err
+		}
+		if prevVerify != nil {
+			return prevVerify(cs)
+		}
+		return nil
+	}
 
 	return config, nil
 }
