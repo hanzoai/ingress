@@ -3608,6 +3608,35 @@ spec:
                     description: ErrorPage404 is the path to a custom 404 error page
                       relative to root.
                     type: string
+                  hostAliases:
+                    additionalProperties:
+                      type: string
+                    description: HostAliases maps alias hostnames to canonical hostnames
+                      (or explicit S3 prefixes containing '/') in HostLookup mode.
+                    type: object
+                  hostCacheTTL:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      HostCacheTTL bounds how long the host manifest, resolved host prefixes,
+                      and negative host lookups stay cached before revalidating via S3 ETag.
+                      Default: 30s (negative host cache capped at min(HostCacheTTL, 15s)).
+                    pattern: ^([0-9]+(ns|us|µs|ms|s|m|h)?)+$
+                    x-kubernetes-int-or-string: true
+                  hostLookup:
+                    description: |-
+                      HostLookup resolves each request's Host header dynamically under an s3://
+                      Root so a single catch-all route can serve arbitrary static sites without
+                      per-site Middleware or IngressRoute resources.
+                    type: boolean
+                  hostManifest:
+                    description: |-
+                      HostManifest is an optional S3 object key inside the Root bucket (e.g.
+                      "_sites.json") mapping lowercased hostnames to per-site prefixes, aliases,
+                      redirects, headers, and StaticFiles overrides. When set with HostLookup,
+                      only declared hosts are served (fail-closed, zero S3 call on unknown hosts).
+                    type: string
                   indexFiles:
                     description: IndexFiles is a list of filenames to try when a directory
                       is requested.

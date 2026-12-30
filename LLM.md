@@ -220,6 +220,27 @@ Isolation and behavior:
 backend service is never reached — point it at an empty/placeholder service.
 The `shadow`-tagged test drives the real object-store path against a live S3.
 
+### Dynamic Host-Lookup Mode (`hostLookup: true`)
+`StaticFiles` also supports dynamic S3 Host-lookup (`host.go`) so a single
+catch-all `IngressRoute` + `Middleware` replaces hundreds of per-site routes:
+- `root: s3://<bucket>` (or `s3://<bucket>/<basePrefix>`) + `hostLookup: true`
+  sanitizes every incoming `Host` header (lowercase, strip port, strict RFC 1123
+  hostname validation, rejects IPv4/IPv6/numeric literals, slashes, `..`,
+  underscores, control bytes) with zero allocations on valid lowercase hosts.
+- **Manifest mode (`hostManifest: "_sites.json"`)**: loads an S3 JSON manifest
+  mapping hosts to per-site `prefix`, `aliasOf`, `redirect`/`redirectCode`/
+  `preservePath`, `headers`, `spaMode`, `spaIndex`, `indexFiles`, `errorPage404`,
+  `cacheControl`, and `tag`. Cached as an immutable `atomic.Pointer` snapshot
+  revalidated by S3 ETag on `hostCacheTTL` (default `30s`, singleflight + 75%
+  background prefetch, `4 MiB` cap, stale-serve through S3 outages). Unknown
+  hosts fail closed with `404` (`Cache-Control: no-store`) in memory with zero
+  S3 round-trips.
+- **Direct mode (`hostManifest: ""`)**: resolves `<basePrefix>/<host>` (or
+  `hostAliases`) using a bounded two-class LRU cache (4,096 positive + 4,096
+  negative entries, lock-contention-free `RLock` path under capacity, `MaxKeys=1`
+  prefix probe, `min(hostCacheTTL, 15s)` negative TTL so unknown-host floods
+  cannot amplify S3 traffic or evict live sites).
+
 ## WAF (`waf` middleware)
 
 `pkg/middlewares/waf` is OWASP Coraza (`corazawaf/coraza/v3`) with the OWASP

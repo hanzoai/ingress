@@ -116,11 +116,15 @@ func cleanRel(name string) string {
 	if isCleanRelPath(s) {
 		return s
 	}
+	if strings.IndexByte(s, '\\') >= 0 {
+		s = strings.ReplaceAll(s, "\\", "/")
+	}
 	return strings.TrimPrefix(path.Clean("/"+s), "/")
 }
 
 // isCleanRelPath reports whether a leading-slash-trimmed path is already
-// canonical (no empty segments, no "." or ".." segments, no trailing slash).
+// canonical (no empty segments, no "." or ".." segments, no trailing slash,
+// no backslashes or NUL bytes).
 func isCleanRelPath(s string) bool {
 	if s[len(s)-1] == '/' {
 		return false
@@ -133,6 +137,8 @@ func isCleanRelPath(s string) bool {
 				return false
 			}
 			segStart = i + 1
+		} else if s[i] == '\\' || s[i] == 0 {
+			return false
 		}
 	}
 	return true
@@ -169,6 +175,9 @@ type fileOpener interface {
 func (s *s3FS) openCtx(ctx context.Context, name string) (http.File, error) {
 	if name == "" {
 		name = "/"
+	}
+	if strings.IndexByte(name, 0) >= 0 {
+		return nil, mapOpenErr(name, fs.ErrNotExist)
 	}
 
 	key := s.keyFor(name)
@@ -330,6 +339,44 @@ func (m *minioStore) open(ctx context.Context, key, etag string) (readSeekCloser
 	return obj, nil
 }
 
+// prefixChecker is optionally implemented by objectStores that can check
+// whether any object exists under a prefix in a single 1-key list call.
+type prefixChecker interface {
+	hasPrefix(ctx context.Context, prefix string) (bool, error)
+}
+
+func (m *minioStore) hasPrefix(ctx context.Context, prefix string) (bool, error) {
+	lctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	found := false
+	var firstErr error
+	for oi := range m.client.ListObjects(lctx, m.bucket, s3.ListObjectsOptions{
+		Prefix:  prefix,
+		MaxKeys: 1,
+	}) {
+		if oi.Err != nil {
+			if !found {
+				firstErr = classifyStoreErr(oi.Err)
+			}
+			continue
+		}
+		if !found {
+			found = true
+			cancel()
+		}
+	}
+	if found {
+		return true, nil
+	}
+	if firstErr != nil {
+		if errors.Is(firstErr, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, firstErr
+	}
+	return false, nil
+}
+
 func (m *minioStore) list(ctx context.Context, prefix string) ([]objectInfo, error) {
 	self := strings.TrimSuffix(prefix, "/")
 	var out []objectInfo
@@ -383,6 +430,19 @@ func newObjectFS(root string) (*s3FS, error) {
 		return nil, fmt.Errorf("s3 root %q needs a non-empty prefix (s3://bucket/prefix); serving a whole bucket would expose every other site", root)
 	}
 
+	raw, err := newRawBucketStore(bucket, root)
+	if err != nil {
+		return nil, err
+	}
+	store := &cachedStore{objectStore: raw, bucket: bucket, cache: objects}
+	return &s3FS{store: store, prefix: prefix}, nil
+}
+
+// newRawBucketStore builds the failover-backed objectStore for bucket from the
+// ingress environment (S3_ENDPOINT, S3_REGION, AWS_ACCESS_KEY_ID,
+// AWS_SECRET_ACCESS_KEY, S3_USE_SSL), reusing the shared process-wide client
+// pool.
+func newRawBucketStore(bucket, root string) (objectStore, error) {
 	endpoint := os.Getenv("S3_ENDPOINT")
 	if endpoint == "" {
 		return nil, fmt.Errorf("s3 root %q needs S3_ENDPOINT in the ingress environment", root)
@@ -422,9 +482,7 @@ func newObjectFS(root string) (*s3FS, error) {
 	if len(members) == 0 {
 		return nil, fmt.Errorf("s3 root %q: S3_ENDPOINT lists no endpoint", root)
 	}
-
-	store := &cachedStore{objectStore: newFailoverStore(members), bucket: bucket, cache: objects}
-	return &s3FS{store: store, prefix: prefix}, nil
+	return newFailoverStore(members), nil
 }
 
 // s3EndpointSecure decides whether an S3_ENDPOINT entry dials TLS.

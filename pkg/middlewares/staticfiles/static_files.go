@@ -92,6 +92,13 @@ func New(ctx context.Context, next http.Handler, config dynamic.StaticFiles, nam
 	logger := middlewares.GetLogger(ctx, name, typeName)
 	logger.Debug().Msg("Creating middleware")
 
+	if config.HostLookup {
+		return newHostStaticFiles(ctx, next, config, name)
+	}
+	if config.HostManifest != "" || len(config.HostAliases) > 0 {
+		return nil, fmt.Errorf("staticFiles: hostManifest and hostAliases require hostLookup: true")
+	}
+
 	root := config.Root
 	if root == "" {
 		root = "."
@@ -123,6 +130,14 @@ func New(ctx context.Context, next http.Handler, config dynamic.StaticFiles, nam
 		rootFS = http.Dir(absRoot)
 	}
 
+	h := newStaticFilesHandler(rootFS, tag, config, name, next)
+	if config.Tag != "" && h.event == nil {
+		logger.Error().Msg("tag is not a publishable key (pk-...); serving pages without the event tag")
+	}
+	return h, nil
+}
+
+func newStaticFilesHandler(rootFS http.FileSystem, tag string, config dynamic.StaticFiles, name string, next http.Handler) *staticFiles {
 	indexFiles := config.IndexFiles
 	if len(indexFiles) == 0 {
 		indexFiles = []string{"index.html", "index.htm"}
@@ -140,9 +155,6 @@ func New(ctx context.Context, next http.Handler, config dynamic.StaticFiles, nam
 	// A bad key is an operator's mistake on one site, and refusing the build would
 	// take the whole host down with it; the pages go out without the tag.
 	event, eventSum := eventOf(config.Tag)
-	if config.Tag != "" && event == nil {
-		logger.Error().Msg("tag is not a publishable key (pk-...); serving pages without the event tag")
-	}
 
 	return &staticFiles{
 		root:             rootFS,
@@ -158,7 +170,7 @@ func New(ctx context.Context, next http.Handler, config dynamic.StaticFiles, nam
 		cacheTag:         tag,
 		name:             name,
 		next:             next,
-	}, nil
+	}
 }
 
 func (h *staticFiles) GetTracingInformation() (string, string) {

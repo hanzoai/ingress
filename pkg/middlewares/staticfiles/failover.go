@@ -88,6 +88,23 @@ func (f *failoverStore) list(ctx context.Context, prefix string) (out []objectIn
 	return
 }
 
+func (f *failoverStore) hasPrefix(ctx context.Context, prefix string) (found bool, err error) {
+	err = f.try(ctx, func(m int) error {
+		if pc, ok := f.members[m].(prefixChecker); ok {
+			var e error
+			found, e = pc.hasPrefix(ctx, prefix)
+			return e
+		}
+		items, e := f.members[m].list(ctx, prefix)
+		if e != nil {
+			return e
+		}
+		found = len(items) > 0
+		return nil
+	})
+	return
+}
+
 // versioned is a stream that can report the version of the object it reads.
 type versioned interface{ Stat() (s3.ObjectInfo, error) }
 
