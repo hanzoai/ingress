@@ -102,7 +102,7 @@ const App = () => {
           }}
         >
           <VersionProvider>
-            <HashRouter basename={import.meta.env.VITE_APP_BASE_URL || ''}>
+            <HashRouter basename={import.meta.env.APP_BASE_URL || ''}>
               {customGlobalStyle()}
               <ScrollToTop />
               <Routes />

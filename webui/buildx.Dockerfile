@@ -1,18 +1,16 @@
-FROM node:24-alpine3.22
+FROM oven/bun:1.3.9-alpine
 
 ENV WEBUI_DIR=/src/webui
 RUN mkdir -p $WEBUI_DIR
 
-RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+COPY package.json bun.lock $WEBUI_DIR/
 
-COPY package.json pnpm-lock.yaml $WEBUI_DIR/
-
-ENV VITE_APP_BASE_URL=""
-ENV VITE_APP_BASE_API_URL="/v1/ingress"
+ENV APP_BASE_URL=""
+ENV APP_BASE_API_URL="/v1/ingress"
 
 WORKDIR $WEBUI_DIR
 
-RUN pnpm install --frozen-lockfile
+RUN bun install --frozen-lockfile
 
 COPY . $WEBUI_DIR/
 

@@ -10,7 +10,11 @@ async function verifySignature(
 ): Promise<VerificationResult> {
   return new Promise((resolve) => {
     const requestId = Math.random().toString(36).substring(2)
-    const worker = new Worker(new URL('./scriptVerificationWorker.ts', import.meta.url), { type: 'module' })
+    const workerUrl =
+      typeof __SCRIPT_VERIFICATION_WORKER_FILE__ === 'string' && __SCRIPT_VERIFICATION_WORKER_FILE__
+        ? new URL(`./${__SCRIPT_VERIFICATION_WORKER_FILE__}`, import.meta.url)
+        : new URL('./scriptVerificationWorker.ts', import.meta.url)
+    const worker = new Worker(workerUrl, { type: 'module' })
 
     const timeout = setTimeout(() => {
       worker.terminate()

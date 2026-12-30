@@ -1,3 +1,5 @@
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test'
+
 import { makeRowRender, TcpMiddlewares as TcpMiddlewaresPage, TcpMiddlewaresRender } from './TcpMiddlewares'
 
 import * as useFetchWithPagination from 'hooks/use-fetch-with-pagination'
@@ -5,6 +7,10 @@ import { useFetchWithPaginationMock } from 'utils/mocks'
 import { renderWithProviders } from 'utils/test'
 
 describe('<TcpMiddlewaresPage />', () => {
+  afterEach(() => {
+    mock.restore()
+  })
+
   it('should render the middlewares list', () => {
     const pages = [
       {
@@ -25,16 +31,16 @@ describe('<TcpMiddlewaresPage />', () => {
         type: 'ipWhiteList',
       },
     ].map(makeRowRender())
-    const mock = vi
-      .spyOn(useFetchWithPagination, 'default')
-      .mockImplementation(() => useFetchWithPaginationMock({ pages }))
+    const fetchSpy = spyOn(useFetchWithPagination, 'default').mockImplementation(() =>
+      useFetchWithPaginationMock({ pages }),
+    )
 
     const { container, getByTestId } = renderWithProviders(<TcpMiddlewaresPage />, {
       route: '/tcp/middlewares',
       withPage: true,
     })
 
-    expect(mock).toHaveBeenCalled()
+    expect(fetchSpy).toHaveBeenCalled()
     expect(getByTestId('/tcp/middlewares page')).toBeInTheDocument()
     const tbody = container.querySelectorAll('div[role="table"] > div[role="rowgroup"]')[1]
     expect(tbody.querySelectorAll('a[role="row"]')).toHaveLength(2)

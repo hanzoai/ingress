@@ -23,13 +23,13 @@
     "allowSyntheticDefaultImports": true,
     "esModuleInterop": true,
     "noImplicitAny": false,
-    "types": ["vitest/globals"],
+    "types": ["bun"],
     "paths": {
       "*": [
         "./src/*"
       ]
     }
   },
-  "include": ["src", "test/setup.ts", "types/*.d.ts"],
+  "include": ["src", "test/**/*.ts"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }

@@ -1,3 +1,5 @@
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test'
+
 import { HttpServices as HttpServicesPage, HttpServicesRender, makeRowRender } from './HttpServices'
 
 import * as useFetchWithPagination from 'hooks/use-fetch-with-pagination'
@@ -5,6 +7,10 @@ import { useFetchWithPaginationMock } from 'utils/mocks'
 import { renderWithProviders } from 'utils/test'
 
 describe('<HttpServicesPage />', () => {
+  afterEach(() => {
+    mock.restore()
+  })
+
   it('should render the services list', () => {
     const pages = [
       {
@@ -45,16 +51,16 @@ describe('<HttpServicesPage />', () => {
         type: 'weighted',
       },
     ].map(makeRowRender())
-    const mock = vi
-      .spyOn(useFetchWithPagination, 'default')
-      .mockImplementation(() => useFetchWithPaginationMock({ pages }))
+    const fetchSpy = spyOn(useFetchWithPagination, 'default').mockImplementation(() =>
+      useFetchWithPaginationMock({ pages }),
+    )
 
     const { container, getByTestId } = renderWithProviders(<HttpServicesPage />, {
       route: '/http/services',
       withPage: true,
     })
 
-    expect(mock).toHaveBeenCalled()
+    expect(fetchSpy).toHaveBeenCalled()
     expect(getByTestId('/http/services page')).toBeInTheDocument()
     const tbody = container.querySelectorAll('div[role="table"] > div[role="rowgroup"]')[1]
     expect(tbody.querySelectorAll('a[role="row"]')).toHaveLength(4)

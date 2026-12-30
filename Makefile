@@ -50,11 +50,11 @@ clean-webui:
 	printf 'For more information see `webui/readme.md`' > webui/static/DONT-EDIT-FILES-IN-THIS-DIRECTORY.md
 
 webui/static/index.html:
-	@if command -v pnpm >/dev/null 2>&1; then \
-		( cd webui && pnpm install --frozen-lockfile && pnpm build ); \
+	@if command -v bun >/dev/null 2>&1; then \
+		( cd webui && bun install --frozen-lockfile && bun run build ); \
 	else \
 		$(MAKE) build-webui-image; \
-		docker run --rm -v "$(PWD)/webui/static":'/src/webui/static' hanzo-ingress-webui pnpm build; \
+		docker run --rm -v "$(PWD)/webui/static":'/src/webui/static' hanzo-ingress-webui bun run build; \
 		docker run --rm -v "$(PWD)/webui/static":'/src/webui/static' hanzo-ingress-webui chown -R $(shell id -u):$(shell id -g) ./static; \
 	fi
 	printf 'For more information see `webui/readme.md`' > webui/static/DONT-EDIT-FILES-IN-THIS-DIRECTORY.md
@@ -145,8 +145,8 @@ test-knative-conformance: build-image-dirty
 #? test-ui-unit: Run the unit tests for the webui
 test-ui-unit:
 	$(MAKE) build-webui-image
-	docker run --rm -v "$(PWD)/webui/static":'/src/webui/static' hanzo-ingress-webui pnpm install --frozen-lockfile
-	docker run --rm -v "$(PWD)/webui/static":'/src/webui/static' hanzo-ingress-webui pnpm test:unit:ci
+	docker run --rm -v "$(PWD)/webui/static":'/src/webui/static' hanzo-ingress-webui bun install --frozen-lockfile
+	docker run --rm -v "$(PWD)/webui/static":'/src/webui/static' hanzo-ingress-webui bun run test:unit:ci
 
 .PHONY: pull-images
 #? pull-images: Pull all Docker images to avoid timeout during integration tests

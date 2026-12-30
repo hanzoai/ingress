@@ -1,3 +1,5 @@
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test'
+
 import { HttpMiddlewares as HttpMiddlewaresPage, HttpMiddlewaresRender, makeRowRender } from './HttpMiddlewares'
 
 import * as useFetchWithPagination from 'hooks/use-fetch-with-pagination'
@@ -5,6 +7,10 @@ import { useFetchWithPaginationMock } from 'utils/mocks'
 import { renderWithProviders } from 'utils/test'
 
 describe('<HttpMiddlewaresPage />', () => {
+  afterEach(() => {
+    mock.restore()
+  })
+
   it('should render the middleware list', () => {
     const pages = [
       {
@@ -72,16 +78,16 @@ describe('<HttpMiddlewaresPage />', () => {
         type: 'chain',
       },
     ].map(makeRowRender())
-    const mock = vi
-      .spyOn(useFetchWithPagination, 'default')
-      .mockImplementation(() => useFetchWithPaginationMock({ pages }))
+    const fetchSpy = spyOn(useFetchWithPagination, 'default').mockImplementation(() =>
+      useFetchWithPaginationMock({ pages }),
+    )
 
     const { container, getByTestId } = renderWithProviders(<HttpMiddlewaresPage />, {
       route: '/http/middlewares',
       withPage: true,
     })
 
-    expect(mock).toHaveBeenCalled()
+    expect(fetchSpy).toHaveBeenCalled()
     expect(getByTestId('/http/middlewares page')).toBeInTheDocument()
     const tbody = container.querySelectorAll('div[role="table"] > div[role="rowgroup"]')[1]
     expect(tbody.querySelectorAll('a[role="row"]')).toHaveLength(5)

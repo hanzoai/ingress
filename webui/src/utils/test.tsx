@@ -1,16 +1,11 @@
-import { cleanup, render } from '@testing-library/react'
+import { render } from '@testing-library/react'
 import { FaencyProvider } from '@traefiklabs/faency'
 import { HelmetProvider } from 'react-helmet-async'
 import { MemoryRouter } from 'react-router'
 import { SWRConfig } from 'swr'
-import { afterEach } from 'vitest'
 
 import Page from '../layout/Page'
 import fetch from '../libs/fetch'
-
-afterEach(() => {
-  cleanup()
-})
 
 function customRender(ui: React.ReactElement, options = {}) {
   return render(ui, {
