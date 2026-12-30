@@ -1,9 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, mock, spyOn, beforeEach, afterEach } from 'bun:test'
 
 import verifySignature from './scriptVerification'
 
 describe('Script Signature Verification - Integration Tests', () => {
-  let fetchMock: ReturnType<typeof vi.fn>
+  let fetchMock: ReturnType<typeof mock>
+  let originalFetch: typeof globalThis.fetch
 
   const SCRIPT_URL = 'https://example.com/script.js'
   const SIGNATURE_URL = 'https://example.com/script.js.sig'
@@ -14,9 +15,13 @@ describe('Script Signature Verification - Integration Tests', () => {
   const CORRUPTED_SCRIPT = "console.log('Malicious code injected!');"
 
   beforeEach(() => {
-    vi.clearAllMocks()
-    fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
+    originalFetch = globalThis.fetch
+    fetchMock = mock()
+    globalThis.fetch = fetchMock as unknown as typeof globalThis.fetch
+  })
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
   })
 
   it('should verify a valid script with correct signature through real worker', async () => {
@@ -143,7 +148,7 @@ describe('Script Signature Verification - Integration Tests', () => {
       ),
     )
 
-    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const consoleErrorSpy = spyOn(console, 'error').mockImplementation(() => {})
 
     const result = await verifySignature(SCRIPT_URL, SIGNATURE_URL, TEST_PUBLIC_KEY)
 

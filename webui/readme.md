@@ -20,17 +20,17 @@ make clean-webui generate-webui # Generate static contents in `webui/static/` fo
 
 ## How to build (only for frontend developer)
 
-- prerequisite: [Node 24](https://nodejs.org) [pnpm](https://pnpm.io/)
+- prerequisite: [Bun 1.3.9](https://bun.sh/)
 
 - Go to the `webui/` directory
 
 - To install dependencies:
 
-  - `pnpm install`
+  - `bun install`
 
 - Build static Web UI:
 
-  - `pnpm build`
+  - `bun run build`
 
 - Static contents are built in the `webui/static/` directory
 
@@ -39,10 +39,8 @@ make clean-webui generate-webui # Generate static contents in `webui/static/` fo
 The build allows to:
   - optimize all JavaScript
   - optimize all CSS
-  - add vendor prefixes to CSS (cross-browser support)
   - add a hash in the file names to prevent browser cache problems
-  - optimize all images at build time
-  - bundle JavaScript in one file
+  - bundle JavaScript cleanly with `Bun.build()`
 
 ## How to edit (only for frontend developer)
 
@@ -52,20 +50,17 @@ The build allows to:
 - Edit files in `webui/src/`
 - Create and populate the `.env` file using the values inside `.env.sample` file.
 - Run in development mode :
-  - `pnpm dev`
+  - `bun run dev`
 - The application will be available at `http://localhost:3000/`. On development mode, the application will run with mocked data served by [Mock Service Worker](https://mswjs.io/).
 
 ## How to run tests
 
 - Execute the following commands:
-  - `pnpm test`
-  - or `pnpm test:watch` if you want them in watch mode
+  - `bun test`
+  - or `bun run test:watch` if you want them in watch mode
 
 ## Libraries
 
-- [Node](https://nodejs.org)
-- [pnpm](https://pnpm.io/)
+- [Bun](https://bun.sh/)
 - [React](https://reactjs.org/)
-- [Vite](https://vitejs.dev/)
-- [Vitest](https://vitest.dev/)
 - [Mock Service Worker](https://mswjs.io/)

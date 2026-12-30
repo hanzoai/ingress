@@ -12,7 +12,6 @@ hashes.sha512Async = (message) => Promise.resolve(hash(message))
 
 function base64ToArrayBuffer(base64: string): ArrayBuffer {
   try {
-    // @ts-expect-error - fromBase64 is not yet in all TypeScript lib definitions
     const bytes = Uint8Array.fromBase64(base64)
     return bytes.buffer
   } catch {
@@ -86,7 +85,6 @@ function parseSignature(signatureBuffer: ArrayBuffer): Uint8Array {
   // hex decoding
   if (signatureText.length === 128 && /^[0-9a-fA-F]+$/.test(signatureText)) {
     try {
-      // @ts-expect-error - fromHex is not yet in all TypeScript lib definitions
       return Uint8Array.fromHex(signatureText)
     } catch {
       // Fallback for browsers without Uint8Array.fromHex()

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, mock, spyOn, beforeEach, afterEach } from 'bun:test'
 
 import verifySignature from './scriptVerification'
 
@@ -7,8 +7,8 @@ const MOCK_PUBLIC_KEY = 'MCowBQYDK2VwAyEAWH71OHphISjNK3mizCR/BawiDxc6IXT1vFHpBcx
 class MockWorker {
   onmessage: ((event: MessageEvent) => void) | null = null
   onerror: ((error: ErrorEvent) => void) | null = null
-  postMessage = vi.fn()
-  terminate = vi.fn()
+  postMessage = mock(() => {})
+  terminate = mock(() => {})
 
   simulateMessage(data: unknown) {
     if (this.onmessage) {
@@ -28,8 +28,6 @@ describe('verifySignature', () => {
   let originalWorker: typeof Worker
 
   beforeEach(() => {
-    vi.clearAllMocks()
-
     originalWorker = globalThis.Worker
 
     mockWorkerInstance = new MockWorker()
@@ -44,7 +42,7 @@ describe('verifySignature', () => {
 
   afterEach(() => {
     globalThis.Worker = originalWorker
-    vi.restoreAllMocks()
+    mock.restore()
   })
 
   it('should return true when verification succeeds', async () => {
@@ -75,7 +73,7 @@ describe('verifySignature', () => {
   })
 
   it('should return false when verification fails', async () => {
-    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const consoleErrorSpy = spyOn(console, 'error').mockImplementation(() => {})
 
     const promise = verifySignature(SCRIPT_PATH, `${SCRIPT_PATH}.sig`, MOCK_PUBLIC_KEY)
 
@@ -97,7 +95,7 @@ describe('verifySignature', () => {
   })
 
   it('should return false when worker throws an error', async () => {
-    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const consoleErrorSpy = spyOn(console, 'error').mockImplementation(() => {})
 
     const promise = verifySignature(SCRIPT_PATH, `${SCRIPT_PATH}.sig`, MOCK_PUBLIC_KEY)
 

@@ -1,15 +1,13 @@
 # syntax=docker/dockerfile:1
 
 # ---- Stage 1: Build WebUI dashboard ----
-FROM --platform=$BUILDPLATFORM node:24-alpine3.22@sha256:191c9f0080fcbbc6547a85dc0ff7988072214a355aabdc1d2ec55a7dae5eea8a AS webui
-
-RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+FROM --platform=$BUILDPLATFORM oven/bun:1.3.9-alpine AS webui
 
 WORKDIR /src/webui
-COPY webui/package.json webui/pnpm-lock.yaml ./
-RUN pnpm install --frozen-lockfile
+COPY webui/package.json webui/bun.lock ./
+RUN bun install --frozen-lockfile
 COPY webui/ ./
-RUN pnpm build
+RUN bun run build
 
 # ---- Stage 2: Build Go binary ----
 FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder

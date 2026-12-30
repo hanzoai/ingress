@@ -1,6 +1,6 @@
 const getBasePath = () => {
-  const { VITE_APP_BASE_API_URL } = import.meta.env
-  const basePath = window.APIUrl || VITE_APP_BASE_API_URL || ''
+  const baseApiUrl = import.meta.env.APP_BASE_API_URL
+  const basePath = window.APIUrl || baseApiUrl || ''
 
   return basePath.endsWith('/') ? basePath.slice(0, -1) : basePath
 }

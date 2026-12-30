@@ -79,7 +79,7 @@
     "error": [
       "message 1",
       "message 2",
-      "('colorByStatus' export is incompatible). Learn more at https://github.com/vitejs/vite-plugin-react/tree/main/packages/plugin-react#consistent-components-exports"
+      "('colorByStatus' export is incompatible). Check component exports configuration."
     ],
     "status": "enabled",
     "usedBy": ["foo@docker", "bar@file"],
