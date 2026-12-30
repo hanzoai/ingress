@@ -1,6 +1,6 @@
 # Factory builds both platforms, then verifies the manifest in the Hanzo registry.
 # Deployments pin a reviewed digest in hanzo-inc/universe.
-version: 1.10.37
+version: 1.10.38
 images:
   - name: ingress
     context: .
