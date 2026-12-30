@@ -184,6 +184,38 @@ func TestHanzodLeaseStorePurePQZAP(t *testing.T) {
 	if err != nil || absent.Exists {
 		t.Fatalf("expected absent record: absent=%+v err=%v", absent, err)
 	}
+
+	gotOrder := prioritizeLocalZAPLeaseEndpoints([]string{"dgx.zt:9182", "van.zt:9182", "evo.zt:9182"}, "evo.local")
+	if len(gotOrder) != 3 || gotOrder[0] != "evo.zt:9182" || gotOrder[1] != "dgx.zt:9182" || gotOrder[2] != "van.zt:9182" {
+		t.Fatalf("unexpected local-first endpoint ordering: %v", gotOrder)
+	}
+
+	// Verify fast failover past a stalled TCP listener (blackholed TLS handshake) within 2s poll budget.
+	blackhole, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blackhole.Close()
+	go func() {
+		for {
+			c, err := blackhole.Accept()
+			if err != nil {
+				return
+			}
+			time.AfterFunc(5*time.Second, func() { _ = c.Close() })
+		}
+	}()
+	fastStore, err := newHanzodLeaseStore([]string{"zap+pq://" + blackhole.Addr().String(), "zap+pq://" + ln.Addr().String()}, cliTLS, "", true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fastStore.timeout = 250 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	rec, err = fastStore.Get(ctx, want.Key)
+	if err != nil || !rec.Exists || rec.Lease.Epoch != want.Epoch {
+		t.Fatalf("fast failover past blackholed peer failed: rec=%+v err=%v", rec, err)
+	}
 }
 
 func TestClientTLSServerNamePreservedInHanzodLeaseStore(t *testing.T) {
