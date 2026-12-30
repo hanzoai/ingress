@@ -1,12 +1,12 @@
 // Package service: zap_backend wires an unconditional Pure-PQ mTLS 1.3 ZAP
-// transport for internal Hanzo backends (e.g. hanzo-cloud:9653).
+// transport for internal Hanzo backends (e.g. cloud.zt:9653).
 //
 // Activation:
 //  1. First-class backend URL scheme in route configs:
-//     url: "zap+pq://cloud.hanzo.svc.cluster.local:9653"
-//     url: "zap://cloud.hanzo.svc.cluster.local:9653"
-//  2. Legacy host:port allowlist via env var INGRESS_ZAP_BACKENDS:
-//     INGRESS_ZAP_BACKENDS=cloud.hanzo.svc.cluster.local:9653
+//     url: "zap+pq://cloud.zt:9653"
+//     url: "zap://cloud.zt:9653"
+//  2. Host:port allowlist via env var ZAP_BACKENDS:
+//     ZAP_BACKENDS=cloud.zt:9653
 //
 // All ZAP backends dial unconditionally over Pure-PQ mTLS 1.3 (FIPS 203
 // ML-KEM-1024 + FIPS 204 ML-DSA certificates) using zap-proto.io/go/transport
@@ -53,26 +53,21 @@ const zapHTTPProto = "ZAP-HTTP/1.0"
 
 // zapBackendEnv is the env var that lists ZAP backend host:port (or
 // zap+pq://host:port) targets, comma-separated.
-const zapBackendEnv = "INGRESS_ZAP_BACKENDS"
+const zapBackendEnv = "ZAP_BACKENDS"
 
 // zapMaxBodyEnv overrides the per-request body cap (bytes) the ZAP-HTTP codec
 // buffers. Defaults to defaultMaxZapBodyBytes.
-const zapMaxBodyEnv = "INGRESS_ZAP_MAX_BODY_BYTES"
+const zapMaxBodyEnv = "ZAP_MAX_BODY_BYTES"
 
 const (
-	zapProtocolEnv      = "INGRESS_ZAP_PROTOCOL"
-	zapTLSCAEnv         = "INGRESS_ZAP_TLS_CA"
-	zapTLSCertEnv       = "INGRESS_ZAP_TLS_CERT"
-	zapTLSKeyEnv        = "INGRESS_ZAP_TLS_KEY"
-	zapTLSServerNameEnv = "INGRESS_ZAP_TLS_SERVER_NAME"
-	zapTLSInsecureEnv   = "INGRESS_ZAP_TLS_INSECURE_SKIP_VERIFY"
-
-	hanzoZAPTLSCAEnv         = "HANZO_ZAP_TLS_CA"
-	hanzoZAPTLSCertEnv       = "HANZO_ZAP_TLS_CERT"
-	hanzoZAPTLSKeyEnv        = "HANZO_ZAP_TLS_KEY"
-	hanzoZAPTLSServerNameEnv = "HANZO_ZAP_TLS_SERVER_NAME"
-	hanzoPQTLSDIR            = "HANZO_PQ_TLS_DIR"
-	defaultPQTLSDIR          = "/etc/hanzo/pq-tls"
+	zapProtocolEnv      = "ZAP_PROTOCOL"
+	zapTLSCAEnv         = "ZAP_TLS_CA"
+	zapTLSCertEnv       = "ZAP_TLS_CERT"
+	zapTLSKeyEnv        = "ZAP_TLS_KEY"
+	zapTLSServerNameEnv = "ZAP_TLS_SERVER_NAME"
+	zapTLSDirEnv        = "ZAP_TLS_DIR"
+	zapTLSInsecureEnv   = "ZAP_TLS_INSECURE_SKIP_VERIFY"
+	defaultPQTLSDIR     = "/etc/hanzo/pq-tls"
 
 	zapScheme         = "zap"
 	zapsScheme        = "zaps"
@@ -95,7 +90,7 @@ const (
 const defaultMaxZapBodyBytes int64 = 64 << 20
 
 // zapBackendRoundTripper routes requests to Pure-PQ mTLS 1.3 ZAP when the
-// request uses a zap:// or zap+pq:// scheme (or matches INGRESS_ZAP_BACKENDS);
+// request uses a zap:// or zap+pq:// scheme (or matches ZAP_BACKENDS);
 // everything else is delegated unchanged to the wrapped RoundTripper.
 type zapBackendRoundTripper struct {
 	next          http.RoundTripper
@@ -104,7 +99,7 @@ type zapBackendRoundTripper struct {
 	nativeAllow   map[string]struct{} // host:port entries speaking zero-JSON native ZAP (zap+native:// / zap+native+pq://)
 	nativePorts   map[string]struct{}
 	portsOnce     sync.Once
-	nativeDefault bool                // INGRESS_ZAP_PROTOCOL=native routes all allowlisted backends via zero-JSON native ZAP
+	nativeDefault bool                // ZAP_PROTOCOL=native routes all allowlisted backends via zero-JSON native ZAP
 	tlsConfig     *tls.Config         // Pure-PQ mTLS 1.3 config (MLKEM1024 + ML-DSA)
 	initErr       error               // fail-closed error if Pure-PQ TLS config parsing failed (applies only to ZAP requests)
 	maxBody       int64
@@ -134,7 +129,7 @@ func (z *zapBackendRoundTripper) initPortSets() {
 }
 
 // newZapBackendRoundTripper wraps next so zap:// / zap+pq:// backend URLs and
-// INGRESS_ZAP_BACKENDS entries unconditionally dial over Pure-PQ mTLS 1.3 ZAP.
+// ZAP_BACKENDS entries unconditionally dial over Pure-PQ mTLS 1.3 ZAP.
 // Non-ZAP requests (http://, https://) pass straight through to next.
 func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) http.RoundTripper {
 	entries := parseZapBackendList(os.Getenv(zapBackendEnv))
@@ -332,24 +327,15 @@ func validateZapPurePQCA(ca string) error {
 	return nil
 }
 
-func firstNonEmptyEnv(keys ...string) string {
-	for _, k := range keys {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
 func loadZapPurePQTLSConfig(fallback *tls.Config) (*tls.Config, error) {
-	ca := firstNonEmptyEnv(zapTLSCAEnv, hanzoZAPTLSCAEnv)
-	cert := firstNonEmptyEnv(zapTLSCertEnv, hanzoZAPTLSCertEnv)
-	key := firstNonEmptyEnv(zapTLSKeyEnv, hanzoZAPTLSKeyEnv)
-	serverName := firstNonEmptyEnv(zapTLSServerNameEnv, hanzoZAPTLSServerNameEnv)
+	ca := strings.TrimSpace(os.Getenv(zapTLSCAEnv))
+	cert := strings.TrimSpace(os.Getenv(zapTLSCertEnv))
+	key := strings.TrimSpace(os.Getenv(zapTLSKeyEnv))
+	serverName := strings.TrimSpace(os.Getenv(zapTLSServerNameEnv))
 	insecure := parseEnvBool(os.Getenv(zapTLSInsecureEnv))
 
 	if ca == "" && cert == "" && key == "" {
-		if dir := strings.TrimSpace(os.Getenv(hanzoPQTLSDIR)); dir != "" {
+		if dir := strings.TrimSpace(os.Getenv(zapTLSDirEnv)); dir != "" {
 			ca = filepath.Join(dir, "ca.crt")
 			cert = filepath.Join(dir, "tls.crt")
 			key = filepath.Join(dir, "tls.key")
@@ -370,7 +356,7 @@ func loadZapPurePQTLSConfig(fallback *tls.Config) (*tls.Config, error) {
 		return zaptransport.PurePQTLSConfig(fallback), nil
 	}
 	if (cert == "") != (key == "") {
-		return nil, errors.New("zap-backend: INGRESS_ZAP_TLS_CERT and INGRESS_ZAP_TLS_KEY must both be set")
+		return nil, errors.New("zap-backend: ZAP_TLS_CERT and ZAP_TLS_KEY must both be set")
 	}
 
 	clientTLS := &types.ClientTLS{

@@ -387,13 +387,19 @@ func newObjectFS(root string) (*s3FS, error) {
 
 	// S3_ENDPOINT is one endpoint or a comma-separated list of equivalent
 	// ones; reads fail over across the list.
+	useSSLEnv := os.Getenv("S3_USE_SSL")
 	var members []objectStore
-	for _, ep := range strings.Split(endpoint, ",") {
-		ep = ingressfabric.NormalizeS3Endpoint(ep)
+	for _, raw := range strings.Split(endpoint, ",") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		secure := s3EndpointSecure(raw, useSSLEnv)
+		ep := ingressfabric.NormalizeS3Endpoint(raw)
 		if ep == "" {
 			continue
 		}
-		client, err := clientFor(ep, region, accessKey, secretKey, os.Getenv("S3_USE_SSL") == "true")
+		client, err := clientFor(ep, region, accessKey, secretKey, secure)
 		if err != nil {
 			return nil, fmt.Errorf("s3 client: %w", err)
 		}
@@ -405,6 +411,31 @@ func newObjectFS(root string) (*s3FS, error) {
 
 	store := &cachedStore{objectStore: newFailoverStore(members), bucket: bucket, cache: objects}
 	return &s3FS{store: store, prefix: prefix}, nil
+}
+
+// s3EndpointSecure decides whether an S3_ENDPOINT entry dials TLS.
+// Explicit URL schemes take precedence; otherwise S3_USE_SSL is honored when
+// set. Unset S3_USE_SSL on *.zt / zt:// fabric endpoints defaults to TLS
+// rather than silently downgrading to plaintext HTTP.
+func s3EndpointSecure(raw, useSSLEnv string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case strings.HasPrefix(lower, "https://"),
+		strings.HasPrefix(lower, "zt+https://"),
+		strings.HasPrefix(lower, "https+zt://"):
+		return true
+	case strings.HasPrefix(lower, "http://"),
+		strings.HasPrefix(lower, "zt+http://"),
+		strings.HasPrefix(lower, "http+zt://"):
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(useSSLEnv)) {
+	case "true", "1", "yes":
+		return true
+	case "false", "0", "no":
+		return false
+	}
+	return ingressfabric.IsTarget(raw)
 }
 
 // storeConns is the store client's pool of kept-alive connections, and so also

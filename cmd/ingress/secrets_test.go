@@ -64,9 +64,9 @@ func TestLoadDNSCredential_UnreachableKMSLeavesTheEnvironment(t *testing.T) {
 	// which is the shape of a KMS that is there and not answering.
 	srv := httptest.NewTLSServer(nil)
 	defer srv.Close()
-	t.Setenv("INGRESS_KMS_ENDPOINT", srv.URL)
-	t.Setenv("INGRESS_KMS_CLIENT_ID", "ingress")
-	t.Setenv("INGRESS_KMS_CLIENT_SECRET", "shhh")
+	t.Setenv("KMS_ENDPOINT", srv.URL)
+	t.Setenv("KMS_CLIENT_ID", "ingress")
+	t.Setenv("KMS_CLIENT_SECRET", "shhh")
 
 	client, err := kms.FromEnv()
 	if err != nil {
@@ -101,9 +101,9 @@ func TestEdgeSecrets_NoResolverReadsNothing(t *testing.T) {
 	fill(t)
 	// Configured for KMS, and pointed at nothing that answers: reaching it
 	// would fail, and reaching it at all is the thing being ruled out.
-	t.Setenv("INGRESS_KMS_ENDPOINT", "https://127.0.0.1:1")
-	t.Setenv("INGRESS_KMS_CLIENT_ID", "ingress")
-	t.Setenv("INGRESS_KMS_CLIENT_SECRET", "shhh")
+	t.Setenv("KMS_ENDPOINT", "https://127.0.0.1:1")
+	t.Setenv("KMS_CLIENT_ID", "ingress")
+	t.Setenv("KMS_CLIENT_SECRET", "shhh")
 
 	start := time.Now()
 	seal := edgeSecrets(&static.Configuration{})
