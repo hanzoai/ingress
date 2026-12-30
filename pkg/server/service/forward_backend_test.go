@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -312,27 +313,58 @@ func TestForwardBackend_DefaultOff(t *testing.T) {
 		}
 	})
 
-	t.Run("composed edge seam, both env empty passes HTTP through", func(t *testing.T) {
-		// With both ZAP legs' env empty, forward leg is inert and ordinary HTTP
-		// requests pass directly through to next unchanged (while zap:// and
-		// zap+pq:// URLs remain first-class).
+	t.Run("composed edge seam, both env empty enforces Strict Pure-PQ default and passes HTTPS/loopback through", func(t *testing.T) {
+		// With both ZAP legs' env empty, forward leg is inert and Strict Pure-PQ
+		// default rejects non-loopback plaintext http:// fail-closed while passing
+		// HTTPS and loopback HTTP straight through to next (and explicit
+		// INGRESS_ALLOW_PLAINTEXT_HTTP=true permits non-loopback HTTP).
 		t.Setenv(forwardZapAddrEnv, "")
 		t.Setenv(forwardRoutesEnv, "")
 		t.Setenv(zapBackendEnv, "")
-		var hit bool
+		t.Setenv(ingressRequirePQEnv, "")
+		t.Setenv(hanzoZapRequirePQEnv, "")
+		t.Setenv(edgeRequirePQEnv, "")
+		t.Setenv(ingressAllowPlaintextHTTPEnv, "")
+		t.Setenv(edgeAllowPlaintextHTTPEnv, "")
+		var hits int
 		pass := roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			hit = true
+			hits++
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(nil))}, nil
 		})
 		got := newZapEdgeRoundTripper(pass)
-		req, _ := http.NewRequest(http.MethodGet, "http://example.internal/ok", nil)
-		resp, err := got.RoundTrip(req)
+
+		plainReq, _ := http.NewRequest(http.MethodGet, "http://example.internal/ok", nil)
+		if resp, err := got.RoundTrip(plainReq); !errors.Is(err, ErrPlaintextHTTPForbidden) {
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			t.Fatalf("composed edge seam default MUST reject non-loopback http:// fail-closed, got err=%v", err)
+		}
+		if hits != 0 {
+			t.Fatalf("expected 0 next hits for rejected plaintext, got %d", hits)
+		}
+
+		for _, u := range []string{"https://example.internal/ok", "http://127.0.0.1:8096/ok"} {
+			req, _ := http.NewRequest(http.MethodGet, u, nil)
+			resp, err := got.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("passthrough for %s failed: %v", u, err)
+			}
+			_ = resp.Body.Close()
+		}
+		if hits != 2 {
+			t.Fatalf("composed edge seam must pass HTTPS and loopback HTTP through to next, got %d hits", hits)
+		}
+
+		t.Setenv(ingressAllowPlaintextHTTPEnv, "true")
+		gotOptIn := newZapEdgeRoundTripper(pass)
+		resp, err := gotOptIn.RoundTrip(plainReq)
 		if err != nil {
-			t.Fatalf("http passthrough failed: %v", err)
+			t.Fatalf("explicit opt-in http passthrough failed: %v", err)
 		}
 		_ = resp.Body.Close()
-		if !hit {
-			t.Fatal("composed edge seam must pass non-ZAP HTTP requests straight through to next")
+		if hits != 3 {
+			t.Fatalf("expected 3 total hits after explicit plaintext opt-in, got %d", hits)
 		}
 	})
 }

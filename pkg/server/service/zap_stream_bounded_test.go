@@ -39,10 +39,11 @@ func testZapGenerationDrain(t *testing.T, expire bool) {
 	})
 	tr := newZapStreamTransport("cloud.zt:9653", &tls.Config{ServerName: "127.0.0.1", RootCAs: roots, Certificates: []tls.Certificate{pair}}, 0)
 	tr.lanes = 1
+	tr.probeTimeout = 150 * time.Millisecond
 	if expire {
 		tr.lanes = 2
+		tr.probeTimeout = 2 * time.Second
 	}
-	tr.probeTimeout = 150 * time.Millisecond
 	tr.readTimeout = 3 * time.Second
 	var dials, posts atomic.Int32
 	started := make(chan struct{})
