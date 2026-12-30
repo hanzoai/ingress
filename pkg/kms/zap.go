@@ -13,16 +13,17 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/valyala/fasthttp"
+	gwedge "github.com/hanzoai/gateway/v2/edge"
 	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	"hanzo.ai/ingress/pkg/types"
+	zaplib "lux.network/zap"
 	zaptransport "zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 )
 
 const (
@@ -34,11 +35,10 @@ const (
 	envZAPTLSInsecure   = "ZAP_TLS_INSECURE_SKIP_VERIFY"
 	defaultPQTLSDIR     = "/etc/hanzo/pq-tls"
 
-	zapStreamALPN       = "zap-stream/1"
-	zapStreamMethodHTTP = uint32(1)
-	zapDialTimeout      = 10 * time.Second
-	zapReadBufSize      = 16 << 10
-	zapMaxReqBodyBytes  = 1 << 20
+	zapDialTimeout     = 10 * time.Second
+	zapReadBufSize     = 16 << 10
+	zapMaxReqBodyBytes = 1 << 20
+	zapMaxFrameSize    = 64 << 20
 )
 
 func parseEnvBool(raw string) bool {
@@ -169,10 +169,9 @@ func loadZAPPurePQTLSConfig() (*tls.Config, error) {
 	return zaptransport.PurePQTLSConfig(base), nil
 }
 
-// zapPQRoundTripper speaks zap-proto.io/http over Pure-PQ mTLS 1.3
-// (ML-KEM-1024 + FIPS 204 ML-DSA) with Hanzo ZT fabric dialing for *.zt
-// endpoints. Supports both ALPN "zap-stream/1" multiplexed streams and
-// length-prefixed zaphttp frames on rolling upgrades.
+// zapPQRoundTripper speaks Pure Native Binary PQ ZAP (0x82 OpRequest /
+// 0x83 OpResponse / 0x84 StreamFrame, NextProtos nil) over Pure-PQ mTLS 1.3
+// (ML-KEM-1024 + FIPS 204 ML-DSA) with Hanzo ZT fabric dialing for *.zt endpoints.
 type zapPQRoundTripper struct {
 	tlsConfig *tls.Config
 }
@@ -189,7 +188,7 @@ func (t *zapPQRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 
 	cfg := zaptransport.PurePQTLSConfig(t.tlsConfig)
-	cfg.NextProtos = []string{zapStreamALPN}
+	cfg.NextProtos = nil
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
 		if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
 			cfg.ServerName = host
@@ -220,41 +219,40 @@ func (t *zapPQRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	stop := context.AfterFunc(ctx, func() { _ = tc.Close() })
 	defer stop()
 
-	reqFrame, err := marshalKMSZapRequest(req, addr)
+	reqFrame, err := marshalKMSNativeZapRequest(req, addr)
 	if err != nil {
 		return nil, err
 	}
 
-	switch st.NegotiatedProtocol {
-	case zapStreamALPN:
-		return roundTripKMSZapStream(tc, req, reqFrame)
-	case "":
-		return roundTripKMSZapFramed(ctx, tc, req, reqFrame)
-	default:
-		return nil, fmt.Errorf("kms zap unexpected ALPN %q from %s (want %q)", st.NegotiatedProtocol, addr, zapStreamALPN)
-	}
+	return roundTripKMSNativeZap(ctx, tc, req, reqFrame)
 }
 
-func marshalKMSZapRequest(req *http.Request, addr string) ([]byte, error) {
-	freq := fasthttp.AcquireRequest()
-	defer fasthttp.ReleaseRequest(freq)
-
+func marshalKMSNativeZapRequest(req *http.Request, addr string) ([]byte, error) {
 	method := req.Method
 	if method == "" {
 		method = http.MethodGet
 	}
-	freq.Header.SetMethod(method)
-	freq.SetRequestURI(req.URL.RequestURI())
-	if req.Host != "" {
-		freq.Header.SetHost(req.Host)
-	} else {
-		freq.Header.SetHost(addr)
+	opID := method + " " + req.URL.RequestURI()
+
+	pairs := make([]gwedge.HeaderPair, 0, len(req.Header)+1)
+	host := req.Host
+	if host == "" {
+		host = addr
+	}
+	if host != "" {
+		pairs = append(pairs, gwedge.HeaderPair{Key: "Host", Value: host})
 	}
 	for k, vals := range req.Header {
+		ck := textproto.CanonicalMIMEHeaderKey(k)
+		if ck == "Host" && host != "" {
+			continue
+		}
 		for _, v := range vals {
-			freq.Header.Add(k, v)
+			pairs = append(pairs, gwedge.HeaderPair{Key: ck, Value: v})
 		}
 	}
+
+	var payload []byte
 	if req.Body != nil && req.Body != http.NoBody {
 		body, err := io.ReadAll(io.LimitReader(req.Body, zapMaxReqBodyBytes+1))
 		_ = req.Body.Close()
@@ -264,80 +262,25 @@ func marshalKMSZapRequest(req *http.Request, addr string) ([]byte, error) {
 		if len(body) > zapMaxReqBodyBytes {
 			return nil, fmt.Errorf("kms zap request body exceeds %d bytes", zapMaxReqBodyBytes)
 		}
-		freq.SetBodyRaw(body)
+		payload = body
 	}
 
-	frame, err := zaphttp.AppendRequest(nil, freq)
+	msg, err := gwedge.BuildOpRequest(gwedge.OpRequest{
+		OpID:    opID,
+		Headers: pairs,
+		Payload: payload,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("kms zap marshal request: %w", err)
+		return nil, fmt.Errorf("kms zap build op request: %w", err)
 	}
-	if len(frame) == 0 || uint64(len(frame)) > zaphttp.MaxFrameSize {
+	frame := msg.Bytes()
+	if len(frame) == 0 || uint64(len(frame)) > zapMaxFrameSize {
 		return nil, fmt.Errorf("kms zap invalid request frame size %d", len(frame))
 	}
 	return frame, nil
 }
 
-func roundTripKMSZapStream(tc *tls.Conn, req *http.Request, reqFrame []byte) (*http.Response, error) {
-	conn := zaptransport.NewConn(tc, nil)
-	defer func() { _ = conn.Close() }()
-
-	stream, err := conn.OpenStream(zapStreamMethodHTTP, reqFrame)
-	if err != nil {
-		return nil, fmt.Errorf("kms zap open stream: %w", err)
-	}
-	defer func() { _ = stream.CloseSend() }()
-
-	first, err := stream.Recv()
-	if err != nil {
-		return nil, fmt.Errorf("kms zap read response: %w", err)
-	}
-	ft, err := zaphttp.FrameTypeOf(first)
-	if err != nil {
-		return nil, fmt.Errorf("kms zap frame type: %w", err)
-	}
-
-	fresp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseResponse(fresp)
-
-	if ft != zaphttp.FrameResponseHead {
-		if err := zaphttp.UnmarshalResponse(first, fresp); err != nil {
-			return nil, fmt.Errorf("kms zap unmarshal response: %w", err)
-		}
-		return buildKMSHTTPResponse(fresp, fresp.Body(), req), nil
-	}
-
-	if err := zaphttp.UnmarshalResponseHead(first, fresp); err != nil {
-		return nil, fmt.Errorf("kms zap unmarshal response head: %w", err)
-	}
-	var body bytes.Buffer
-	for {
-		chunk, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("kms zap read stream body: %w", err)
-		}
-		cft, ferr := zaphttp.FrameTypeOf(chunk)
-		if ferr == nil {
-			switch cft {
-			case zaphttp.FrameData:
-				data, derr := zaphttp.DataChunkOf(chunk)
-				if derr != nil {
-					return nil, derr
-				}
-				body.Write(data)
-				continue
-			case zaphttp.FrameEnd:
-				return buildKMSHTTPResponse(fresp, body.Bytes(), req), nil
-			}
-		}
-		body.Write(chunk)
-	}
-	return buildKMSHTTPResponse(fresp, body.Bytes(), req), nil
-}
-
-func roundTripKMSZapFramed(ctx context.Context, tc *tls.Conn, req *http.Request, reqFrame []byte) (*http.Response, error) {
+func roundTripKMSNativeZap(ctx context.Context, tc *tls.Conn, req *http.Request, reqFrame []byte) (*http.Response, error) {
 	wbuf := make([]byte, 4+len(reqFrame))
 	binary.BigEndian.PutUint32(wbuf[0:4], uint32(len(reqFrame)))
 	copy(wbuf[4:], reqFrame)
@@ -356,7 +299,7 @@ func roundTripKMSZapFramed(ctx context.Context, tc *tls.Conn, req *http.Request,
 			return nil, err
 		}
 		n := binary.BigEndian.Uint32(lenHdr[:])
-		if n == 0 || uint64(n) > zaphttp.MaxFrameSize {
+		if n == 0 || uint64(n) > zapMaxFrameSize {
 			return nil, fmt.Errorf("kms zap invalid response frame size %d", n)
 		}
 		buf := make([]byte, n)
@@ -373,63 +316,59 @@ func roundTripKMSZapFramed(ctx context.Context, tc *tls.Conn, req *http.Request,
 		}
 		return nil, fmt.Errorf("kms zap read response: %w", err)
 	}
-	ft, err := zaphttp.FrameTypeOf(first)
+	respMsg, err := zaplib.Parse(first)
 	if err != nil {
-		return nil, fmt.Errorf("kms zap frame type: %w", err)
+		return nil, fmt.Errorf("kms zap parse response: %w", err)
+	}
+	opResp, err := gwedge.ReadOpResponse(respMsg)
+	if err != nil {
+		return nil, fmt.Errorf("kms zap read op response: %w", err)
 	}
 
-	fresp := fasthttp.AcquireResponse()
-	defer fasthttp.ReleaseResponse(fresp)
-
-	if ft != zaphttp.FrameResponseHead {
-		if err := zaphttp.UnmarshalResponse(first, fresp); err != nil {
-			return nil, fmt.Errorf("kms zap unmarshal response: %w", err)
-		}
-		return buildKMSHTTPResponse(fresp, fresp.Body(), req), nil
-	}
-
-	if err := zaphttp.UnmarshalResponseHead(first, fresp); err != nil {
-		return nil, fmt.Errorf("kms zap unmarshal response head: %w", err)
-	}
 	var body bytes.Buffer
-	for {
-		frame, err := readFrame()
-		if err != nil {
-			return nil, fmt.Errorf("kms zap read stream frame: %w", err)
-		}
-		sft, err := zaphttp.FrameTypeOf(frame)
-		if err != nil {
-			return nil, err
-		}
-		switch sft {
-		case zaphttp.FrameData:
-			chunk, err := zaphttp.DataChunkOf(frame)
+	if len(opResp.Payload) > 0 {
+		body.Write(opResp.Payload)
+	}
+	if opResp.EdgeFlags&gwedge.EdgeFlagStreaming != 0 {
+		for {
+			raw, err := readFrame()
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("kms zap read stream frame: %w", err)
 			}
-			body.Write(chunk)
-		case zaphttp.FrameEnd:
-			return buildKMSHTTPResponse(fresp, body.Bytes(), req), nil
-		default:
-			return nil, fmt.Errorf("kms zap unexpected stream frame %#x", sft)
+			smsg, err := zaplib.Parse(raw)
+			if err != nil {
+				return nil, fmt.Errorf("kms zap parse stream frame: %w", err)
+			}
+			sf, err := gwedge.ReadStreamFrame(smsg)
+			if err != nil {
+				return nil, fmt.Errorf("kms zap read stream frame payload: %w", err)
+			}
+			if len(sf.Data) > 0 {
+				body.Write(sf.Data)
+			}
+			if sf.Flags&gwedge.StreamFlagEnd != 0 {
+				break
+			}
 		}
 	}
+
+	return buildKMSNativeHTTPResponse(opResp, body.Bytes(), req), nil
 }
 
-func buildKMSHTTPResponse(fresp *fasthttp.Response, rawBody []byte, req *http.Request) *http.Response {
-	statusCode := fresp.StatusCode()
+func buildKMSNativeHTTPResponse(opResp gwedge.OpResponse, rawBody []byte, req *http.Request) *http.Response {
+	statusCode := int(opResp.Status)
 	if statusCode == 0 {
 		statusCode = http.StatusOK
 	}
-	respHeader := make(http.Header)
-	fresp.Header.VisitAll(func(k, v []byte) {
-		respHeader.Add(string(k), string(v))
-	})
+	respHeader := make(http.Header, len(opResp.Headers))
+	for _, kv := range opResp.Headers {
+		respHeader.Add(textproto.CanonicalMIMEHeaderKey(kv.Key), kv.Value)
+	}
 	respBody := append([]byte(nil), rawBody...)
 	return &http.Response{
 		StatusCode:    statusCode,
 		Status:        fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode)),
-		Proto:         "ZAP-HTTP/1.0",
+		Proto:         "ZAP/1.0",
 		ProtoMajor:    1,
 		ProtoMinor:    0,
 		Header:        respHeader,

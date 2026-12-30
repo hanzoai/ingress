@@ -1,13 +1,14 @@
 ---
 title: "Pure-PQ ZAP Backend Transport"
-description: "Route internal Hanzo backends over unconditional Pure-PQ mTLS 1.3 ZAP (ALPN zap-stream/1)."
+description: "Route internal Hanzo backends over unconditional Pure Native Binary PQ mTLS 1.3 ZAP (0x82/0x83/0x84)."
 ---
 
 # Pure-PQ ZAP Backend Transport
 
 The ingress controller dials internal Hanzo backends (such as `cloud.zt:9653`)
-unconditionally over **Pure-PQ mTLS 1.3 ZAP** (`ML-KEM-1024` + FIPS 204 `ML-DSA`
-certificates) using `zap-proto.io/go` striped multiplexing on ALPN `"zap-stream/1"`.
+unconditionally over **Pure Native Binary PQ mTLS 1.3 ZAP** (`ML-KEM-1024` +
+FIPS 204 `ML-DSA` certificates, `NextProtos: nil`) carrying typed zero-JSON
+binary ZAP frames (`OpRequest 0x82`, `OpResponse 0x83`, `StreamFrame 0x84`).
 External client-facing HTTPS/TLS 1.3 (`X25519MLKEM768` / `MLKEM1024`) is unchanged.
 
 ## Route configuration (first-class URL schemes)
