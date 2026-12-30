@@ -107,7 +107,7 @@ spec:
     spec:
       containers:
         - name: whoamiudp
-          image: traefik/whoamiudp:latest
+          image: traefik/whoamiudp:v1.0.1
           ports:
             - containerPort: 8090
 

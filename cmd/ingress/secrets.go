@@ -59,7 +59,7 @@ const envAdopt = "INGRESS_ACME_ADOPT"
 // nobody knew.
 func edgeSeal(client *kms.Client, limit time.Duration) acme.Seal {
 	if client == nil {
-		log.Warn().Msg("ACME state will be written unsealed: set INGRESS_KMS_ENDPOINT so the account key and every leaf private key are encrypted at rest")
+		log.Warn().Msg("ACME state will be written unsealed: set KMS_ENDPOINT so the account key and every leaf private key are encrypted at rest")
 		return acme.Plain()
 	}
 

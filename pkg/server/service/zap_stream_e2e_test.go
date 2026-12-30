@@ -212,12 +212,12 @@ func TestZapStreamE2E_EdgeHTTPS_To_PurePQ_ZAP_UnaryAndSSE(t *testing.T) {
 	}, backendHandler)
 	defer stopBackend()
 
-	// Configure ingress with HANZO_ZAP_TLS_* (NO INGRESS_ZAP_BACKENDS env var,
+	// Configure ingress with ZAP_TLS_* (NO ZAP_BACKENDS env var,
 	// NO *_ZAP_PURE_PQ env toggle!) — pure first-class zap+pq:// and zap:// URLs.
 	t.Setenv(zapBackendEnv, "")
-	t.Setenv(hanzoZAPTLSCAEnv, pqCAFile)
-	t.Setenv(hanzoZAPTLSCertEnv, pqCliCert)
-	t.Setenv(hanzoZAPTLSKeyEnv, pqCliKey)
+	t.Setenv(zapTLSCAEnv, pqCAFile)
+	t.Setenv(zapTLSCertEnv, pqCliCert)
+	t.Setenv(zapTLSKeyEnv, pqCliKey)
 
 	rt := newZapBackendRoundTripper(http.DefaultTransport)
 	if ci, ok := rt.(interface{ CloseIdleConnections() }); ok {
@@ -800,9 +800,9 @@ func TestZapStreamE2E_RawSSE_UntilEOF_CompatWithZenAndEgress(t *testing.T) {
 	defer srv.Close()
 
 	t.Setenv(zapBackendEnv, "")
-	t.Setenv(hanzoZAPTLSCAEnv, pqCAFile)
-	t.Setenv(hanzoZAPTLSCertEnv, pqCliCert)
-	t.Setenv(hanzoZAPTLSKeyEnv, pqCliKey)
+	t.Setenv(zapTLSCAEnv, pqCAFile)
+	t.Setenv(zapTLSCertEnv, pqCliCert)
+	t.Setenv(zapTLSKeyEnv, pqCliKey)
 
 	rt := newZapBackendRoundTripper(http.DefaultTransport)
 	if ci, ok := rt.(interface{ CloseIdleConnections() }); ok {

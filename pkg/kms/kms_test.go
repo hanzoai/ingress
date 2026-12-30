@@ -2,12 +2,28 @@ package kms
 
 import (
 	"context"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/valyala/fasthttp"
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
+	zaptransport "zap-proto.io/go/transport"
+	zaphttp "zap-proto.io/http"
 )
 
 // fakeKMS answers the two calls the client makes, and records what it was
@@ -76,19 +92,30 @@ func configured(t *testing.T, endpoint string) *Client {
 // The client secret is in the body of the login and the bearer is in a header
 // of every read, so a plaintext endpoint is a configuration to fix rather than
 // a degraded mode to run in.
-func TestFromEnv_RequiresHTTPS(t *testing.T) {
+func TestFromEnv_RequiresEncryptedTransport(t *testing.T) {
 	t.Setenv(envClientID, "ingress")
 	t.Setenv(envSecret, "shhh")
 
 	t.Setenv(envEndpoint, "http://kms.hanzo.ai")
 	if _, err := FromEnv(); err == nil {
-		t.Error("FromEnv accepted a plaintext endpoint")
+		t.Error("FromEnv accepted a plaintext http:// endpoint")
+	}
+
+	t.Setenv(envEndpoint, "zt://kms")
+	if _, err := FromEnv(); err == nil {
+		t.Error("FromEnv accepted a plaintext zt:// endpoint")
 	}
 
 	t.Setenv(envEndpoint, "https://kms.hanzo.ai")
 	c, err := FromEnv()
 	if err != nil || c == nil {
 		t.Errorf("FromEnv(https) = (%v, %v), want a client", c, err)
+	}
+
+	t.Setenv(envEndpoint, "zap+pq://kms.zt:9653")
+	c, err = FromEnv()
+	if err != nil || c == nil {
+		t.Errorf("FromEnv(zap+pq) = (%v, %v), want a client", c, err)
 	}
 }
 
@@ -192,5 +219,167 @@ func TestClient_LoginFailureDoesNotEchoTheBody(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "shhh") {
 		t.Errorf("the login error carries the credential: %v", err)
+	}
+}
+
+func genKMSMLDSA65PKI(t *testing.T, dir string) (caFile, cliCertFile, cliKeyFile string, caPool *x509.CertPool, srvPair tls.Certificate) {
+	t.Helper()
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey(CA): %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "kms-purepq-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatalf("create ML-DSA-65 CA: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse ML-DSA-65 CA: %v", err)
+	}
+	caFile = filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	caPool = x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	makeLeaf := func(name string, dnsNames []string) (string, string, tls.Certificate) {
+		k, err := mldsa.GenerateKey(mldsa.MLDSA65())
+		if err != nil {
+			t.Fatalf("mldsa.GenerateKey(%s): %v", name, err)
+		}
+		tpl := &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()),
+			Subject:      pkix.Name{CommonName: name},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			DNSNames:     dnsNames,
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tpl, caCert, k.Public(), caKey)
+		if err != nil {
+			t.Fatalf("create ML-DSA-65 %s: %v", name, err)
+		}
+		kb, err := x509.MarshalPKCS8PrivateKey(k)
+		if err != nil {
+			t.Fatalf("marshal ML-DSA-65 %s: %v", name, err)
+		}
+		cf := filepath.Join(dir, name+".crt")
+		kf := filepath.Join(dir, name+".key")
+		if err := os.WriteFile(cf, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(kf, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: kb}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pair, err := tls.LoadX509KeyPair(cf, kf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cf, kf, pair
+	}
+
+	_, _, srvPair = makeLeaf("kms-server", []string{"kms.zt"})
+	cliCertFile, cliKeyFile, _ = makeLeaf("tls", nil)
+	return
+}
+
+func TestClient_GetOverPurePQZAPFabric(t *testing.T) {
+	dir := t.TempDir()
+	caFile, cliCert, cliKey, caPool, srvPair := genKMSMLDSA65PKI(t, dir)
+
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	pqLn := zaptransport.WrapPurePQListener(rawLn, &tls.Config{
+		Certificates: []tls.Certificate{srvPair},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		NextProtos:   []string{zapStreamALPN},
+	})
+
+	wantSeal := strings.Repeat("ab", 32)
+	srv := zaptransport.ServeStream(pqLn, nil, func(method uint32, init []byte, s zaptransport.Stream) {
+		if method != zapStreamMethodHTTP {
+			return
+		}
+		var ctx fasthttp.RequestCtx
+		if err := zaphttp.UnmarshalRequest(init, &ctx.Request); err != nil {
+			return
+		}
+		switch string(ctx.Path()) {
+		case "/v1/kms/auth/login":
+			ctx.SetStatusCode(fasthttp.StatusOK)
+			ctx.Response.Header.Set("Content-Type", "application/json")
+			ctx.SetBodyString(`{"accessToken":"zap-pq-token"}`)
+		case "/v1/kms/secrets/ingress/" + AccountSeal:
+			if string(ctx.Request.Header.Peek("Authorization")) != "Bearer zap-pq-token" {
+				ctx.SetStatusCode(fasthttp.StatusUnauthorized)
+				break
+			}
+			ctx.SetStatusCode(fasthttp.StatusOK)
+			ctx.Response.Header.Set("Content-Type", "application/json")
+			ctx.SetBodyString(`{"secret":{"value":"` + wantSeal + `"}}`)
+		default:
+			ctx.SetStatusCode(fasthttp.StatusNotFound)
+		}
+		if frame, merr := zaphttp.MarshalResponse(&ctx.Response); merr == nil {
+			_ = s.Send(frame)
+		}
+	})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	var (
+		mu       sync.Mutex
+		services []string
+	)
+	restore := ingressfabric.SetDialerForTest(func(ctx context.Context, service string) (net.Conn, error) {
+		mu.Lock()
+		services = append(services, service)
+		mu.Unlock()
+		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", rawLn.Addr().String())
+	})
+	t.Cleanup(restore)
+
+	t.Setenv(envEndpoint, "zap+pq://kms.zt:9653")
+	t.Setenv(envClientID, "ingress")
+	t.Setenv(envSecret, "shhh")
+	t.Setenv(envZAPTLSCA, caFile)
+	t.Setenv(envZAPTLSCert, cliCert)
+	t.Setenv(envZAPTLSKey, cliKey)
+
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv(zap+pq://kms.zt:9653): %v", err)
+	}
+	got, err := c.Get(context.Background(), AccountSeal)
+	if err != nil {
+		t.Fatalf("Get over zap+pq://kms.zt:9653: %v", err)
+	}
+	if got != wantSeal {
+		t.Fatalf("secret = %q, want %q", got, wantSeal)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(services) < 2 {
+		t.Fatalf("expected >= 2 fabric dials (login + secret), got %v", services)
+	}
+	for _, svc := range services {
+		if svc != "kms" {
+			t.Errorf("fabric service = %q, want kms", svc)
+		}
 	}
 }

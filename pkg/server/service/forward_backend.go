@@ -32,10 +32,10 @@
 // Configuration (BOTH must be set to enable; either empty ⇒ pure
 // pass-through, additive-only / opt-out by default):
 //
-//	INGRESS_FORWARD_ZAP_ADDR  — gateway-relay ZAP node addr, host:port, e.g.
-//	                            gateway.hanzo.svc:9999
-//	INGRESS_FORWARD_ROUTES    — comma-separated path-prefix allowlist, e.g.
-//	                            /v1/chat,/v1/completions,/v1/models
+//	ZAP_FORWARD_ADDR    — gateway-relay ZAP node addr, host:port, e.g.
+//	                      gateway.zt:9999
+//	ZAP_FORWARD_ROUTES  — comma-separated path-prefix allowlist, e.g.
+//	                      /v1/chat,/v1/completions,/v1/models
 package service
 
 import (
@@ -57,12 +57,12 @@ import (
 const (
 	// forwardZapAddrEnv names the gateway-relay's ZAP node address
 	// (host:port). Empty disables the Forward leg entirely.
-	forwardZapAddrEnv = "INGRESS_FORWARD_ZAP_ADDR"
+	forwardZapAddrEnv = "ZAP_FORWARD_ADDR"
 
 	// forwardRoutesEnv names the comma-separated path-prefix allowlist for
 	// AI routes that ride the Forward envelope. Empty disables the Forward
 	// leg entirely (no route matches), so the address alone is inert.
-	forwardRoutesEnv = "INGRESS_FORWARD_ROUTES"
+	forwardRoutesEnv = "ZAP_FORWARD_ROUTES"
 
 	// forwardNodeID is this edge node's ZAP NodeID. The gateway-relay
 	// resolves the caller by the NodeID it learns during the handshake;

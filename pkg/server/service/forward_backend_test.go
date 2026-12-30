@@ -297,7 +297,7 @@ func TestForwardBackend_DefaultOff(t *testing.T) {
 	})
 
 	t.Run("addr set but no routes ⇒ inert", func(t *testing.T) {
-		t.Setenv(forwardZapAddrEnv, "gateway.hanzo.svc:9999")
+		t.Setenv(forwardZapAddrEnv, "gateway.zt:9999")
 		t.Setenv(forwardRoutesEnv, "")
 		if got := newForwardBackendRoundTripper(next); got != next {
 			t.Fatal("addr without routes must return next unchanged (no AI route can match)")

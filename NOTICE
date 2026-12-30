@@ -31,6 +31,6 @@ Hanzo Ingress is a source fork of Traefik. The changes relative to upstream are:
 - A HIP-0106 in-process mount surface (mount.go) exposes the ingress for the
   Hanzo unified-binary stack.
 - A ZAP-HTTP backend transport (pkg/server/service/zap_backend.go) dials backends
-  listed in INGRESS_ZAP_BACKENDS over github.com/zap-proto/http.
+  listed in ZAP_BACKENDS over zap-proto.io/http.
 - The upstream release check is disabled (version.CheckNewVersion is a no-op);
   the version endpoint is served at /v1/ingress/version.

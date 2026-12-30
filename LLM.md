@@ -78,13 +78,8 @@ Not branding — renaming these breaks behaviour or breaches a licence:
   `script/boilerplate.go.tmpl` copyright header carry the upstream
   copyright line. Retaining it is an obligation of the MIT/Apache-2.0
   grant we forked under, not a branding choice. Never strip it.
-- **k3s CLI flag** — `integration/resources/compose/k8s.yml` passes
-  `--disable=traefik` to k3s, which is how k3s is told not to install its
-  own bundled ingress. The token names *k3s's* component, not ours;
-  renaming it silently re-enables that ingress and the test starts racing
-  a second controller for port 80.
 - **Upstream test images** — `integration/**` pulls `traefik/whoami`,
-  `traefik/whoamitcp`, `traefik/whoamiudp`. These are published images on
+  `traefik/whoamitcp`, `traefik/whoamiudp:v1.0.1`. These are published images on
   Docker Hub; the name is an address, not a label. Closing this needs the
   three images mirrored to `ghcr.io/hanzoai/whoami{,tcp,udp}` first.
 - **Upstream issue citation** — `integration/consul_test.go` links
@@ -285,7 +280,7 @@ have no effect.
 `pkg/server/service/zap_backend.go` wraps every backend `RoundTripper`
 returned by `TransportManager.createRoundTripper`. When the request's
 upstream `host:port` (i.e. `req.URL.Host` at transport time) matches the
-allowlist from env `INGRESS_ZAP_BACKENDS` (comma-separated), the request
+allowlist from env `ZAP_BACKENDS` (comma-separated), the request
 is dialed via `github.com/zap-proto/http` instead of `net/http`. All
 other backends fall through unchanged. Empty / unset env keeps the
 wrapped transport untouched (no allocation, no overhead).
@@ -312,17 +307,17 @@ contract the gateway's routes loader does — `POST /v1/kms/auth/login`, then
 conversation, not two. The org is the token's, never a URL segment.
 
 ```
-INGRESS_KMS_ENDPOINT      https://kms.hanzo.ai   (unset = no KMS; see below)
-INGRESS_KMS_CLIENT_ID     ← IAM_CLIENT_ID
-INGRESS_KMS_CLIENT_SECRET ← IAM_CLIENT_SECRET
-INGRESS_KMS_ORG           default "hanzo"   (the lux overlay sets "lux")
-INGRESS_KMS_ENV           default "default"
-INGRESS_KMS_PATH          default "ingress"
-INGRESS_ACME_ADOPT        unset; one boot, see "The seal"
+KMS_ENDPOINT      zap+pq://kms.zt:9653 or https://kms.hanzo.ai (unset = no KMS; see below)
+KMS_CLIENT_ID     ← IAM_CLIENT_ID
+KMS_CLIENT_SECRET ← IAM_CLIENT_SECRET
+KMS_ORG           default "hanzo"   (the lux overlay sets "lux")
+KMS_ENV           default "default"
+KMS_PATH          default "ingress"
+INGRESS_ACME_ADOPT unset; one boot, see "The seal"
 ```
 
-The endpoint must be https — the client secret is in the login body and the
-bearer is in a header of every read.
+The endpoint must be `https://` or `zap+pq://` — the client secret is in the
+login body and the bearer is in a header of every read.
 
 Which secrets it reads is a property of the service, not of the environment, so
 the names are constants: `ingress/acme-seal` (32 bytes, hex or base64) and
@@ -512,7 +507,7 @@ with the flag STILL set re-adopts whatever plaintext is on disk then, so set it
 for one boot and remove it after.
 
 **Rolling the image before any of this is done is safe, and does nothing.**
-Universe declares no `INGRESS_KMS_*` for the hanzo edge and no `ingress-kms`
+Universe declares no `KMS_*` for the hanzo edge and no `ingress-kms`
 Secret, so `FromEnv` returns no client, the seal is `Plain()`, and the process
 warns once and serves exactly as it does today. Nothing is sealed until universe
 adds the env — which is the change that needs the pre-flight above, not the

@@ -266,7 +266,7 @@ The Kubernetes Ingress Controller, The Custom Resource Way.
         spec:
           containers:
             - name: whoamiudp
-              image: hanzoai/whoamiudp:latest
+              image: ghcr.io/hanzoai/whoamiudp:v1.0.1
               ports:
                 - containerPort: 8080
     

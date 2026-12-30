@@ -67,3 +67,47 @@ func TestS3StaticClientRoutesZTThroughFabricWithZeroDNS(t *testing.T) {
 		}
 	}
 }
+
+func TestS3EndpointSecure_ZTDefaultsToTLS(t *testing.T) {
+	cases := []struct {
+		raw       string
+		useSSLEnv string
+		want      bool
+	}{
+		{"s3.zt:9005", "", true},
+		{"zt://s3", "", true},
+		{"https://s3.zt:9005", "", true},
+		{"zt+https://s3", "", true},
+		{"https+zt://s3", "", true},
+		{"https://s3.hanzo.ai", "", true},
+		{"https://s3.zt:9005", "false", true},
+		{"http://s3.zt:9005", "", false},
+		{"zt+http://s3", "", false},
+		{"zt://s3-http", "false", false},
+		{"s3.zt:9005", "false", false},
+		{"127.0.0.1:9000", "", false},
+		{"127.0.0.1:9000", "true", true},
+	}
+	for _, tc := range cases {
+		if got := s3EndpointSecure(tc.raw, tc.useSSLEnv); got != tc.want {
+			t.Errorf("s3EndpointSecure(%q, %q) = %v, want %v", tc.raw, tc.useSSLEnv, got, tc.want)
+		}
+	}
+
+	// Verify newObjectFS with a bare .zt endpoint and unset S3_USE_SSL builds an HTTPS client.
+	t.Setenv("S3_ENDPOINT", "s3.zt:9005")
+	t.Setenv("S3_REGION", "us-east-1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-ak")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-sk")
+	t.Setenv("S3_USE_SSL", "")
+
+	fsys, err := newObjectFS("s3://hanzo-sites/test-zt-tls")
+	if err != nil {
+		t.Fatalf("newObjectFS(s3.zt:9005): %v", err)
+	}
+	cs := fsys.store.(*cachedStore)
+	ms := cs.objectStore.(*minioStore)
+	if got := ms.client.EndpointURL().Scheme; got != "https" {
+		t.Fatalf("s3.zt:9005 client scheme = %q, want https", got)
+	}
+}

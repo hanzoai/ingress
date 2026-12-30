@@ -189,7 +189,7 @@ func TestZapBackendRoundTripper_RoutesAllowlistedHostToZap(t *testing.T) {
 	}
 }
 
-// TestNewZapBackendRoundTripper_EmptyEnvPassesHTTPThrough: when INGRESS_ZAP_BACKENDS
+// TestNewZapBackendRoundTripper_EmptyEnvPassesHTTPThrough: when ZAP_BACKENDS
 // is unset, ordinary HTTP/HTTPS requests pass straight through to next while
 // first-class zap:// / zap+pq:// route URLs remain active.
 func TestNewZapBackendRoundTripper_EmptyEnvPassesHTTPThrough(t *testing.T) {
@@ -720,5 +720,40 @@ func TestZapBackendRoundTripper_PurePQ_MLKEM1024_MLDSA65_RejectsP256AndHybrid(t 
 			resp.Body.Close()
 			t.Fatalf("Pure-PQ ZAP transport MUST reject %s server", name)
 		}
+	}
+}
+
+func TestLoadZapPurePQTLSConfig_FromZAPTLSDir(t *testing.T) {
+	srcDir := t.TempDir()
+	caFile, cliCert, cliKey, _, _ := genZapMLDSA65PKI(t, srcDir)
+
+	bundleDir := t.TempDir()
+	for dst, src := range map[string]string{
+		"ca.crt":  caFile,
+		"tls.crt": cliCert,
+		"tls.key": cliKey,
+	} {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatalf("read %s: %v", src, err)
+		}
+		if err := os.WriteFile(filepath.Join(bundleDir, dst), data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", dst, err)
+		}
+	}
+
+	t.Setenv(zapTLSCAEnv, "")
+	t.Setenv(zapTLSCertEnv, "")
+	t.Setenv(zapTLSKeyEnv, "")
+	t.Setenv(zapTLSServerNameEnv, "")
+	t.Setenv(zapTLSInsecureEnv, "")
+	t.Setenv(zapTLSDirEnv, bundleDir)
+
+	cfg, err := loadZapPurePQTLSConfig(nil)
+	if err != nil {
+		t.Fatalf("loadZapPurePQTLSConfig(ZAP_TLS_DIR): %v", err)
+	}
+	if cfg == nil || len(cfg.Certificates) != 1 || cfg.RootCAs == nil {
+		t.Fatalf("expected loaded Pure-PQ TLS config with cert and RootCAs, got %+v", cfg)
 	}
 }

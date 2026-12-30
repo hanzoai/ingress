@@ -30,18 +30,18 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 )
 
-// Env names. The prefix is this service's, and it is the ONLY spelling: a pod
-// that also carries another subsystem's KMS credentials cannot have them picked
-// up here by accident, which a bare fallback spelling would undo.
+// Env names. Flat neutral KMS_* keys with zero service prefixes or fallbacks.
 const (
-	envEndpoint = "INGRESS_KMS_ENDPOINT"
-	envClientID = "INGRESS_KMS_CLIENT_ID"
-	envSecret   = "INGRESS_KMS_CLIENT_SECRET"
-	envOrg      = "INGRESS_KMS_ORG"
-	envEnv      = "INGRESS_KMS_ENV"
-	envPath     = "INGRESS_KMS_PATH"
+	envEndpoint = "KMS_ENDPOINT"
+	envClientID = "KMS_CLIENT_ID"
+	envSecret   = "KMS_CLIENT_SECRET"
+	envOrg      = "KMS_ORG"
+	envEnv      = "KMS_ENV"
+	envPath     = "KMS_PATH"
 )
 
 // Names of the secrets this service reads, under the configured path. They are
@@ -68,7 +68,7 @@ type Client struct {
 }
 
 // FromEnv builds the client this deployment is configured for. It returns
-// (nil, nil) when INGRESS_KMS_ENDPOINT is unset — that deployment reads no
+// (nil, nil) when KMS_ENDPOINT is unset — that deployment reads no
 // secrets from KMS and the caller decides what that means — and an error when
 // the endpoint is set but the credentials to use it are not, which is a
 // half-configured deployment rather than an unconfigured one.
@@ -77,17 +77,36 @@ func FromEnv() (*Client, error) {
 	if endpoint == "" {
 		return nil, nil
 	}
+	if normalized := ingressfabric.NormalizeHTTPURL(endpoint); normalized != endpoint {
+		endpoint = strings.TrimRight(normalized, "/")
+	}
 	// The credential travels in the body of the login and the bearer travels
 	// in a header of every read, so the endpoint has to be one that encrypts
-	// them. A plaintext endpoint is a configuration to fix, not a degraded mode
-	// to run in.
-	if !strings.HasPrefix(endpoint, "https://") {
-		return nil, fmt.Errorf("kms: %s is %q; the endpoint carries a client secret and must be https", envEndpoint, endpoint)
+	// them (https:// or Pure-PQ mTLS 1.3 zap+pq://). A plaintext endpoint is a
+	// configuration to fix, not a degraded mode to run in.
+	isHTTPS := strings.HasPrefix(endpoint, "https://")
+	isZAPPQ := strings.HasPrefix(endpoint, "zap+pq://")
+	if !isHTTPS && !isZAPPQ {
+		return nil, fmt.Errorf("kms: %s is %q; the endpoint carries a client secret and must be https:// or zap+pq://", envEndpoint, endpoint)
 	}
 	id := strings.TrimSpace(os.Getenv(envClientID))
 	secret := strings.TrimSpace(os.Getenv(envSecret))
 	if id == "" || secret == "" {
 		return nil, fmt.Errorf("kms: %s is set but %s/%s are empty", envEndpoint, envClientID, envSecret)
+	}
+	var rt http.RoundTripper
+	if isZAPPQ {
+		tlsCfg, err := loadZAPPurePQTLSConfig()
+		if err != nil {
+			return nil, err
+		}
+		rt = &zapPQRoundTripper{tlsConfig: tlsCfg}
+	} else {
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr := base.Clone()
+			tr.DialContext = ingressfabric.WrapDialContext(tr.DialContext)
+			rt = tr
+		}
 	}
 	return &Client{
 		endpoint: endpoint,
@@ -96,7 +115,7 @@ func FromEnv() (*Client, error) {
 		org:      firstOf(os.Getenv(envOrg), "hanzo"),
 		env:      firstOf(os.Getenv(envEnv), "default"),
 		path:     firstOf(os.Getenv(envPath), "ingress"),
-		http:     &http.Client{Timeout: 10 * time.Second},
+		http:     &http.Client{Timeout: 10 * time.Second, Transport: rt},
 	}, nil
 }
 

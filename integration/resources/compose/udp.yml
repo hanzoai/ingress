@@ -1,18 +1,18 @@
 services:
   whoami-a:
-    image: traefik/whoamiudp:latest
+    image: traefik/whoamiudp:v1.0.1
     command:
       - -name
       - whoami-a
 
   whoami-b:
-    image: traefik/whoamiudp:latest
+    image: traefik/whoamiudp:v1.0.1
     command:
       - -name
       - whoami-b
 
   whoami-c:
-    image: traefik/whoamiudp:latest
+    image: traefik/whoamiudp:v1.0.1
     command:
       - -name
       - whoami-c
