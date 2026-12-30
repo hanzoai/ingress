@@ -29,6 +29,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/textproto"
 	"os"
 	"path/filepath"
@@ -74,6 +75,11 @@ const (
 	hanzoPQTLSDIR            = "HANZO_PQ_TLS_DIR"
 	defaultPQTLSDIR          = "/etc/hanzo/pq-tls"
 
+	ingressRequirePQEnv        = "INGRESS_REQUIRE_PQ"
+	hanzoZapRequirePQEnv       = "HANZO_ZAP_REQUIRE_PQ"
+	edgeRequirePQEnv           = "EDGE_REQUIRE_PQ"
+	ingressDenyLoopbackHTTPEnv = "INGRESS_DENY_LOOPBACK_HTTP"
+
 	zapScheme         = "zap"
 	zapsScheme        = "zaps"
 	zapPQScheme       = "zap+pq"
@@ -94,22 +100,31 @@ const (
 // oversized request OOM the ingress. 64 MiB is generous for API backends.
 const defaultMaxZapBodyBytes int64 = 64 << 20
 
+// ErrPlaintextHTTPForbidden is returned fail-closed when INGRESS_REQUIRE_PQ,
+// HANZO_ZAP_REQUIRE_PQ, or EDGE_REQUIRE_PQ is enabled and a request attempts
+// to dial a plaintext HTTP backend.
+var ErrPlaintextHTTPForbidden = errors.New("zap-backend: plaintext HTTP backend forbidden when PQ transport is required")
+
 // zapBackendRoundTripper routes requests to Pure-PQ mTLS 1.3 ZAP when the
 // request uses a zap:// or zap+pq:// scheme (or matches INGRESS_ZAP_BACKENDS);
-// everything else is delegated unchanged to the wrapped RoundTripper.
+// everything else is delegated unchanged to the wrapped RoundTripper (or
+// rejected fail-closed when requirePQ is enabled and the backend uses
+// plaintext HTTP).
 type zapBackendRoundTripper struct {
-	next          http.RoundTripper
-	allowlist     map[string]struct{}
-	allowPorts    map[string]struct{}
-	nativeAllow   map[string]struct{} // host:port entries speaking zero-JSON native ZAP (zap+native:// / zap+native+pq://)
-	nativePorts   map[string]struct{}
-	portsOnce     sync.Once
-	nativeDefault bool                // INGRESS_ZAP_PROTOCOL=native routes all allowlisted backends via zero-JSON native ZAP
-	tlsConfig     *tls.Config         // Pure-PQ mTLS 1.3 config (MLKEM1024 + ML-DSA)
-	initErr       error               // fail-closed error if Pure-PQ TLS config parsing failed (applies only to ZAP requests)
-	maxBody       int64
-	streamClients sync.Map // host:port -> *zapStreamTransport (Pure-PQ mTLS 1.3 ALPN "zap-stream/1" striped mux)
-	nativeClients sync.Map // host:port -> *pqNativeZapTransport (zero-JSON native Pure-PQ ZAP)
+	next             http.RoundTripper
+	allowlist        map[string]struct{}
+	allowPorts       map[string]struct{}
+	nativeAllow      map[string]struct{} // host:port entries speaking zero-JSON native ZAP (zap+native:// / zap+native+pq://)
+	nativePorts      map[string]struct{}
+	portsOnce        sync.Once
+	nativeDefault    bool        // INGRESS_ZAP_PROTOCOL=native routes all allowlisted backends via zero-JSON native ZAP
+	requirePQ        bool        // INGRESS_REQUIRE_PQ / HANZO_ZAP_REQUIRE_PQ / EDGE_REQUIRE_PQ
+	denyLoopbackHTTP bool        // INGRESS_DENY_LOOPBACK_HTTP
+	tlsConfig        *tls.Config // Pure-PQ mTLS 1.3 config (MLKEM1024 + ML-DSA)
+	initErr          error       // fail-closed error if Pure-PQ TLS config parsing failed (applies only to ZAP requests)
+	maxBody          int64
+	streamClients    sync.Map // host:port -> *zapStreamTransport (Pure-PQ mTLS 1.3 ALPN "zap-stream/1" striped mux)
+	nativeClients    sync.Map // host:port -> *pqNativeZapTransport (zero-JSON native Pure-PQ ZAP)
 }
 
 func (z *zapBackendRoundTripper) initPortSets() {
@@ -135,7 +150,10 @@ func (z *zapBackendRoundTripper) initPortSets() {
 
 // newZapBackendRoundTripper wraps next so zap:// / zap+pq:// backend URLs and
 // INGRESS_ZAP_BACKENDS entries unconditionally dial over Pure-PQ mTLS 1.3 ZAP.
-// Non-ZAP requests (http://, https://) pass straight through to next.
+// Non-ZAP requests (http://, https://) pass straight through to next unless
+// INGRESS_REQUIRE_PQ / HANZO_ZAP_REQUIRE_PQ / EDGE_REQUIRE_PQ is enabled, in
+// which case plaintext HTTP requests to non-loopback backends (and loopback
+// backends if INGRESS_DENY_LOOPBACK_HTTP=true) are rejected fail-closed.
 func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) http.RoundTripper {
 	entries := parseZapBackendList(os.Getenv(zapBackendEnv))
 	var allow map[string]struct{}
@@ -166,6 +184,13 @@ func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) h
 	}
 
 	nativeDefault := strings.EqualFold(strings.TrimSpace(os.Getenv(zapProtocolEnv)), "native")
+	requirePQ := requirePQFromEnv()
+	denyLoopbackHTTP := denyLoopbackHTTPFromEnv()
+	if requirePQ {
+		log.Info().
+			Bool("deny_loopback_http", denyLoopbackHTTP).
+			Msg("[ZAP-BACKEND] zero-plaintext-HTTP enforcement active (require_pq=true)")
+	}
 	var base *tls.Config
 	if len(baseTLS) > 0 {
 		base = baseTLS[0]
@@ -176,18 +201,94 @@ func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) h
 	}
 
 	rt := &zapBackendRoundTripper{
-		next:          next,
-		allowlist:     allow,
-		allowPorts:    allowPorts,
-		nativeAllow:   nativeAllow,
-		nativePorts:   nativePorts,
-		nativeDefault: nativeDefault,
-		tlsConfig:     tlsCfg,
-		initErr:       initErr,
-		maxBody:       parseMaxBody(os.Getenv(zapMaxBodyEnv)),
+		next:             next,
+		allowlist:        allow,
+		allowPorts:       allowPorts,
+		nativeAllow:      nativeAllow,
+		nativePorts:      nativePorts,
+		nativeDefault:    nativeDefault,
+		requirePQ:        requirePQ,
+		denyLoopbackHTTP: denyLoopbackHTTP,
+		tlsConfig:        tlsCfg,
+		initErr:          initErr,
+		maxBody:          parseMaxBody(os.Getenv(zapMaxBodyEnv)),
 	}
 	rt.portsOnce.Do(rt.initPortSets)
 	return rt
+}
+
+func requirePQFromEnv() bool {
+	return parseEnvBool(os.Getenv(ingressRequirePQEnv)) ||
+		parseEnvBool(os.Getenv(hanzoZapRequirePQEnv)) ||
+		parseEnvBool(os.Getenv(edgeRequirePQEnv))
+}
+
+func denyLoopbackHTTPFromEnv() bool {
+	return parseEnvBool(os.Getenv(ingressDenyLoopbackHTTPEnv))
+}
+
+func isLoopbackBackendHost(hostport string) bool {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	} else {
+		h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	}
+	h = strings.TrimSpace(h)
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.IsLoopback()
+}
+
+// checkBackendRequirePQ enforces zero-plaintext-HTTP when requirePQ is true.
+// Only ZAP Pure-PQ schemes, HTTPS/WSS (strict PQ TLS 1.3), or strictly loopback
+// HTTP (127.0.0.1 / ::1 / localhost, unless denyLoopbackHTTP is true) are allowed.
+func checkBackendRequirePQ(scheme, host string, requirePQ, denyLoopbackHTTP bool) error {
+	if !requirePQ {
+		return nil
+	}
+	normScheme := strings.ToLower(strings.TrimSpace(scheme))
+	if IsZapScheme(normScheme) {
+		return nil
+	}
+	baseScheme := stripZTSchemeToken(normScheme)
+	if baseScheme == "https" || baseScheme == "wss" {
+		return nil
+	}
+	if (normScheme == "http" || normScheme == "" || normScheme == "h2c" || normScheme == "ws") &&
+		!denyLoopbackHTTP && isLoopbackBackendHost(host) {
+		return nil
+	}
+	return fmt.Errorf("%w: scheme=%q host=%q (use zap+pq:// or https://)", ErrPlaintextHTTPForbidden, scheme, host)
+}
+
+func (z *zapBackendRoundTripper) enforceRequirePQ(req *http.Request) error {
+	if !z.requirePQ {
+		return nil
+	}
+	scheme := ""
+	if req != nil && req.URL != nil {
+		scheme = req.URL.Scheme
+	}
+	host := ""
+	if req != nil {
+		host = backendAddr(req)
+	}
+	if err := checkBackendRequirePQ(scheme, host, z.requirePQ, z.denyLoopbackHTTP); err != nil {
+		log.Error().
+			Err(err).
+			Str("scheme", scheme).
+			Str("host", host).
+			Bool("deny_loopback_http", z.denyLoopbackHTTP).
+			Msg("[ZAP-BACKEND] rejecting plaintext backend request (fail-closed)")
+		return err
+	}
+	return nil
 }
 
 func parseEnvBool(raw string) bool {
@@ -442,19 +543,28 @@ func parseZapBackendList(raw string) []string {
 
 // RoundTrip dispatches to Pure-PQ mTLS 1.3 ZAP when req uses a zap:// /
 // zap+pq:// scheme or its destination matches the configured allowlist;
-// otherwise it delegates to the wrapped transport unchanged.
+// otherwise it enforces requirePQ (rejecting non-loopback plaintext HTTP
+// fail-closed when enabled) before delegating to the wrapped transport.
 func (z *zapBackendRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	// Preserve WebSockets and HTTP protocol upgrades verbatim via the wrapped
-	// transport so raw connection hijacking works uninterrupted.
+	// transport so raw connection hijacking works uninterrupted, while still
+	// enforcing zero-plaintext-HTTP when requirePQ is enabled.
 	if isUpgradeRequest(req) {
+		if err := z.enforceRequirePQ(req); err != nil {
+			return nil, err
+		}
 		return z.next.RoundTrip(req)
 	}
 	scheme := ""
 	if req.URL != nil {
 		scheme = req.URL.Scheme
 	}
-	// Fast path: non-ZAP request with empty allowlist passes straight through.
+	// Fast path: non-ZAP request with empty allowlist passes straight through
+	// unless requirePQ rejects plaintext HTTP.
 	if !IsZapScheme(scheme) && len(z.allowlist) == 0 {
+		if err := z.enforceRequirePQ(req); err != nil {
+			return nil, err
+		}
 		return z.next.RoundTrip(req)
 	}
 
@@ -488,6 +598,9 @@ func (z *zapBackendRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 			return z.nativeTransportFor(addr).RoundTrip(req)
 		}
 		return z.streamTransportFor(addr).RoundTrip(req)
+	}
+	if err := z.enforceRequirePQ(req); err != nil {
+		return nil, err
 	}
 	return z.next.RoundTrip(req)
 }
