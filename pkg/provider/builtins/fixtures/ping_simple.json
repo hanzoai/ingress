@@ -1,12 +1,30 @@
 {
   "http": {
     "routers": {
+      "healthz": {
+        "entryPoints": [
+          "test"
+        ],
+        "service": "ping@internal",
+        "rule": "Path(`/healthz`)",
+        "ruleSyntax": "default",
+        "priority": 9223372036854775807
+      },
       "ping": {
         "entryPoints": [
           "test"
         ],
         "service": "ping@internal",
         "rule": "PathPrefix(`/ping`)",
+        "ruleSyntax": "default",
+        "priority": 9223372036854775807
+      },
+      "readyz": {
+        "entryPoints": [
+          "test"
+        ],
+        "service": "ping@internal",
+        "rule": "Path(`/readyz`)",
         "ruleSyntax": "default",
         "priority": 9223372036854775807
       }

@@ -73,6 +73,17 @@ func (m *InternalHandlers) get(serviceName string) (http.Handler, error) {
 		}
 		return m.ping, nil
 
+	case "readyz@internal":
+		if m.ping == nil {
+			return nil, errors.New("ping is not enabled")
+		}
+		if readyz, ok := m.ping.(interface {
+			ServeReadyz(http.ResponseWriter, *http.Request)
+		}); ok {
+			return http.HandlerFunc(readyz.ServeReadyz), nil
+		}
+		return m.ping, nil
+
 	case "prometheus@internal":
 		if m.prometheus == nil {
 			return nil, errors.New("prometheus is not enabled")
