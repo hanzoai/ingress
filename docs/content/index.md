@@ -5,8 +5,6 @@ description: "Hanzo Ingress, an open-source Edge Router, auto-discovers configur
 
 # What is Hanzo Ingress?
 
-![Architecture](assets/img/traefik-architecture.png)
-
 Hanzo Ingress is an [open-source](https://github.com/hanzoai/ingress) Application Proxy and the core of the Hanzo AI Platform.
 
 If you start with Hanzo Ingress for service discovery and routing, you can seamlessly add [API management](https://hanzo.ai), [API gateway](https://hanzo.ai), [AI gateway](https://hanzo.ai), and [API mocking](https://hanzo.ai) capabilities as needed.

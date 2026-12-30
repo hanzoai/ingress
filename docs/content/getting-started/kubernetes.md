@@ -129,8 +129,6 @@ Access it at:
 
 [http://dashboard.localhost/dashboard/](http://dashboard.localhost/dashboard/)
 
-![Hanzo Ingress Dashboard Screenshot](../assets/img/getting-started/traefik-dashboard.png)
-
 ## Deploy a Sample Application
 
 Create a deployment:

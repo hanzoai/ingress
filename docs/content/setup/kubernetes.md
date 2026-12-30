@@ -211,9 +211,7 @@ helm install ingress ingress/ingress \
 
 ## Accessing the Dashboard
 
-Now that Hanzo Ingress is deployed, you can access its dashboard at [https://dashboard.docker.localhost/](https://dashboard.docker.localhost/). When you access this link, your browser will prompt for the username and password. Ensure you use the credentials set in the `values.yaml` file to log in. Upon successful login, the dashboard will be displayed as shown below:
-
-![Hanzo Ingress Dashboard](../assets/img/setup/traefik-dashboard.png)
+Now that Hanzo Ingress is deployed, you can access its dashboard at [https://dashboard.docker.localhost/](https://dashboard.docker.localhost/). When you access this link, your browser will prompt for the username and password. Ensure you use the credentials set in the `values.yaml` file to log in.
 
 ## Deploy a Demo Application
 
