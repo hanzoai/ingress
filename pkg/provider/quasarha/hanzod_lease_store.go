@@ -35,6 +35,11 @@ const (
 	zapReqFlagReq        uint32 = 1
 	zapReqFlagResp       uint32 = 2
 	zapMaxFrameSize             = 4 * 1024 * 1024
+
+	// Bound per-endpoint Pure-PQ ZAP lease RPCs below the 2s QuasarHA poll
+	// interval so a single stalled node fails over to a healthy peer within
+	// the same poll cycle without dropping active TCP writer sessions.
+	defaultZAPLeaseTimeout = 1200 * time.Millisecond
 )
 
 // hanzodLeaseStore implements read-only lease.Store directly over hanzod's
@@ -88,6 +93,36 @@ func normalizeZAPLeaseEndpoint(raw string) string {
 	return net.JoinHostPort(host, port)
 }
 
+func prioritizeLocalZAPLeaseEndpoints(eps []string, localNode string) []string {
+	node := strings.ToLower(strings.TrimSpace(localNode))
+	if node == "" || len(eps) <= 1 {
+		return eps
+	}
+	if i := strings.IndexByte(node, '.'); i > 0 {
+		node = node[:i]
+	}
+	matchIdx := -1
+	for i, ep := range eps {
+		host, _, err := net.SplitHostPort(ep)
+		if err != nil {
+			host = ep
+		}
+		h := strings.ToLower(strings.TrimSpace(host))
+		if h == node || strings.HasPrefix(h, node+".") {
+			matchIdx = i
+			break
+		}
+	}
+	if matchIdx <= 0 {
+		return eps
+	}
+	out := make([]string, 0, len(eps))
+	out = append(out, eps[matchIdx])
+	out = append(out, eps[:matchIdx]...)
+	out = append(out, eps[matchIdx+1:]...)
+	return out
+}
+
 func newHanzodLeaseStore(endpoints []string, tlsCfg *tls.Config, _ string, requirePQ, purePQ bool) (*hanzodLeaseStore, error) {
 	eps := make([]string, 0, len(endpoints))
 	for _, raw := range endpoints {
@@ -108,6 +143,11 @@ func newHanzodLeaseStore(endpoints []string, tlsCfg *tls.Config, _ string, requi
 		resolvedTLS = hakine.PurePQTLSConfig(tlsCfg)
 	}
 	host, _ := os.Hostname()
+	localHint := strings.TrimSpace(os.Getenv("NODE_NAME"))
+	if localHint == "" {
+		localHint = strings.TrimSpace(host)
+	}
+	eps = prioritizeLocalZAPLeaseEndpoints(eps, localHint)
 	nodeID := "ingress-quasarha"
 	if strings.TrimSpace(host) != "" {
 		nodeID = "ingress-" + strings.TrimSpace(host)
@@ -116,7 +156,7 @@ func newHanzodLeaseStore(endpoints []string, tlsCfg *tls.Config, _ string, requi
 		endpoints: eps,
 		nodeID:    nodeID,
 		tlsCfg:    resolvedTLS,
-		timeout:   3 * time.Second,
+		timeout:   defaultZAPLeaseTimeout,
 	}, nil
 }
 
