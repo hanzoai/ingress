@@ -296,23 +296,15 @@ manifest carrying an upstream-prefixed annotation applies no configuration
 and reports no error — check the prefix first when an annotation appears to
 have no effect.
 
-## ZAP-HTTP Backend Transport
+## Native ZAP transport
 
-`pkg/server/service/zap_backend.go` wraps every backend `RoundTripper`
-returned by `TransportManager.createRoundTripper`. When the request's
-upstream `host:port` (i.e. `req.URL.Host` at transport time) matches the
-allowlist from env `ZAP_BACKENDS` (comma-separated), the request
-is dialed via `github.com/zap-proto/http` instead of `net/http`. All
-other backends fall through unchanged. Empty / unset env keeps the
-wrapped transport untouched (no allocation, no overhead).
-
-`zaphttp.NewTransport` pins to one peer (it ignores `req.URL.Host`
-internally), so we keep one `*zaphttp.Transport` per backend address in
-a `sync.Map`.
-
-External (client-facing) TLS termination is untouched. CRD schema is
-untouched. Reference doc:
-`docs/content/reference/dynamic-configuration/zap-backend.md`.
+`pkg/server/service/zap_backend.go` selects native binary ZAP for ZAP
+backends and configured addresses. Each backend has its own connection
+pool. During a ZT controller refresh, new connections wait only until
+the earlier of the caller and dial deadlines. At most 32 fabric dials
+per backend can remain outstanding. A late socket closes before any
+request is sent. Existing streams and direct TCP connections keep their
+own deadlines.
 
 ## Edge secrets — KMS, and the ACME store is sealed
 

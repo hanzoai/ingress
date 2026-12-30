@@ -79,6 +79,7 @@ type pqNativeZapTransport struct {
 	maxIdleConns int
 	maxBody      int64
 
+	dials     chan struct{}
 	mu        sync.Mutex
 	idle      []*nativePQPooledConn
 	liveConns atomic.Int64
@@ -107,6 +108,7 @@ func newPQNativeZapTransportWithPolicy(addr string, base *tls.Config, maxBody in
 		probeTimeout: defaultZapProbeTimeout,
 		writeTimeout: defaultZapWriteTimeout,
 		maxIdleConns: defaultZapMaxIdleConns,
+		dials:        make(chan struct{}, defaultZapMaxIdleConns),
 		maxBody:      maxBody,
 	}
 }
@@ -123,6 +125,7 @@ func newWrapPQNativeZapTransport(addr string, local, expected *handshake.Identit
 		probeTimeout: defaultZapProbeTimeout,
 		writeTimeout: defaultZapWriteTimeout,
 		maxIdleConns: defaultZapMaxIdleConns,
+		dials:        make(chan struct{}, defaultZapMaxIdleConns),
 		maxBody:      maxBody,
 	}
 }
@@ -150,6 +153,52 @@ func (t *pqNativeZapTransport) abortConn(pc *nativePQPooledConn) {
 	if pc != nil && pc.c != nil {
 		abortZapConn(pc.c)
 		t.liveConns.Add(-1)
+	}
+}
+
+// A ZT controller refresh can block in Authenticate without observing ctx.
+// Bound outstanding refresh waiters per backend. The dialer owns the socket
+// until the unbuffered handoff, even if the caller has already left.
+func (t *pqNativeZapTransport) dial(ctx context.Context) (net.Conn, error) {
+	if !ingressfabric.IsTarget(t.addr) {
+		return ingressfabric.DialTCP(ctx, t.dialTimeout, t.addr)
+	}
+	select {
+	case t.dials <- struct{}{}:
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+	if ctx.Err() != nil {
+		<-t.dials
+		return nil, context.Cause(ctx)
+	}
+	type result struct {
+		c   net.Conn
+		err error
+	}
+	done := make(chan result)
+	go func() {
+		defer func() { <-t.dials }()
+		c, err := ingressfabric.DialTCP(ctx, t.dialTimeout, t.addr)
+		select {
+		case done <- result{c, err}:
+		case <-ctx.Done():
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+	}()
+	select {
+	case r := <-done:
+		if ctx.Err() != nil {
+			if r.c != nil {
+				_ = r.c.Close()
+			}
+			return nil, context.Cause(ctx)
+		}
+		return r.c, r.err
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
 	}
 }
 
@@ -182,12 +231,12 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 		ctx, cancel = context.WithTimeout(ctx, t.dialTimeout)
 		defer cancel()
 	}
+	raw, err := t.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tuneZapTCP(raw)
 	if t.wrapPQ != nil {
-		raw, err := ingressfabric.DialTCP(ctx, t.dialTimeout, t.addr)
-		if err != nil {
-			return nil, err
-		}
-		tuneZapTCP(raw)
 		if dl, ok := ctx.Deadline(); ok {
 			_ = raw.SetDeadline(dl)
 		} else if t.dialTimeout > 0 {
@@ -221,11 +270,6 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 		}
 	}
 
-	raw, err := ingressfabric.DialTCP(ctx, t.dialTimeout, t.addr)
-	if err != nil {
-		return nil, err
-	}
-	tuneZapTCP(raw)
 	tc := tls.Client(raw, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
 		_ = tc.Close()
