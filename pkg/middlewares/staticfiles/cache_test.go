@@ -22,19 +22,26 @@ import (
 // liveStore is an objectStore whose objects a test can overwrite while it serves,
 // counting what the cache asks of it.
 type liveStore struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-	mods    map[string]time.Time
-	down    bool
-	gate    chan struct{}     // when set, stat waits on it
-	lag     map[string][]byte // what the next read of a key returns instead, once
-	fail    map[string]int    // reads of a key that fail before one succeeds
+	mu           sync.Mutex
+	objects      map[string][]byte
+	mods         map[string]time.Time
+	cacheControl map[string]string
+	down         bool
+	gate         chan struct{}     // when set, stat waits on it
+	lag          map[string][]byte // what the next read of a key returns instead, once
+	fail         map[string]int    // reads of a key that fail before one succeeds
 
 	stats, opens atomic.Int64
 }
 
 func newLiveStore(objs map[string][]byte) *liveStore {
-	s := &liveStore{objects: map[string][]byte{}, mods: map[string]time.Time{}, lag: map[string][]byte{}, fail: map[string]int{}}
+	s := &liveStore{
+		objects:      map[string][]byte{},
+		mods:         map[string]time.Time{},
+		cacheControl: map[string]string{},
+		lag:          map[string][]byte{},
+		fail:         map[string]int{},
+	}
 	for k, v := range objs {
 		s.publish(k, v)
 	}
@@ -63,7 +70,13 @@ func (s *liveStore) stat(_ context.Context, key string) (objectInfo, error) {
 	if !ok {
 		return objectInfo{}, fs.ErrNotExist
 	}
-	return objectInfo{key: key, size: int64(len(b)), modTime: s.mods[key], etag: etagOf(b)}, nil
+	return objectInfo{
+		key:          key,
+		size:         int64(len(b)),
+		modTime:      s.mods[key],
+		etag:         etagOf(b),
+		cacheControl: s.cacheControl[key],
+	}, nil
 }
 
 // open honors If-Match the way S3 does: a read whose version is not etag fails
@@ -790,5 +803,52 @@ func TestIndexRefreshBudget(t *testing.T) {
 	s.objectStore = indexProbeStore{store, func(context.Context) error { return fs.ErrPermission }}
 	if _, err := s.entry(t.Context(), key); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("permission failure hidden: %v", err)
+	}
+}
+
+// TestCachePreservesAndRefreshesObjectCacheControl proves warm cachedStore hits
+// preserve S3 Cache-Control metadata and pick up in-place metadata updates on
+// revalidation without re-reading unchanged object bytes.
+func TestCachePreservesAndRefreshesObjectCacheControl(t *testing.T) {
+	const key = "hanzoai/sh/releases/hanzoai/cli/latest.txt"
+	store := newLiveStore(map[string][]byte{key: []byte("v1.0.0\n")})
+	store.cacheControl[key] = "no-store, no-transform"
+
+	c, clk := testCache(1<<20, 1<<20)
+	cs := &cachedStore{objectStore: store, cache: c, bucket: "hanzo-sites"}
+	srv := httptest.NewServer(s3Handler(cs, "hanzoai/sh", dynamic.StaticFiles{}))
+	defer srv.Close()
+
+	// Cold fill + warm hit both serve S3's Cache-Control.
+	for i := range 2 {
+		resp, err := srv.Client().Get(srv.URL + "/releases/hanzoai/cli/latest.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got := resp.Header.Get("Cache-Control"); got != "no-store, no-transform" {
+			t.Fatalf("req %d: Cache-Control = %q, want no-store, no-transform", i, got)
+		}
+	}
+	if store.opens.Load() != 1 {
+		t.Fatalf("opens = %d, want 1", store.opens.Load())
+	}
+
+	// Update Cache-Control metadata in place (identical bytes/ETag/modTime).
+	store.mu.Lock()
+	store.cacheControl[key] = "no-cache"
+	store.mu.Unlock()
+	clk.advance(time.Second)
+
+	resp, err := srv.Client().Get(srv.URL + "/releases/hanzoai/cli/latest.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("after metadata refresh: Cache-Control = %q, want no-cache", got)
+	}
+	if store.opens.Load() != 1 {
+		t.Fatalf("metadata-only refresh re-read body: opens = %d, want 1", store.opens.Load())
 	}
 }

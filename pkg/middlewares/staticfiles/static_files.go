@@ -283,13 +283,14 @@ func (h *staticFiles) serveOpen(w http.ResponseWriter, r *http.Request, f http.F
 	}
 
 	var (
-		name         string
-		ext          string
-		contentType  string
-		fileKind     kind
-		lastModified string
-		etagQuoted   string
-		etagBrQuoted string
+		name               string
+		ext                string
+		contentType        string
+		fileKind           kind
+		lastModified       string
+		etagQuoted         string
+		etagBrQuoted       string
+		objectCacheControl string
 	)
 	if ce != nil && ce.metaReady {
 		name = ce.baseName
@@ -299,6 +300,7 @@ func (h *staticFiles) serveOpen(w http.ResponseWriter, r *http.Request, f http.F
 		lastModified = ce.lastModified
 		etagQuoted = ce.etagQuoted
 		etagBrQuoted = ce.etagBrQuoted
+		objectCacheControl = ce.info.cacheControl
 	} else {
 		name = d.Name()
 		ext = filepath.Ext(name)
@@ -313,6 +315,9 @@ func (h *staticFiles) serveOpen(w http.ResponseWriter, r *http.Request, f http.F
 				etagQuoted = tag
 			}
 		}
+		if cc, ok := d.(cacheController); ok {
+			objectCacheControl = cc.CacheControl()
+		}
 	}
 
 	// Single backing slab for all canonical header slices (full-slice expressions
@@ -326,7 +331,7 @@ func (h *staticFiles) serveOpen(w http.ResponseWriter, r *http.Request, f http.F
 		hi++
 	}
 
-	setHdr("Cache-Control", h.cacheControlFor(r.URL.Path, ext, fileKind))
+	setHdr("Cache-Control", h.cacheControlFor(r.URL.Path, ext, fileKind, objectCacheControl))
 	// This plane serves third-party bundles; never let the browser MIME-sniff.
 	setHdr("X-Content-Type-Options", "nosniff")
 
@@ -606,7 +611,7 @@ func (h *staticFiles) serveDirectoryListing(w http.ResponseWriter, r *http.Reque
 
 var parsedDirListingTemplate = template.Must(template.New("dirlist").Parse(dirListingTemplate))
 
-func (h *staticFiles) cacheControlFor(name, ext string, fileKind kind) string {
+func (h *staticFiles) cacheControlFor(name, ext string, fileKind kind, objectCacheControl string) string {
 	switch {
 	case len(h.cacheControl) > 0 && cacheControlHas(h.cacheControl, ext):
 		return h.cacheControl[ext]
@@ -624,6 +629,12 @@ func (h *staticFiles) cacheControlFor(name, ext string, fileKind kind) string {
 		// site's cache-tag (serveOpen), which cloud purges when the site
 		// publishes; the minute bounds a page whose purge did not arrive.
 		return htmlCacheControl
+	case objectCacheControl != "":
+		// Honor explicit Cache-Control metadata stored on the object (e.g.,
+		// latest.txt, SHA256SUMS, install.sh uploaded with "no-store, no-transform")
+		// whenever no explicit extension rule, immutable Next asset rule, wildcard,
+		// or HTML revalidation policy overrides it.
+		return objectCacheControl
 	default:
 		return "max-age=86400"
 	}
@@ -631,7 +642,11 @@ func (h *staticFiles) cacheControlFor(name, ext string, fileKind kind) string {
 
 func (h *staticFiles) setCacheHeaders(w http.ResponseWriter, name string, d fs.FileInfo) {
 	ext := filepath.Ext(d.Name())
-	w.Header().Set("Cache-Control", h.cacheControlFor(name, ext, kindOf(d.Name())))
+	var objCC string
+	if cc, ok := d.(cacheController); ok {
+		objCC = cc.CacheControl()
+	}
+	w.Header().Set("Cache-Control", h.cacheControlFor(name, ext, kindOf(d.Name()), objCC))
 
 	// This plane serves third-party bundles; never let the browser MIME-sniff.
 	w.Header().Set("X-Content-Type-Options", "nosniff")
