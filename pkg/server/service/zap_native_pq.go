@@ -292,7 +292,9 @@ func (t *pqNativeZapTransport) releaseConn(pc *nativePQPooledConn) {
 	t.mu.Lock()
 	if len(t.idle) >= t.maxIdleConns || zapExpired(pc.reuseUntil) {
 		t.mu.Unlock()
-		t.closeConn(pc)
+		// The exchange is complete and this socket cannot be reused. A TLS
+		// close_notify can otherwise block the response past its deadline.
+		t.abortConn(pc)
 		return
 	}
 	t.idle = append(t.idle, pc)

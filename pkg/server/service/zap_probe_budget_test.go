@@ -11,14 +11,69 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	gwedge "github.com/hanzoai/gateway/v2/edge"
+	ptypes "github.com/hanzoai/ingress-parser/types"
+	"hanzo.ai/ingress/pkg/config/dynamic"
 	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	zaptransport "zap-proto.io/go/transport"
 )
+
+func TestZapNativeDialTimeout(t *testing.T) {
+	t.Setenv(forwardZapAddrEnv, "")
+	manager := NewTransportManager(nil)
+	for _, tc := range []struct {
+		configured time.Duration
+		want       time.Duration
+	}{
+		{5 * time.Second, 5 * time.Second},
+		{0, defaultZapDialTimeout},
+		{time.Minute, defaultZapDialTimeout},
+	} {
+		for _, disableHTTP2 := range []bool{false, true} {
+			cfg := &dynamic.ServersTransport{
+				DisableHTTP2:       disableHTTP2,
+				ForwardingTimeouts: &dynamic.ForwardingTimeouts{DialTimeout: ptypes.Duration(tc.configured)},
+			}
+			rt, err := manager.createRoundTripper(cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend := rt.(*zapBackendRoundTripper)
+			if got := backend.nativeTransportFor("cloud.zt:9653").dialTimeout; got != tc.want {
+				t.Fatalf("dialTimeout=%s disableHTTP2=%t: native timeout %s, want %s", tc.configured, disableHTTP2, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestZapIAMProbeBudget(t *testing.T) {
+	for _, tc := range []struct {
+		method, path, body string
+		short              bool
+	}{
+		{"GET", "/v1/iam/health", "", true},
+		{"HEAD", "/v1/iam/health", "", true},
+		{"GET", "/v1/iam/auth/application?clientId=admin-cli&responseType=code", "", true},
+		{"GET", "/v1/iam/auth/application?clientId=hanzo-cli&responseType=code", "", true},
+		{"GET", "/v1/iam/auth/application", "payload", false},
+		{"POST", "/v1/iam/auth/application", "", false},
+		{"GET", "/v1/iam/auth/authorize", "", false},
+		{"GET", "/v1/iam/health/history", "", false},
+	} {
+		req, err := http.NewRequest(tc.method, "zap+pq://cloud.zt:9653"+tc.path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := zapShortProbe(req); got != tc.short {
+			t.Errorf("%s %s body=%q: short=%t", tc.method, tc.path, tc.body, got)
+		}
+	}
+}
 
 func TestZapProbeLateFabricDial(t *testing.T) {
 	tr := newPQNativeZapTransport("cloud.zt:9653", &tls.Config{}, 0)
@@ -130,6 +185,16 @@ func TestZapProbeBudgetNativeBlackhole(t *testing.T) {
 // A peer completes strict Pure-PQ mTLS, sends a streaming OpResponse head with
 // EdgeFlagStreaming, then stalls before sending StreamFrame end.
 func TestZapProbeBudgetNativeAfterHead(t *testing.T) {
+	checkZapProbeReply(t, true)
+}
+
+// The unary response is complete but the peer never reads a TLS close_notify.
+func TestZapProbeBudgetDiscardedConnection(t *testing.T) {
+	checkZapProbeReply(t, false)
+}
+
+func checkZapProbeReply(t *testing.T, streaming bool) {
+	t.Helper()
 	_, cert, key, roots, serverCert := genZapMLDSA65PKI(t, t.TempDir())
 	pair, err := tls.LoadX509KeyPair(cert, key)
 	if err != nil {
@@ -148,6 +213,9 @@ func TestZapProbeBudgetNativeAfterHead(t *testing.T) {
 	}, 0)
 	tr.probeTimeout = 1200 * time.Millisecond
 	tr.readTimeout = 5 * time.Second
+	if !streaming {
+		tr.maxIdleConns = 0
+	}
 	defer tr.CloseIdle()
 
 	client, peer := net.Pipe()
@@ -162,10 +230,11 @@ func TestZapProbeBudgetNativeAfterHead(t *testing.T) {
 		if _, err := readZapFrameInto(bufio.NewReader(s), nil); err != nil {
 			return
 		}
-		head, err := gwedge.BuildOpResponse(gwedge.OpResponse{
-			Status:    http.StatusOK,
-			EdgeFlags: gwedge.EdgeFlagStreaming,
-		})
+		reply := gwedge.OpResponse{Status: http.StatusOK}
+		if streaming {
+			reply.EdgeFlags = gwedge.EdgeFlagStreaming
+		}
+		head, err := gwedge.BuildOpResponse(reply)
 		if err != nil {
 			return
 		}
@@ -176,14 +245,24 @@ func TestZapProbeBudgetNativeAfterHead(t *testing.T) {
 		_, _ = s.Write(wire)
 	}()
 
-	req, _ := http.NewRequest("GET", "zap+pq://cloud.zt:9653/readyz", nil)
+	path := "/v1/iam/health"
+	if streaming {
+		path = "/readyz"
+	}
+	req, _ := http.NewRequest("GET", "zap+pq://cloud.zt:9653"+path, nil)
+	start := time.Now()
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
+	if !streaming {
+		if resp.StatusCode != http.StatusOK || tr.LiveConns() != 0 || time.Since(start) > 3*time.Second {
+			t.Fatalf("discarded socket delayed the reply: code=%d live=%d elapsed=%s", resp.StatusCode, tr.LiveConns(), time.Since(start))
+		}
+		return
+	}
 
-	start := time.Now()
 	if _, err = io.ReadAll(resp.Body); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
 		t.Fatalf("stalled probe body: err=%v elapsed=%s", err, time.Since(start))
 	}

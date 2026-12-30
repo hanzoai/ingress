@@ -300,11 +300,13 @@ have no effect.
 
 `pkg/server/service/zap_backend.go` selects native binary ZAP for ZAP
 backends and configured addresses. Each backend has its own connection
-pool. During a ZT controller refresh, new connections wait only until
-the earlier of the caller and dial deadlines. At most 32 fabric dials
-per backend can remain outstanding. A late socket closes before any
-request is sent. Existing streams and direct TCP connections keep their
-own deadlines.
+pool. Connection setup, including the PQ handshake, uses the earliest
+of the caller deadline, a positive `forwardingTimeouts.dialTimeout`, and
+the native ten-second limit. At most 32 fabric dials per backend can
+remain outstanding during a ZT controller refresh. A late socket closes
+before any request is sent. Bodyless GET and HEAD probes for IAM health
+and public application metadata share the two-second probe budget.
+Authorization and streaming inference retain their normal deadlines.
 
 ## Edge secrets — KMS, and the ACME store is sealed
 
