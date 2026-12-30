@@ -29,13 +29,15 @@ const (
 
 // objectInfo is the metadata the file server needs about one object.
 // It satisfies fs.FileInfo so it flows through the existing handler unchanged,
-// and exposes ETag so the handler can set a strong validator.
+// and exposes ETag and CacheControl so the handler can set a strong validator
+// and honor explicit per-object Cache-Control metadata.
 type objectInfo struct {
-	key     string
-	size    int64
-	modTime time.Time
-	etag    string
-	isDir   bool
+	key          string
+	size         int64
+	modTime      time.Time
+	etag         string
+	cacheControl string
+	isDir        bool
 }
 
 func (i objectInfo) Name() string { return path.Base(i.key) }
@@ -46,15 +48,21 @@ func (i objectInfo) Mode() fs.FileMode {
 	}
 	return 0o444
 }
-func (i objectInfo) ModTime() time.Time { return i.modTime }
-func (i objectInfo) IsDir() bool        { return i.isDir }
-func (i objectInfo) Sys() any           { return nil }
-func (i objectInfo) ETag() string       { return i.etag }
+func (i objectInfo) ModTime() time.Time   { return i.modTime }
+func (i objectInfo) IsDir() bool          { return i.isDir }
+func (i objectInfo) Sys() any             { return nil }
+func (i objectInfo) ETag() string         { return i.etag }
+func (i objectInfo) CacheControl() string { return i.cacheControl }
 
 // etagger is implemented by fs.FileInfo values that carry a strong validator.
 // Local os.FileInfo does not implement it, so the ETag header is set only for
 // the object-store origin.
 type etagger interface{ ETag() string }
+
+// cacheController is implemented by fs.FileInfo values that carry an explicit
+// Cache-Control directive from the object store. Local os.FileInfo does not
+// implement it.
+type cacheController interface{ CacheControl() string }
 
 // readSeekCloser is the streaming, seekable body of one object. The object
 // store's implementation reads ranges lazily so memory stays bounded — the
@@ -299,7 +307,13 @@ func (m *minioStore) stat(ctx context.Context, key string) (objectInfo, error) {
 	if err != nil {
 		return objectInfo{}, classifyStoreErr(err)
 	}
-	return objectInfo{key: key, size: oi.Size, modTime: oi.LastModified, etag: oi.ETag}, nil
+	return objectInfo{
+		key:          key,
+		size:         oi.Size,
+		modTime:      oi.LastModified,
+		etag:         oi.ETag,
+		cacheControl: strings.TrimSpace(oi.Metadata.Get("Cache-Control")),
+	}, nil
 }
 
 func (m *minioStore) open(ctx context.Context, key, etag string) (readSeekCloser, error) {

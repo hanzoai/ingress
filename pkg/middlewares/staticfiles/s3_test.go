@@ -14,14 +14,17 @@ import (
 	"testing"
 	"time"
 
+	s3 "github.com/hanzos3/go"
+	"github.com/hanzos3/go/pkg/credentials"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
 // mapStore is an in-memory objectStore for hermetic tests. It exercises the real
 // s3FS and the real handler; only the transport is a double.
 type mapStore struct {
-	objects map[string][]byte
-	mod     time.Time
+	objects      map[string][]byte
+	cacheControl map[string]string
+	mod          time.Time
 }
 
 func newMapStore(objs map[string][]byte) *mapStore {
@@ -38,7 +41,13 @@ func (m *mapStore) stat(_ context.Context, key string) (objectInfo, error) {
 	if !ok {
 		return objectInfo{}, fs.ErrNotExist
 	}
-	return objectInfo{key: key, size: int64(len(b)), modTime: m.mod, etag: etagOf(b)}, nil
+	return objectInfo{
+		key:          key,
+		size:         int64(len(b)),
+		modTime:      m.mod,
+		etag:         etagOf(b),
+		cacheControl: m.cacheControl[key],
+	}, nil
 }
 
 func (m *mapStore) open(_ context.Context, key, _ string) (readSeekCloser, error) {
@@ -566,5 +575,112 @@ func TestS3PageCarriesTheSiteTag(t *testing.T) {
 		if got := siteTag(prefix); got != want {
 			t.Errorf("siteTag(%q) = %q, want %q", prefix, got, want)
 		}
+	}
+}
+
+// TestS3ObjectCacheControlMetadata proves S3 object Cache-Control metadata is
+// honored for unmapped extensions and extensionless files (such as latest.txt,
+// install.sh, and SHA256SUMS) while explicit extension rules, immutable
+// _next/static assets, wildcard rules, and HTML revalidation keep precedence.
+func TestS3ObjectCacheControlMetadata(t *testing.T) {
+	store := newMapStore(map[string][]byte{
+		"hanzoai/sh/releases/hanzoai/cli/latest.txt": []byte("v1.2.3\n"),
+		"hanzoai/sh/releases/hanzoai/cli/SHA256SUMS": []byte("abc  hanzo\n"),
+		"hanzoai/sh/install.sh":                      []byte("#!/bin/sh\n"),
+		"hanzoai/sh/app.js":                          []byte("console.log(1)\n"),
+		"hanzoai/sh/_next/static/chunks/main.js":     []byte("console.log(2)\n"),
+		"hanzoai/sh/index.html":                      []byte("<!doctype html>"),
+		"hanzoai/sh/plain.bin":                       []byte("data"),
+	})
+	store.cacheControl = map[string]string{
+		"hanzoai/sh/releases/hanzoai/cli/latest.txt": "no-store, no-transform",
+		"hanzoai/sh/releases/hanzoai/cli/SHA256SUMS": "no-store, no-transform",
+		"hanzoai/sh/install.sh":                      "no-store, no-transform",
+		"hanzoai/sh/app.js":                          "no-store",
+		"hanzoai/sh/_next/static/chunks/main.js":     "public, max-age=3600",
+		"hanzoai/sh/index.html":                      "public, max-age=60, s-maxage=86400",
+	}
+
+	cfg := dynamic.StaticFiles{
+		CacheControl: map[string]string{
+			".js": "public, max-age=31536000, immutable",
+		},
+	}
+	srv := httptest.NewServer(s3Handler(store, "hanzoai/sh", cfg))
+	defer srv.Close()
+
+	for p, want := range map[string]string{
+		"/releases/hanzoai/cli/latest.txt": "no-store, no-transform",
+		"/releases/hanzoai/cli/SHA256SUMS": "no-store, no-transform",
+		"/install.sh":                      "no-store, no-transform",
+		"/app.js":                          "public, max-age=31536000, immutable",
+		"/_next/static/chunks/main.js":     "public, max-age=31536000, immutable",
+		"/index.html":                      htmlCacheControl,
+		"/plain.bin":                       "max-age=86400",
+	} {
+		resp, err := srv.Client().Get(srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d", p, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != want {
+			t.Errorf("%s: Cache-Control = %q, want %q", p, got, want)
+		}
+	}
+
+	// Explicit wildcard rule still overrides object-level Cache-Control.
+	wildSrv := httptest.NewServer(s3Handler(store, "hanzoai/sh", dynamic.StaticFiles{
+		CacheControl: map[string]string{"*": "public, max-age=60"},
+	}))
+	defer wildSrv.Close()
+	resp, err := wildSrv.Client().Get(wildSrv.URL + "/releases/hanzoai/cli/latest.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get("Cache-Control"); got != "public, max-age=60" {
+		t.Errorf("wildcard override: Cache-Control = %q, want %q", got, "public, max-age=60")
+	}
+}
+
+// TestMinioStoreStatPreservesCacheControl proves the real hanzos3/go HEAD path
+// extracts the S3 Cache-Control response header into objectInfo.cacheControl.
+func TestMinioStoreStatPreservesCacheControl(t *testing.T) {
+	const wantCC = "no-store, no-transform"
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Length", "7")
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("ETag", `"deadbeef"`)
+		w.Header().Set("Last-Modified", "Wed, 30 Dec 2026 12:00:00 GMT")
+		w.Header().Set("Cache-Control", "  "+wantCC+"  ")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3Srv.Close()
+
+	endpoint := strings.TrimPrefix(s3Srv.URL, "http://")
+	client, err := s3.New(endpoint, &s3.Options{
+		Creds:        credentials.NewStaticV4("ak", "sk", ""),
+		Secure:       false,
+		Region:       "us-east-1",
+		BucketLookup: s3.BucketLookupPath,
+	})
+	if err != nil {
+		t.Fatalf("s3.New: %v", err)
+	}
+
+	ms := &minioStore{client: client, bucket: "hanzo-sites"}
+	info, err := ms.stat(t.Context(), "hanzoai/sh/releases/hanzoai/cli/latest.txt")
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.CacheControl() != wantCC {
+		t.Fatalf("info.CacheControl() = %q, want %q", info.CacheControl(), wantCC)
 	}
 }
