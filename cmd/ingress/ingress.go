@@ -35,6 +35,7 @@ import (
 	"hanzo.ai/ingress/pkg/observability/metrics"
 	"hanzo.ai/ingress/pkg/observability/tracing"
 	otypes "hanzo.ai/ingress/pkg/observability/types"
+	"hanzo.ai/ingress/pkg/ping"
 	"hanzo.ai/ingress/pkg/provider/acme"
 	"hanzo.ai/ingress/pkg/provider/aggregator"
 	"hanzo.ai/ingress/pkg/provider/builtins"
@@ -135,6 +136,12 @@ func runCmd(staticConfiguration *static.Configuration) error {
 
 	if staticConfiguration.Ping != nil {
 		staticConfiguration.Ping.WithContext(ctx)
+		if staticConfiguration.Ping.RegisterZTCtrlFromEnv() {
+			log.Info().
+				Str("check", ping.ZTCtrlCheckName).
+				Str("env", ping.EnvZTCtrlReadyURL).
+				Msg("Registered ZT controller readiness check for /readyz")
+		}
 	}
 
 	svr.Start(ctx)

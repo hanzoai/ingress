@@ -350,6 +350,13 @@ func (i *Provider) pingConfiguration(cfg *dynamic.Configuration) {
 			Rule:        "Path(`/healthz`)",
 			RuleSyntax:  "default",
 		}
+		cfg.HTTP.Routers["readyz"] = &dynamic.Router{
+			EntryPoints: []string{i.staticCfg.Ping.EntryPoint},
+			Service:     "ping@internal",
+			Priority:    math.MaxInt,
+			Rule:        "Path(`/readyz`)",
+			RuleSyntax:  "default",
+		}
 	}
 
 	cfg.HTTP.Services["ping"] = &dynamic.Service{}

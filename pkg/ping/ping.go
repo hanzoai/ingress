@@ -13,6 +13,8 @@ type Handler struct {
 	ManualRouting         bool   `description:"Manual routing" json:"manualRouting,omitempty" toml:"manualRouting,omitempty" yaml:"manualRouting,omitempty" export:"true"`
 	TerminatingStatusCode int    `description:"Terminating status code" json:"terminatingStatusCode,omitempty" toml:"terminatingStatusCode,omitempty" yaml:"terminatingStatusCode,omitempty" export:"true"`
 	terminating           atomic.Bool
+	draining              atomic.Bool
+	ready                 atomic.Pointer[readyState]
 }
 
 // SetDefaults sets the default values.
@@ -21,12 +23,32 @@ func (h *Handler) SetDefaults() {
 	h.TerminatingStatusCode = http.StatusServiceUnavailable
 }
 
-// WithContext causes the ping endpoint to serve non 200 responses.
+// WithContext marks the handler draining and causes the ping endpoint to serve
+// non 200 responses once ctx is canceled (e.g. on SIGTERM/SIGINT).
 func (h *Handler) WithContext(ctx context.Context) {
-	context.AfterFunc(ctx, func() { h.terminating.Store(true) })
+	context.AfterFunc(ctx, func() {
+		h.draining.Store(true)
+		h.terminating.Store(true)
+	})
+}
+
+// MarkDraining immediately flips /readyz to 503 Service Unavailable without
+// altering /ping liveness responses.
+func (h *Handler) MarkDraining() {
+	h.draining.Store(true)
+}
+
+// IsDraining reports whether the handler is draining.
+func (h *Handler) IsDraining() bool {
+	return h.draining.Load()
 }
 
 func (h *Handler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
+	if request != nil && request.URL != nil && request.URL.Path == "/readyz" {
+		h.ServeReadyz(response, request)
+		return
+	}
+
 	statusCode := http.StatusOK
 	if h.terminating.Load() {
 		statusCode = h.TerminatingStatusCode
