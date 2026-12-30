@@ -153,6 +153,7 @@ type zapBackendRoundTripper struct {
 	tlsConfig        *tls.Config     // Hardened TLS 1.3 config (Pure-PQ by default; P-256 always banned)
 	initErr          error           // fail-closed error if TLS/protocol validation failed (applies to ZAP requests)
 	maxBody          int64
+	dialTimeout      time.Duration
 	nativeClients    sync.Map // host:port -> *pqNativeZapTransport (ONLY ZAP transport)
 }
 
@@ -168,12 +169,17 @@ func (z *zapBackendRoundTripper) initPortSets() {
 	}
 }
 
+type zapBackendOptions struct {
+	baseTLS     *tls.Config
+	dialTimeout time.Duration
+}
+
 // newZapBackendRoundTripper wraps next so every zap*:// backend URL and
 // ZAP_BACKENDS entry dials exclusively over Pure Native Binary PQ ZAP
 // (pqNativeZapTransport). Legacy ZAP-HTTP/1.0 is rejected fail-closed.
 // Non-ZAP requests pass through for PQ HTTP (https:// / wss://) and loopback
 // HTTP, while non-loopback plaintext HTTP is rejected fail-closed by default.
-func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) http.RoundTripper {
+func newZapBackendRoundTripper(next http.RoundTripper, options ...zapBackendOptions) http.RoundTripper {
 	entries := parseZapBackendList(os.Getenv(zapBackendEnv))
 	var allow map[string]struct{}
 	var allowPorts map[string]struct{}
@@ -212,11 +218,11 @@ func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) h
 			Bool("allow_legacy_crypto", cryptoPolicy.allowLegacy).
 			Msg("[ZAP-BACKEND] Pure Native Binary PQ ZAP + PQ HTTP enforcement active (require_pq=true, zero ZAP-HTTP)")
 	}
-	var base *tls.Config
-	if len(baseTLS) > 0 {
-		base = baseTLS[0]
+	var opts zapBackendOptions
+	if len(options) > 0 {
+		opts = options[0]
 	}
-	tlsCfg, tlsErr := loadZapTLSConfigForPolicy(base, cryptoPolicy)
+	tlsCfg, tlsErr := loadZapTLSConfigForPolicy(opts.baseTLS, cryptoPolicy)
 	if initErr == nil {
 		initErr = tlsErr
 	}
@@ -234,6 +240,7 @@ func newZapBackendRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) h
 		tlsConfig:        tlsCfg,
 		initErr:          initErr,
 		maxBody:          parseMaxBody(os.Getenv(zapMaxBodyEnv)),
+		dialTimeout:      opts.dialTimeout,
 	}
 	rt.portsOnce.Do(rt.initPortSets)
 	return rt
@@ -919,6 +926,11 @@ func (z *zapBackendRoundTripper) nativeTransportFor(addr string) *pqNativeZapTra
 		return v.(*pqNativeZapTransport)
 	}
 	t := newPQNativeZapTransportWithPolicy(addr, z.tlsConfig, z.maxBody, z.cryptoPolicy)
+	// A shorter configured dial budget covers the fabric and the PQ handshake.
+	// Zero or a longer HTTP timeout must not remove the native upper bound.
+	if z.dialTimeout > 0 && z.dialTimeout < t.dialTimeout {
+		t.dialTimeout = z.dialTimeout
+	}
 	actual, _ := z.nativeClients.LoadOrStore(addr, t)
 	return actual.(*pqNativeZapTransport)
 }
@@ -967,6 +979,7 @@ func zapShortProbe(req *http.Request) bool {
 	switch req.URL.Path {
 	case "/readyz", "/livez", "/health", "/healthz", "/v1/health", "/v1/version",
 		"/.well-known/jwks.json", "/.well-known/openid-configuration", "/.well-known/oauth-authorization-server",
+		"/v1/iam/health", "/v1/iam/auth/application",
 		"/v1/iam/.well-known/jwks", "/v1/iam/.well-known/jwks.json", "/v1/iam/.well-known/openid-configuration":
 		return true
 	}
