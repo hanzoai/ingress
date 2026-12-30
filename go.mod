@@ -105,7 +105,6 @@ require (
 	sigs.k8s.io/structured-merge-diff/v6 v6.3.1
 	sigs.k8s.io/yaml v1.6.0
 	zap-proto.io/go v1.9.10
-	zap-proto.io/http v0.3.14
 	zap-proto.io/zip v1.37.51
 )
 
@@ -238,7 +237,6 @@ require (
 	github.com/hanzozt/edge-api v0.27.7 // indirect
 	github.com/hanzozt/foundation/v2 v2.0.92 // indirect
 	github.com/hanzozt/identity v1.0.130 // indirect
-	github.com/hanzozt/metrics v1.4.6 // indirect
 	github.com/hanzozt/sdk-golang v1.6.7-0.20261229143855-eae31bc8f3a8 // indirect
 	github.com/hanzozt/secretstream v0.1.51 // indirect
 	github.com/hanzozt/transport/v2 v2.0.216 // indirect
@@ -296,13 +294,11 @@ require (
 	github.com/nrdcg/porkbun v0.4.0 // indirect
 	github.com/oapi-codegen/runtime v1.3.1 // indirect
 	github.com/oklog/ulid/v2 v2.1.1 // indirect
-	github.com/onsi/ginkgo v1.16.5 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
 	github.com/opencontainers/image-spec v1.1.1 // indirect
 	github.com/openzipkin/zipkin-go v0.4.3 // indirect
 	github.com/orcaman/concurrent-map/v2 v2.0.1 // indirect
 	github.com/ovh/go-ovh v1.9.0 // indirect
-	github.com/parallaxsecond/parsec-client-go v0.0.0-20221025095442-f0a77d263cf9 // indirect
 	github.com/pelletier/go-toml/v2 v2.3.0 // indirect
 	github.com/petar-dambovaliev/aho-corasick v0.0.0-20250424160509-463d218d4745 // indirect
 	github.com/peterhellberg/link v1.2.0 // indirect
@@ -408,6 +404,7 @@ require (
 	sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	zap-proto.io/fiber/v3 v3.4.2 // indirect
+	zap-proto.io/http v0.3.14 // indirect
 	zap-proto.io/mcp v1.0.7 // indirect
 )
 

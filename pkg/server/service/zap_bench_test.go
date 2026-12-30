@@ -25,16 +25,14 @@ import (
 	"testing"
 	"time"
 
-	"hanzo.ai/authz"
 	gwedge "github.com/hanzoai/gateway/v2/edge"
-	"github.com/valyala/fasthttp"
+	"hanzo.ai/authz"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	gwmiddleware "hanzo.ai/ingress/pkg/middlewares/gateway"
 	zaplib "lux.network/zap"
 	"lux.network/zap/forward"
 	"lux.network/zap/handshake"
 	zaptransport "zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 )
 
 type benchVerifier struct{}
@@ -73,7 +71,12 @@ func startNativeZeroJSONZapServer(
 	}
 
 	conns := &atomic.Int64{}
-	var wg sync.WaitGroup
+	var (
+		mu       sync.Mutex
+		active   = make(map[net.Conn]struct{})
+		closed   bool
+		wg       sync.WaitGroup
+	)
 
 	serveConn := func(raw net.Conn) {
 		defer wg.Done()
@@ -90,8 +93,19 @@ func startNativeZeroJSONZapServer(
 			}
 			c = gwedge.WrapPQConn(raw, sess)
 		}
+		mu.Lock()
+		if closed {
+			mu.Unlock()
+			_ = c.Close()
+			return
+		}
+		active[c] = struct{}{}
+		mu.Unlock()
 		conns.Add(1)
 		defer func() {
+			mu.Lock()
+			delete(active, c)
+			mu.Unlock()
 			_ = c.Close()
 			conns.Add(-1)
 		}()
@@ -191,6 +205,12 @@ func startNativeZeroJSONZapServer(
 
 	return rawLn.Addr().String(), conns, func() {
 		_ = ln.Close()
+		mu.Lock()
+		closed = true
+		for c := range active {
+			_ = c.Close()
+		}
+		mu.Unlock()
 		wg.Wait()
 	}
 }
@@ -200,83 +220,13 @@ func TestZapBackendRoundTripper_IncrementalStreamingTTFTAndCancel(t *testing.T) 
 	pqCAFile, pqCliCert, pqCliKey, pqCAPool, pqSrvPair := genZapMLDSA65PKI(t, dir)
 
 	gate := make(chan struct{})
-	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	pureLn := zaptransport.WrapPurePQListener(rawLn, &tls.Config{
+	addr, _, stopSrv := startNativeZeroJSONZapServer(t, &tls.Config{
 		Certificates: []tls.Certificate{pqSrvPair},
 		ClientCAs:    pqCAPool,
 		ClientAuth:   tls.RequireAndVerifyClientCert,
-	})
+	}, nil, gate, 2, 0)
+	defer stopSrv()
 
-	// Minimal Pure-PQ zap-http streaming server that emits FrameResponseHead +
-	// FrameData("data: first\n\n"), then blocks on gate before emitting the
-	// second chunk and FrameEnd.
-	var srvWg sync.WaitGroup
-	go func() {
-		for {
-			c, err := pureLn.Accept()
-			if err != nil {
-				return
-			}
-			srvWg.Add(1)
-			go func(conn net.Conn) {
-				defer srvWg.Done()
-				defer conn.Close()
-				br := bufio.NewReaderSize(conn, zapConnReadBufSize)
-				var rbuf, wbuf []byte
-				for {
-					var err error
-					rbuf, err = readZapFrameInto(br, rbuf)
-					if err != nil {
-						return
-					}
-					var freq fasthttp.Request
-					if err := zaphttp.UnmarshalRequest(rbuf, &freq); err != nil {
-						return
-					}
-					var fresp fasthttp.Response
-					fresp.SetStatusCode(http.StatusOK)
-					fresp.Header.Set("Content-Type", "text/event-stream")
-
-					writeF := func(frame []byte, fErr error) error {
-						if fErr != nil {
-							return fErr
-						}
-						wbuf = wbuf[:0]
-						wbuf = binary.BigEndian.AppendUint32(wbuf, uint32(len(frame)))
-						wbuf = append(wbuf, frame...)
-						_, err = conn.Write(wbuf)
-						return err
-					}
-
-					headFrame, headErr := zaphttp.MarshalResponseHead(&fresp)
-					if err := writeF(headFrame, headErr); err != nil {
-						return
-					}
-					if err := writeF(zaphttp.MarshalData([]byte("data: first\n\n")), nil); err != nil {
-						return
-					}
-					if strings.Contains(string(freq.RequestURI()), "block=1") {
-						<-gate
-					}
-					if err := writeF(zaphttp.MarshalData([]byte("data: second\n\n")), nil); err != nil {
-						return
-					}
-					if err := writeF(zaphttp.MarshalEnd(nil), nil); err != nil {
-						return
-					}
-				}
-			}(c)
-		}
-	}()
-	defer func() {
-		_ = pureLn.Close()
-		srvWg.Wait()
-	}()
-
-	addr := rawLn.Addr().String()
 	t.Setenv(zapBackendEnv, "zap+purepq://"+addr)
 	t.Setenv(zapTLSCAEnv, pqCAFile)
 	t.Setenv(zapTLSCertEnv, pqCliCert)
@@ -289,7 +239,8 @@ func TestZapBackendRoundTripper_IncrementalStreamingTTFTAndCancel(t *testing.T) 
 	}()
 
 	// 1. First chunk MUST arrive BEFORE gate is closed (zero buffering-until-EOF).
-	req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/chat?block=1", nil)
+	req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/chat?stream=true", nil)
+	req.Header.Set("Accept", "text/event-stream")
 	resp, err := rt.RoundTrip(req)
 	if err != nil {
 		t.Fatalf("RoundTrip stream: %v", err)
@@ -302,8 +253,8 @@ func TestZapBackendRoundTripper_IncrementalStreamingTTFTAndCancel(t *testing.T) 
 	if err != nil {
 		t.Fatalf("first Read: %v", err)
 	}
-	if got := string(buf[:n]); got != "data: first\n\n" {
-		t.Fatalf("first chunk = %q, want incremental data: first", got)
+	if got := string(buf[:n]); got != "data: token-1\n\n" {
+		t.Fatalf("first chunk = %q, want incremental data: token-1", got)
 	}
 
 	// Release gate -> receive second chunk and clean EOF (recycles conn to pool).
@@ -313,36 +264,36 @@ func TestZapBackendRoundTripper_IncrementalStreamingTTFTAndCancel(t *testing.T) 
 	if err != nil {
 		t.Fatalf("read remainder: %v", err)
 	}
-	if string(rest) != "data: second\n\n" {
-		t.Fatalf("second chunk = %q, want data: second", string(rest))
+	if string(rest) != "data: token-2\n\n" {
+		t.Fatalf("second chunk = %q, want data: token-2", string(rest))
 	}
 
 	// 2. Context cancellation mid-stream unblocks Read cleanly and never poisons
 	//    the idle pool for subsequent requests.
-	gate2 := make(chan struct{})
-	_ = gate2
 	ctx, cancel := context.WithCancel(context.Background())
-	req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/v1/chat", nil)
+	req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/v1/chat?stream=true", nil)
+	req2.Header.Set("Accept", "text/event-stream")
 	resp2, err := rt.RoundTrip(req2)
 	if err != nil {
 		t.Fatalf("RoundTrip 2: %v", err)
 	}
 	n, err = resp2.Body.Read(buf)
-	if err != nil || string(buf[:n]) != "data: first\n\n" {
+	if err != nil || string(buf[:n]) != "data: token-1\n\n" {
 		t.Fatalf("req2 chunk1 = (%q, %v)", string(buf[:n]), err)
 	}
 	cancel()
 	_ = resp2.Body.Close()
 
 	// Next request succeeds cleanly on fresh/healthy connection.
-	req3, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/chat", nil)
+	req3, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/v1/chat?stream=true", nil)
+	req3.Header.Set("Accept", "text/event-stream")
 	resp3, err := rt.RoundTrip(req3)
 	if err != nil {
 		t.Fatalf("RoundTrip 3 after cancel: %v", err)
 	}
 	all3, err := io.ReadAll(resp3.Body)
 	_ = resp3.Body.Close()
-	if err != nil || string(all3) != "data: first\n\ndata: second\n\n" {
+	if err != nil || string(all3) != "data: token-1\n\ndata: token-2\n\n" {
 		t.Fatalf("req3 body = (%q, %v)", string(all3), err)
 	}
 }

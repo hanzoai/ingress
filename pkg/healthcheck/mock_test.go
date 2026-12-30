@@ -18,16 +18,16 @@ import (
 	"testing"
 	"time"
 
+	gwedge "github.com/hanzoai/gateway/v2/edge"
 	gokitmetrics "github.com/go-kit/kit/metrics"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/fasthttp"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/testhelpers"
+	zaplib "lux.network/zap"
 	zaptransport "zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 )
 
 type StartTestServer interface {
@@ -170,20 +170,52 @@ func (s *ZAPServer) Start(t *testing.T, done func()) (*url.URL, time.Duration) {
 	t.Cleanup(func() { _ = zapLn.Close() })
 
 	s.done = done
-	srv := &zaphttp.Server{
-		Handler: func(ctx *fasthttp.RequestCtx) {
-			if s.status.IsEmpty() {
-				s.done()
-				ctx.SetStatusCode(fasthttp.StatusServiceUnavailable)
+	go func() {
+		for {
+			conn, err := zapLn.Accept()
+			if err != nil {
 				return
 			}
-			ctx.SetStatusCode(s.status.Pop())
-		},
-		ReadTimeout: 5 * time.Second,
-	}
-	t.Cleanup(func() { _ = srv.Close() })
-
-	go func() { _ = srv.Serve(zapLn) }()
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				var lenHdr [4]byte
+				if _, err := io.ReadFull(c, lenHdr[:]); err != nil {
+					return
+				}
+				n := binary.BigEndian.Uint32(lenHdr[:])
+				if n == 0 || n > zapHealthMaxFrameSize {
+					return
+				}
+				frame := make([]byte, n)
+				if _, err := io.ReadFull(c, frame); err != nil {
+					return
+				}
+				msg, err := zaplib.Parse(frame)
+				if err != nil {
+					return
+				}
+				if _, err := gwedge.ReadOpRequest(msg); err != nil {
+					return
+				}
+				status := http.StatusServiceUnavailable
+				if s.status.IsEmpty() {
+					s.done()
+				} else {
+					status = s.status.Pop()
+				}
+				respMsg, err := gwedge.BuildOpResponse(gwedge.OpResponse{Status: uint32(status)})
+				if err != nil {
+					return
+				}
+				wire := respMsg.Bytes()
+				var outHdr [4]byte
+				binary.BigEndian.PutUint32(outHdr[:], uint32(len(wire)))
+				_, _ = c.Write(outHdr[:])
+				_, _ = c.Write(wire)
+			}(conn)
+		}
+	}()
 
 	return testhelpers.MustParseURL("zap+pq://" + rawLn.Addr().String()), time.Duration(len(s.status.sequence)*int(dynamic.DefaultHealthCheckInterval) + 500)
 }

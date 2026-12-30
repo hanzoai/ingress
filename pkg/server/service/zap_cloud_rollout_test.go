@@ -3,8 +3,10 @@
 package service
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -12,18 +14,19 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	gwedge "github.com/hanzoai/gateway/v2/edge"
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"github.com/valyala/fasthttp"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	"hanzo.ai/ingress/pkg/middlewares/retry"
 	"hanzo.ai/ingress/pkg/proxy/httputil"
+	zaplib "lux.network/zap"
 	zaptransport "zap-proto.io/go/transport"
-	zaphttp "zap-proto.io/http"
 )
 
 // Simulate a Service endpoint change. Existing connections still reach the
@@ -55,34 +58,31 @@ func TestZapCloudRollout(t *testing.T) {
 		retries            *retryCounter
 		oldPosts, newPosts atomic.Int32
 	}
-	var routes []*route
-	for _, protocol := range []string{ZapStreamALPN, "empty-ALPN"} {
-		r := &route{protocol: protocol, retries: &retryCounter{}}
-		r.old = startCloudRolloutPod(t, cfg, protocol, &draining, "draining", &r.oldPosts)
-		r.next = startCloudRolloutPod(t, cfg, protocol, &unfit, "unfit", &r.newPosts)
-		// Match cloud-zap on api.hanzo.ai (host forwarding, immediate flush and api-retry).
-		tm := NewTransportManager(nil)
-		tm.Update(map[string]*dynamic.ServersTransport{"default@internal": {}})
-		rt, err := tm.GetRoundTripper("")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup((&http.Client{Transport: rt}).CloseIdleConnections)
-		target := &url.URL{Scheme: "zap+pq", Host: "cloud.zt:9653"}
-		proxy, err := httputil.NewProxyBuilder(tm, nil).Build("", target, true, false, -1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r.handler, err = retry.New(t.Context(), retry.WrapHandler(proxy), dynamic.Retry{
-			Attempts:        2,
-			InitialInterval: ptypes.Duration(100 * time.Millisecond),
-		}, r.retries, "api-retry")
-		if err != nil {
-			t.Fatal(err)
-		}
-		routes = append(routes, r)
+	r := &route{protocol: "zap-native-pq", retries: &retryCounter{}}
+	r.old = startCloudRolloutPod(t, cfg, &draining, "draining", &r.oldPosts)
+	r.next = startCloudRolloutPod(t, cfg, &unfit, "unfit", &r.newPosts)
+	// Match cloud-zap on api.hanzo.ai (host forwarding, immediate flush and api-retry).
+	tm := NewTransportManager(nil)
+	tm.Update(map[string]*dynamic.ServersTransport{"default@internal": {}})
+	rt, err := tm.GetRoundTripper("")
+	if err != nil {
+		t.Fatal(err)
 	}
-	request := func(r *route, endpoint, method, path string, status int, body string) {
+	t.Cleanup((&http.Client{Transport: rt}).CloseIdleConnections)
+	target := &url.URL{Scheme: "zap+pq", Host: "cloud.zt:9653"}
+	proxy, err := httputil.NewProxyBuilder(tm, nil).Build("", target, true, false, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.handler, err = retry.New(t.Context(), retry.WrapHandler(proxy), dynamic.Retry{
+		Attempts:        2,
+		InitialInterval: ptypes.Duration(100 * time.Millisecond),
+	}, r.retries, "api-retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	request := func(endpoint, method, path string, status int, body string) {
 		t.Helper()
 		defer ingressfabric.SetDialerForTest(func(ctx context.Context, service string) (net.Conn, error) {
 			if service != "cloud" {
@@ -101,67 +101,120 @@ func TestZapCloudRollout(t *testing.T) {
 			t.Errorf("%s %s %s: got %d %q, want %d %q", r.protocol, method, path, rec.Code, rec.Body, status, body)
 		}
 	}
-	for _, r := range routes {
-		request(r, r.old, "GET", "/readyz", 200, "ready")
-	}
+	request(r.old, "GET", "/readyz", 200, "ready")
 	// Endpoint withdrawal can take up to 5s of Cloud's 15s preStop budget.
-	// Keep both protocols warm during the remaining ten seconds.
 	time.Sleep(5 * time.Second)
-	for _, r := range routes {
-		request(r, r.next, "GET", "/v1/health", 200, "ready")
-	}
+	request(r.next, "GET", "/v1/health", 200, "ready")
 	time.Sleep(5 * time.Second)
 	draining.Store(true)
-	for _, r := range routes {
-		request(r, r.next, "GET", "/readyz", 200, "ready")
-		request(r, r.next, "POST", "/v1/submit", 200, "ready")
-	}
+	request(r.next, "GET", "/readyz", 200, "ready")
+	request(r.next, "POST", "/v1/submit", 200, "ready")
 	// A genuine error from the selected replica must reach the caller.
 	unfit.Store(true)
-	for _, r := range routes {
-		request(r, r.next, "GET", "/readyz", 503, "unfit")
-		request(r, r.next, "POST", "/v1/submit", 503, "unfit")
-		if r.oldPosts.Load() != 0 || r.newPosts.Load() != 2 || r.retries.n.Load() != 0 {
-			t.Errorf("%s: old POSTs=%d new POSTs=%d retries=%d", r.protocol, r.oldPosts.Load(), r.newPosts.Load(), r.retries.n.Load())
-		}
+	request(r.next, "GET", "/readyz", 503, "unfit")
+	request(r.next, "POST", "/v1/submit", 503, "unfit")
+	if r.oldPosts.Load() != 0 || r.newPosts.Load() != 2 || r.retries.n.Load() != 0 {
+		t.Errorf("%s: old POSTs=%d new POSTs=%d retries=%d", r.protocol, r.oldPosts.Load(), r.newPosts.Load(), r.retries.n.Load())
 	}
 }
 
-func startCloudRolloutPod(t *testing.T, cfg *tls.Config, protocol string, unavailable *atomic.Bool, reason string, posts *atomic.Int32) string {
+func startCloudRolloutPod(t *testing.T, cfg *tls.Config, unavailable *atomic.Bool, reason string, posts *atomic.Int32) string {
 	t.Helper()
-	handle := func(ctx *fasthttp.RequestCtx) {
-		if string(ctx.Host()) != "api.hanzo.ai" {
-			ctx.SetStatusCode(400)
-			return
-		}
-		if ctx.IsPost() {
-			posts.Add(1)
-			if string(ctx.PostBody()) != "submit-once" {
-				ctx.SetStatusCode(400)
-				return
-			}
-		}
-		if unavailable.Load() {
-			ctx.SetStatusCode(503)
-			ctx.SetBodyString(reason)
-			return
-		}
-		ctx.SetBodyString("ready")
-	}
-	if protocol == ZapStreamALPN {
-		addr, _, closePod := startPurePQZapStreamBackend(t, cfg, handle)
-		t.Cleanup(closePod)
-		return addr
-	}
 	raw, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &zaphttp.Server{Handler: handle}
-	go func() { _ = srv.Serve(zaptransport.WrapPurePQListener(raw, cfg.Clone())) }()
+	ln := zaptransport.WrapPurePQListener(raw, cfg.Clone())
+	var (
+		mu     sync.Mutex
+		conns  = make(map[net.Conn]struct{})
+		closed bool
+		wg     sync.WaitGroup
+	)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			if closed {
+				mu.Unlock()
+				_ = c.Close()
+				return
+			}
+			conns[c] = struct{}{}
+			mu.Unlock()
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer func() {
+					mu.Lock()
+					delete(conns, conn)
+					mu.Unlock()
+					_ = conn.Close()
+				}()
+				br := bufio.NewReaderSize(conn, zapConnReadBufSize)
+				var rbuf, wbuf []byte
+				for {
+					var err error
+					rbuf, err = readZapFrameInto(br, rbuf)
+					if err != nil {
+						return
+					}
+					msg, err := zaplib.Parse(rbuf)
+					if err != nil {
+						return
+					}
+					op, err := gwedge.ReadOpRequest(msg)
+					if err != nil {
+						return
+					}
+					status := http.StatusOK
+					body := []byte("ready")
+					if opHeaderValue(op, "Host") != "api.hanzo.ai" {
+						status = http.StatusBadRequest
+						body = nil
+					} else if strings.HasPrefix(op.OpID, "POST ") {
+						posts.Add(1)
+						if string(op.Payload) != "submit-once" {
+							status = http.StatusBadRequest
+							body = nil
+						} else if unavailable.Load() {
+							status = http.StatusServiceUnavailable
+							body = []byte(reason)
+						}
+					} else if unavailable.Load() {
+						status = http.StatusServiceUnavailable
+						body = []byte(reason)
+					}
+					respMsg, err := gwedge.BuildOpResponse(gwedge.OpResponse{
+						Status:  uint32(status),
+						Payload: body,
+					})
+					if err != nil {
+						return
+					}
+					rawResp := respMsg.Bytes()
+					wbuf = wbuf[:0]
+					wbuf = binary.BigEndian.AppendUint32(wbuf, uint32(len(rawResp)))
+					wbuf = append(wbuf, rawResp...)
+					if _, err := conn.Write(wbuf); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
 	t.Cleanup(func() {
-		_ = srv.Close()
-		_ = raw.Close()
+		mu.Lock()
+		closed = true
+		for c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		_ = ln.Close()
+		wg.Wait()
 	})
 	return raw.Addr().String()
 }

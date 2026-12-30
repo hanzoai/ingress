@@ -20,12 +20,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hanzo.ai/authz"
 	gwedge "github.com/hanzoai/gateway/v2/edge"
+	"hanzo.ai/authz"
 	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	zaplib "lux.network/zap"
 	"lux.network/zap/handshake"
-	zaphttp "zap-proto.io/http"
 )
 
 const (
@@ -37,37 +36,45 @@ const (
 	// nativeZapWireHeaderLen is the 4-byte big-endian frame length prefix used
 	// on native zero-JSON ZAP TCP/Pure-PQ streams.
 	nativeZapWireHeaderLen = 4
+
+	// maxNativeZapFrameSize bounds an inbound or outbound native binary ZAP
+	// frame (64 MiB).
+	maxNativeZapFrameSize = 64 << 20
 )
 
 // nativePQPooledConn holds one established Pure-PQ (TLS 1.3 MLKEM1024+ML-DSA or
-// lux.network/zap v1.2.14 WrapPQ ZAP-PQ-v1 AEAD) connection with reusable
-// frame buffers so steady-state unary and streaming RPCs allocate minimally.
+// lux.network/zap WrapPQ ZAP-PQ-v1 AEAD) connection with reusable frame buffers
+// so steady-state unary and streaming RPCs allocate minimally.
 type nativePQPooledConn struct {
-	c    net.Conn
-	br   *bufio.Reader
-	wbuf []byte
-	rbuf []byte
+	reuseUntil time.Time
+	c          net.Conn
+	br         *bufio.Reader
+	wbuf       []byte
+	rbuf       []byte
 }
 
-// pqNativeZapTransport speaks zero-JSON typed binary ZAP messages
-// (edge.OpRequest, edge.OpResponse, edge.StreamFrame) over either:
+// pqNativeZapTransport is the ONLY ZAP backend transport in Hanzo Ingress.
+// It speaks zero-JSON typed binary ZAP messages (gwedge.OpRequest 0x82,
+// gwedge.OpResponse 0x83, gwedge.StreamFrame 0x84) over either:
 //
-//   - Pure-PQ TLS 1.3 mTLS (MLKEM1024 + ML-DSA-65 via zaptransport.PurePQTLSConfig), or
-//   - lux.network/zap v1.2.14 WrapPQ (ZAP-PQ-v1 ML-KEM-768 + ML-DSA-65 + AES-256-GCM
+//   - Strict Pure-PQ TLS 1.3 mTLS (tls.MLKEM1024 + FIPS 204 ML-DSA-65/87), or
+//   - lux.network/zap WrapPQ (ZAP-PQ-v1 ML-KEM-768 + ML-DSA-65 + AES-256-GCM
 //     with pooled 64 KiB AEAD slabs).
 //
-// Zero JSON is ever marshaled or parsed on the ingress->cloud wire: headers
-// ride edge.EncodeHeadersBinary, edge decision flags ride OpRequest.EdgeFlags,
-// and payloads ride raw typed ZAP binary bytes. Streaming responses return
-// immediately on the first StreamFrame with incremental Read backpressure and
-// immediate context cancellation.
+// Zero JSON and zero ZAP-HTTP/1.0 ever cross the ingress->backend wire:
+// headers ride gwedge.EncodeHeadersBinary (preserving Host for virtual host
+// routing), edge decision flags ride OpRequest.EdgeFlags, and payloads ride
+// raw typed ZAP binary bytes. Streaming responses return immediately on the
+// first head frame with incremental Read backpressure and immediate context
+// cancellation.
 type pqNativeZapTransport struct {
 	addr         string
 	tlsConfig    *tls.Config
 	cryptoPolicy zapCryptoPolicy
-	wrapPQ       *wrapPQConfig // optional lux.network/zap v1.2.14 WrapPQ handshake config
+	wrapPQ       *wrapPQConfig // optional lux.network/zap WrapPQ handshake config
 	dialTimeout  time.Duration
 	readTimeout  time.Duration
+	probeTimeout time.Duration
 	writeTimeout time.Duration
 	maxIdleConns int
 	maxBody      int64
@@ -97,6 +104,7 @@ func newPQNativeZapTransportWithPolicy(addr string, base *tls.Config, maxBody in
 		cryptoPolicy: pol,
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
+		probeTimeout: defaultZapProbeTimeout,
 		writeTimeout: defaultZapWriteTimeout,
 		maxIdleConns: defaultZapMaxIdleConns,
 		maxBody:      maxBody,
@@ -112,6 +120,7 @@ func newWrapPQNativeZapTransport(addr string, local, expected *handshake.Identit
 		wrapPQ:       &wrapPQConfig{local: local, expected: expected},
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
+		probeTimeout: defaultZapProbeTimeout,
 		writeTimeout: defaultZapWriteTimeout,
 		maxIdleConns: defaultZapMaxIdleConns,
 		maxBody:      maxBody,
@@ -137,17 +146,37 @@ func (t *pqNativeZapTransport) closeConn(pc *nativePQPooledConn) {
 	}
 }
 
+func (t *pqNativeZapTransport) abortConn(pc *nativePQPooledConn) {
+	if pc != nil && pc.c != nil {
+		abortZapConn(pc.c)
+		t.liveConns.Add(-1)
+	}
+}
+
 func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooledConn, error) {
-	t.mu.Lock()
-	if n := len(t.idle); n > 0 {
+	for {
+		t.mu.Lock()
+		n := len(t.idle)
+		if n == 0 {
+			t.mu.Unlock()
+			break
+		}
 		pc := t.idle[n-1]
 		t.idle[n-1] = nil
 		t.idle = t.idle[:n-1]
 		t.mu.Unlock()
-		return pc, nil
+		if !zapExpired(pc.reuseUntil) {
+			return pc, nil
+		}
+		t.abortConn(pc)
 	}
-	t.mu.Unlock()
 
+	until := zapReuseUntil(t.addr)
+	if !until.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, until)
+		defer cancel()
+	}
 	if t.dialTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, t.dialTimeout)
@@ -177,8 +206,9 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 		pqConn := gwedge.WrapPQConn(raw, sess)
 		t.liveConns.Add(1)
 		return &nativePQPooledConn{
-			c:  pqConn,
-			br: bufio.NewReaderSize(pqConn, zapConnReadBufSize),
+			reuseUntil: until,
+			c:          pqConn,
+			br:         bufio.NewReaderSize(pqConn, zapConnReadBufSize),
 		}, nil
 	}
 
@@ -208,14 +238,15 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 	}
 	t.liveConns.Add(1)
 	return &nativePQPooledConn{
-		c:  tc,
-		br: bufio.NewReaderSize(tc, zapConnReadBufSize),
+		reuseUntil: until,
+		c:          tc,
+		br:         bufio.NewReaderSize(tc, zapConnReadBufSize),
 	}, nil
 }
 
 func (t *pqNativeZapTransport) releaseConn(pc *nativePQPooledConn) {
 	t.mu.Lock()
-	if len(t.idle) >= t.maxIdleConns {
+	if len(t.idle) >= t.maxIdleConns || zapExpired(pc.reuseUntil) {
 		t.mu.Unlock()
 		t.closeConn(pc)
 		return
@@ -228,7 +259,7 @@ func (t *pqNativeZapTransport) releaseConn(pc *nativePQPooledConn) {
 // ZAP and returns either a unary *http.Response or an incremental streaming
 // *http.Response (never buffering stream chunks until EOF).
 func (t *pqNativeZapTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	return zapProbeRoundTrip(req, defaultZapProbeTimeout, t.roundTrip)
+	return zapProbeRoundTrip(req, t.probeTimeout, t.roundTrip)
 }
 
 func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request) (*http.Response, error) {
@@ -249,6 +280,18 @@ func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request)
 		t.releaseConn(pc)
 		return nil, err
 	}
+	// A slow upload can outlast a fabric connection's drain window. Re-select
+	// once before any wire bytes are written, never retrying a dispatched frame.
+	if zapExpired(pc.reuseUntil) {
+		t.abortConn(pc)
+		pc, err = t.acquireConn(ctx)
+		if err != nil {
+			if trace != nil && trace.WroteRequest != nil {
+				trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+			}
+			return nil, fmt.Errorf("zap-native: refresh before dispatch %s: %w", t.addr, err)
+		}
+	}
 	msg, err := gwedge.BuildOpRequest(opReq)
 	if err != nil {
 		if trace != nil && trace.WroteRequest != nil {
@@ -258,7 +301,7 @@ func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request)
 		return nil, fmt.Errorf("zap-native: build op request: %w", err)
 	}
 	wireBytes := msg.Bytes()
-	if len(wireBytes) == 0 || uint64(len(wireBytes)) > zaphttp.MaxFrameSize {
+	if len(wireBytes) == 0 || uint64(len(wireBytes)) > maxNativeZapFrameSize {
 		err := fmt.Errorf("zap-native: invalid frame size %d", len(wireBytes))
 		if trace != nil && trace.WroteRequest != nil {
 			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
@@ -269,8 +312,7 @@ func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request)
 	stop := context.AfterFunc(ctx, func() { abortZapConn(pc.c) })
 	fail := func(err error) (*http.Response, error) {
 		stop()
-		abortZapConn(pc.c)
-		t.liveConns.Add(-1)
+		t.abortConn(pc)
 		if ctx.Err() != nil {
 			return nil, context.Cause(ctx)
 		}
@@ -377,7 +419,7 @@ func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request)
 		bodyReader = io.NopCloser(bytes.NewReader(payload))
 	}
 	if !stop() {
-		t.closeConn(pc)
+		t.abortConn(pc)
 		return nil, context.Cause(ctx)
 	}
 	_ = pc.c.SetDeadline(time.Time{})
@@ -442,9 +484,17 @@ func (b *pqNativeStreamBody) Read(p []byte) (int, error) {
 		var err error
 		b.pc.rbuf, err = readZapFrameInto(b.pc.br, b.pc.rbuf)
 		if err != nil {
+			ctxErr := b.ctx.Err()
+			ctxCause := context.Cause(b.ctx)
+			if ctxErr == nil {
+				if d, ok := b.ctx.Deadline(); ok && !time.Now().Before(d) {
+					ctxErr = context.DeadlineExceeded
+					ctxCause = context.DeadlineExceeded
+				}
+			}
 			b.abortLocked()
-			if b.ctx.Err() != nil {
-				return 0, context.Cause(b.ctx)
+			if ctxErr != nil {
+				return 0, ctxCause
 			}
 			return 0, err
 		}
@@ -482,7 +532,7 @@ func (b *pqNativeStreamBody) finishCleanLocked() {
 	b.eof = true
 	if b.pc != nil {
 		if b.stop != nil && !b.stop() {
-			b.t.closeConn(b.pc)
+			b.t.abortConn(b.pc)
 		} else {
 			_ = b.pc.c.SetDeadline(time.Time{})
 			b.t.releaseConn(b.pc)
@@ -498,7 +548,7 @@ func (b *pqNativeStreamBody) abortLocked() {
 		b.stop()
 	}
 	if b.pc != nil {
-		b.t.closeConn(b.pc)
+		b.t.abortConn(b.pc)
 		b.pc = nil
 	}
 }
@@ -551,7 +601,11 @@ func httpRequestToNativeOp(req *http.Request, maxBody int64, seq *atomic.Uint64)
 
 	opID := firstCanonicalHeader(req.Header, canonHeaderZAPOp)
 	if opID == "" && req.URL != nil {
-		opID = req.Method + " " + req.URL.RequestURI()
+		method := req.Method
+		if method == "" {
+			method = http.MethodGet
+		}
+		opID = method + " " + req.URL.RequestURI()
 	}
 
 	var edgeFlags uint32
@@ -571,7 +625,13 @@ func httpRequestToNativeOp(req *http.Request, maxBody int64, seq *atomic.Uint64)
 		perms, _ = strconv.ParseInt(ps, 10, 64)
 	}
 
-	pairs := make([]gwedge.HeaderPair, 0, len(req.Header))
+	pairs := make([]gwedge.HeaderPair, 0, len(req.Header)+1)
+	// Always preserve req.Host in binary Headers so virtual host routing
+	// (factory.hanzo.ai, api.hanzo.ai, s3.hanzo.ai, mpc.hanzo.ai, etc.) arrives
+	// intact over native binary ZAP (Go's net/http strips Host from req.Header).
+	if req.Host != "" {
+		pairs = append(pairs, gwedge.HeaderPair{Key: "Host", Value: req.Host})
+	}
 	for k, vals := range req.Header {
 		ck := textproto.CanonicalMIMEHeaderKey(k)
 		// Identity and edge-decision headers travel in typed ZAP slots, not duplicated as strings.
@@ -579,6 +639,10 @@ func httpRequestToNativeOp(req *http.Request, maxBody int64, seq *atomic.Uint64)
 		case canonHeaderOrg, canonHeaderUser, canonHeaderUserAdmin, canonHeaderUserPerms,
 			canonHeaderRLCharged, canonHeaderBillDecided, canonHeaderZAPOp:
 			continue
+		case "Host":
+			if req.Host != "" {
+				continue
+			}
 		}
 		for _, v := range vals {
 			pairs = append(pairs, gwedge.HeaderPair{Key: ck, Value: v})
