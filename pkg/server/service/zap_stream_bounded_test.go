@@ -33,10 +33,10 @@ func (b expireOnUpload) Close() error {
 }
 
 // TestZapFabricPostExpiry verifies that pqNativeZapTransport enforces a bounded
-// 10-second fabric connection reuse window (so rolling pods never pin stale
-// connections) while leaving direct non-fabric backends unbounded, and
-// refreshes an expired connection before dispatching any frame bytes when a
-// slow POST upload outlasts the reuse window.
+// 5-minute (defaultZapFabricReuseTTL) fabric connection reuse window (so
+// rolling pods never pin stale connections indefinitely) while leaving direct
+// non-fabric backends unbounded, and refreshes an expired connection before
+// dispatching any frame bytes when a slow POST upload outlasts the reuse window.
 func TestZapFabricPostExpiry(t *testing.T) {
 	if !zapReuseUntil("127.0.0.1:9653").IsZero() {
 		t.Fatal("direct backend given a fabric lifetime")
@@ -146,13 +146,64 @@ func TestZapFabricPostExpiry(t *testing.T) {
 		}
 		until = &tr.idle[0].reuseUntil
 		left := time.Until(*until)
-		if left <= 0 || left > 10*time.Second {
+		if left <= defaultZapFabricReuseTTL-30*time.Second || left > defaultZapFabricReuseTTL {
 			tr.mu.Unlock()
-			t.Fatalf("step %d: unexpected pooled lifetime %v", i, left)
+			t.Fatalf("step %d: unexpected pooled lifetime %v (want within (%v, %v])", i, left, defaultZapFabricReuseTTL-30*time.Second, defaultZapFabricReuseTTL)
 		}
 		if i == 1 || i == 2 {
 			*until = time.Now().Add(-time.Second)
 		}
 		tr.mu.Unlock()
+	}
+}
+
+func TestZapPoolAndTTLDefaults(t *testing.T) {
+	if defaultZapFabricReuseTTL != 5*time.Minute {
+		t.Fatalf("defaultZapFabricReuseTTL = %v, want 5m", defaultZapFabricReuseTTL)
+	}
+	if defaultZapMaxIdleConns != 128 {
+		t.Fatalf("defaultZapMaxIdleConns = %d, want 128", defaultZapMaxIdleConns)
+	}
+	if !zapReuseUntil("127.0.0.1:9653").IsZero() {
+		t.Fatal("direct backend must not receive a fabric reuse deadline")
+	}
+	until := zapReuseUntil("cloud.zt:9653")
+	if left := time.Until(until); left <= 4*time.Minute+30*time.Second || left > 5*time.Minute {
+		t.Fatalf("zapReuseUntil(cloud.zt:9653) remaining = %v, want within (4m30s, 5m]", left)
+	}
+
+	tr := newPQNativeZapTransport("cloud.zt:9653", &tls.Config{NextProtos: []string{"h2"}}, 0)
+	if tr.maxIdleConns != 128 {
+		t.Fatalf("maxIdleConns = %d, want 128", tr.maxIdleConns)
+	}
+	if cap(tr.dials) != 128 {
+		t.Fatalf("cap(dials) = %d, want 128", cap(tr.dials))
+	}
+	if tr.tlsConfig == nil {
+		t.Fatal("expected pre-baked tlsConfig on pqNativeZapTransport")
+	}
+	if tr.tlsConfig.NextProtos != nil {
+		t.Fatalf("pre-baked NextProtos = %v, want nil", tr.tlsConfig.NextProtos)
+	}
+	if tr.tlsConfig.ServerName != "cloud.zt" {
+		t.Fatalf("pre-baked ServerName = %q, want cloud.zt", tr.tlsConfig.ServerName)
+	}
+	if tr.tlsConfig.MinVersion != tls.VersionTLS13 || len(tr.tlsConfig.CurvePreferences) != 1 || tr.tlsConfig.CurvePreferences[0] != tls.MLKEM1024 {
+		t.Fatalf("pre-baked TLS policy mismatch: min=0x%x curves=%v", tr.tlsConfig.MinVersion, tr.tlsConfig.CurvePreferences)
+	}
+
+	trOverride := newPQNativeZapTransport("cloud.zt:9653", &tls.Config{ServerName: "override.internal"}, 0)
+	if trOverride.tlsConfig.ServerName != "override.internal" {
+		t.Fatalf("explicit ServerName overwritten: got %q, want override.internal", trOverride.tlsConfig.ServerName)
+	}
+
+	trInsecure := newPQNativeZapTransport("cloud.zt:9653", &tls.Config{InsecureSkipVerify: true}, 0)
+	if trInsecure.tlsConfig.ServerName != "" {
+		t.Fatalf("InsecureSkipVerify ServerName = %q, want empty", trInsecure.tlsConfig.ServerName)
+	}
+
+	trWrap := newWrapPQNativeZapTransport("cloud.zt:9653", nil, nil, 0)
+	if trWrap.maxIdleConns != 128 || cap(trWrap.dials) != 128 {
+		t.Fatalf("WrapPQ transport pool caps = (%d, %d), want (128, 128)", trWrap.maxIdleConns, cap(trWrap.dials))
 	}
 }

@@ -298,6 +298,10 @@ func customDialContext(dialFn func(context.Context, string, string) (net.Conn, e
 	}
 }
 
+// defaultMaxIdleConnsPerHost overrides Go's http.DefaultMaxIdleConnsPerHost (2)
+// when ServersTransport.MaxIdleConnsPerHost is left unset (0).
+const defaultMaxIdleConnsPerHost = 64
+
 // createRoundTripper creates an http.RoundTripper configured with the Transport configuration settings.
 // For the settings that can't be configured in Ingress it uses the default http.Transport settings.
 // An exception to this is the MaxIdleConns setting as we only provide the option MaxIdleConnsPerHost in Ingress at this point in time.
@@ -318,10 +322,15 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 
 	dialCtx := ingressfabric.HTTPDialer(dialer)
 
+	maxIdleConnsPerHost := cfg.MaxIdleConnsPerHost
+	if maxIdleConnsPerHost == 0 {
+		maxIdleConnsPerHost = defaultMaxIdleConnsPerHost
+	}
+
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           dialCtx,
-		MaxIdleConnsPerHost:   cfg.MaxIdleConnsPerHost,
+		MaxIdleConnsPerHost:   maxIdleConnsPerHost,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"strings"
+	"sync"
 	"time"
 
 	gwedge "github.com/hanzoai/gateway/v2/edge"
@@ -35,13 +36,43 @@ func isZapHealthScheme(scheme string) bool {
 // Binary PQ ZAP (gwedge.OpRequest 0x82 / gwedge.OpResponse 0x83) unconditionally
 // over Strict Pure-PQ mTLS 1.3 (FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA).
 func NewPurePQZAPRoundTripper(baseTLS *tls.Config) http.RoundTripper {
+	cfg := zaptransport.PurePQTLSConfig(baseTLS)
+	cfg.NextProtos = nil
 	return &purePQZAPHealthTransport{
-		tlsConfig: zaptransport.PurePQTLSConfig(baseTLS),
+		tlsConfig: cfg,
+		dialer:    &net.Dialer{Timeout: zapHealthDialTimeout},
 	}
 }
 
 type purePQZAPHealthTransport struct {
 	tlsConfig *tls.Config
+	tlsByAddr sync.Map // addr -> *tls.Config
+	dialer    *net.Dialer
+}
+
+func (t *purePQZAPHealthTransport) tlsConfigForAddr(addr string) *tls.Config {
+	if t.tlsConfig != nil && (t.tlsConfig.ServerName != "" || t.tlsConfig.InsecureSkipVerify) {
+		return t.tlsConfig
+	}
+	if v, ok := t.tlsByAddr.Load(addr); ok {
+		return v.(*tls.Config)
+	}
+	var cfg *tls.Config
+	if t.tlsConfig != nil {
+		cfg = t.tlsConfig.Clone()
+	} else {
+		cfg = zaptransport.PurePQTLSConfig(nil)
+	}
+	cfg.NextProtos = nil
+	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
+		if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
+			cfg.ServerName = host
+		} else if host := strings.TrimSpace(addr); host != "" {
+			cfg.ServerName = host
+		}
+	}
+	actual, _ := t.tlsByAddr.LoadOrStore(addr, cfg)
+	return actual.(*tls.Config)
 }
 
 func (t *purePQZAPHealthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -55,16 +86,12 @@ func (t *purePQZAPHealthTransport) RoundTrip(req *http.Request) (*http.Response,
 		addr = req.Host
 	}
 
-	cfg := zaptransport.PurePQTLSConfig(t.tlsConfig)
-	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
-		if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
-			cfg.ServerName = host
-		} else if host := strings.TrimSpace(addr); host != "" {
-			cfg.ServerName = host
-		}
-	}
+	cfg := t.tlsConfigForAddr(addr)
 
-	dialer := &net.Dialer{Timeout: zapHealthDialTimeout}
+	dialer := t.dialer
+	if dialer == nil {
+		dialer = &net.Dialer{Timeout: zapHealthDialTimeout}
+	}
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("zap health dial %s: %w", addr, err)

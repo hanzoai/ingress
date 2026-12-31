@@ -35,8 +35,14 @@ import (
 // lifetime fails even if the pool's internal representation changes.
 func TestZapCloudRollout(t *testing.T) {
 	if testing.Short() {
-		t.Skip("exercises the real 10s Cloud connection lifetime")
+		t.Skip("exercises the real fabric connection rollout lifetime")
 	}
+	if got := currentZapFabricReuseTTL(); got != 5*time.Minute {
+		t.Fatalf("default fabric reuse TTL = %v, want 5m", got)
+	}
+	const rolloutTTL = 2 * time.Second
+	zapFabricReuseTTL.Store(int64(rolloutTTL))
+	t.Cleanup(func() { zapFabricReuseTTL.Store(0) })
 	ca, cert, key, roots, pair := genZapMLDSA65PKI(t, t.TempDir())
 	t.Setenv(zapTLSCAEnv, ca)
 	t.Setenv(zapTLSCertEnv, cert)
@@ -102,10 +108,11 @@ func TestZapCloudRollout(t *testing.T) {
 		}
 	}
 	request(r.old, "GET", "/readyz", 200, "ready")
-	// Endpoint withdrawal can take up to 5s of Cloud's 15s preStop budget.
-	time.Sleep(5 * time.Second)
+	// Halfway through the reuse window, the pooled connection must still be
+	// reused without sliding its admission deadline.
+	time.Sleep(rolloutTTL / 2)
 	request(r.next, "GET", "/v1/health", 200, "ready")
-	time.Sleep(5 * time.Second)
+	time.Sleep(rolloutTTL/2 + 100*time.Millisecond)
 	draining.Store(true)
 	request(r.next, "GET", "/readyz", 200, "ready")
 	request(r.next, "POST", "/v1/submit", 200, "ready")

@@ -407,3 +407,146 @@ type sentinelRT struct{}
 func (*sentinelRT) RoundTrip(*http.Request) (*http.Response, error) {
 	panic("sentinelRT.RoundTrip must never be called (disabled path)")
 }
+
+// TestZapForwardBackendEvictionStopsNode verifies that when a Forward RoundTrip
+// fails (e.g. gateway-relay restart), forwardBackendRoundTripper stops the
+// evicted zaplib.Node so listeners and goroutines never leak, evicts the cache
+// entry so the next matched request re-dials cleanly, and ignores stale
+// concurrent evictions for an already-replaced peer.
+func TestZapForwardBackendEvictionStopsNode(t *testing.T) {
+	_, cliCertFile, cliKeyFile, caPool, srvPair := genZapMLDSA65PKI(t, t.TempDir())
+	cliPair, err := tls.LoadX509KeyPair(cliCertFile, cliKeyFile)
+	if err != nil {
+		t.Fatalf("load client keypair: %v", err)
+	}
+	srvTLS := zaptransport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{srvPair},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	cliTLS := zaptransport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{cliPair},
+		RootCAs:      caPool,
+		ServerName:   "127.0.0.1",
+	})
+
+	bePort := pickFreePort(t)
+	startRelay := func(nodeID string) *zaplib.Node {
+		t.Helper()
+		node := zaplib.NewNode(zaplib.NodeConfig{
+			NodeID:      nodeID,
+			Port:        bePort,
+			NoDiscovery: true,
+			TLS:         srvTLS.Clone(),
+		})
+		if err := node.Start(); err != nil {
+			t.Fatalf("%s.Start: %v", nodeID, err)
+		}
+		forward.Serve(node, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Relay", nodeID)
+			w.WriteHeader(http.StatusOK)
+		}))
+		return node
+	}
+
+	relay1 := startRelay("gateway-relay-1")
+
+	rt := &forwardBackendRoundTripper{
+		next:      &sentinelRT{},
+		gwAddr:    "127.0.0.1:" + strconv.Itoa(bePort),
+		prefixes:  []string{"/v1/chat"},
+		tlsConfig: cliTLS,
+	}
+	t.Cleanup(func() {
+		if v, ok := rt.nodes.Load(rt.gwAddr); ok {
+			if p, ok := v.(*forwardPeer); ok && p != nil && p.node != nil {
+				p.node.Stop()
+			}
+		}
+	})
+
+	send := func(timeout time.Duration) (*http.Response, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost,
+			"http://edge/v1/chat/completions", bytes.NewReader([]byte(`{}`)))
+		return rt.RoundTrip(req)
+	}
+
+	// 1. Initial request dials relay1 and caches firstPeer.
+	resp1, err := send(5 * time.Second)
+	if err != nil {
+		relay1.Stop()
+		t.Fatalf("initial RoundTrip: %v", err)
+	}
+	_ = resp1.Body.Close()
+	if got := resp1.Header.Get("X-Relay"); got != "gateway-relay-1" {
+		relay1.Stop()
+		t.Fatalf("X-Relay = %q, want gateway-relay-1", got)
+	}
+	v1, ok := rt.nodes.Load(rt.gwAddr)
+	if !ok {
+		relay1.Stop()
+		t.Fatal("expected cached forwardPeer after successful RoundTrip")
+	}
+	firstPeer := v1.(*forwardPeer)
+	if firstPeer.node == nil {
+		relay1.Stop()
+		t.Fatal("expected started zaplib.Node on cached forwardPeer")
+	}
+	if peers := firstPeer.node.Peers(); len(peers) == 0 {
+		relay1.Stop()
+		t.Fatalf("expected connected peer on cached zaplib.Node, got %v", peers)
+	}
+
+	// 2. Kill relay1; the next request must fail closed, stop firstPeer.node,
+	// and evict gwAddr from rt.nodes.
+	relay1.Stop()
+	if respFail, err := send(3 * time.Second); err == nil {
+		_ = respFail.Body.Close()
+		t.Fatal("expected RoundTrip error after relay1 stopped")
+	}
+	if _, ok := rt.nodes.Load(rt.gwAddr); ok {
+		t.Fatal("failed RoundTrip must evict cached forwardPeer")
+	}
+	if peers := firstPeer.node.Peers(); len(peers) != 0 {
+		t.Fatalf("evicted zaplib.Node still has active peers %v; Stop() was not called", peers)
+	}
+
+	// 3. Restart relay2 on the same address; the next request re-dials a fresh
+	// node cleanly.
+	relay2 := startRelay("gateway-relay-2")
+	t.Cleanup(relay2.Stop)
+
+	resp2, err := send(5 * time.Second)
+	if err != nil {
+		t.Fatalf("recovery RoundTrip after relay restart: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if got := resp2.Header.Get("X-Relay"); got != "gateway-relay-2" {
+		t.Fatalf("recovery X-Relay = %q, want gateway-relay-2", got)
+	}
+	v2, ok := rt.nodes.Load(rt.gwAddr)
+	if !ok {
+		t.Fatal("expected new cached forwardPeer after recovery")
+	}
+	secondPeer := v2.(*forwardPeer)
+	if secondPeer == firstPeer || secondPeer.node == firstPeer.node {
+		t.Fatal("expected recovery RoundTrip to dial a distinct zaplib.Node")
+	}
+
+	// 4. Stale eviction for firstPeer must not evict or stop secondPeer.
+	rt.evictPeer(firstPeer)
+	v3, ok := rt.nodes.Load(rt.gwAddr)
+	if !ok || v3.(*forwardPeer) != secondPeer {
+		t.Fatal("stale evictPeer(firstPeer) evicted replacement secondPeer")
+	}
+	resp3, err := send(5 * time.Second)
+	if err != nil {
+		t.Fatalf("RoundTrip after stale evictPeer: %v", err)
+	}
+	_ = resp3.Body.Close()
+	if got := resp3.Header.Get("X-Relay"); got != "gateway-relay-2" {
+		t.Fatalf("post-stale-evict X-Relay = %q, want gateway-relay-2", got)
+	}
+}
