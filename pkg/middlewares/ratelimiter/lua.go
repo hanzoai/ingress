@@ -7,6 +7,7 @@ import (
 )
 
 type KVClient interface {
+	Do(ctx context.Context, args ...any) *kv.Cmd
 	Eval(ctx context.Context, script string, keys []string, args ...any) *kv.Cmd
 	EvalSha(ctx context.Context, sha1 string, keys []string, args ...any) *kv.Cmd
 	ScriptExists(ctx context.Context, hashes ...string) *kv.BoolSliceCmd
