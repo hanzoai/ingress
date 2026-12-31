@@ -119,15 +119,24 @@ func validatePurePQCA(ca string) error {
 	return nil
 }
 
+func firstNonEmptyEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func loadZAPPurePQTLSConfig() (*tls.Config, error) {
-	ca := strings.TrimSpace(os.Getenv(envZAPTLSCA))
-	cert := strings.TrimSpace(os.Getenv(envZAPTLSCert))
-	key := strings.TrimSpace(os.Getenv(envZAPTLSKey))
-	serverName := strings.TrimSpace(os.Getenv(envZAPTLSServerName))
-	insecure := parseEnvBool(os.Getenv(envZAPTLSInsecure))
+	ca := firstNonEmptyEnv(envZAPTLSCA, "INGRESS_ZAP_TLS_CA", "HANZO_ZAP_TLS_CA")
+	cert := firstNonEmptyEnv(envZAPTLSCert, "INGRESS_ZAP_TLS_CERT", "HANZO_ZAP_TLS_CERT")
+	key := firstNonEmptyEnv(envZAPTLSKey, "INGRESS_ZAP_TLS_KEY", "HANZO_ZAP_TLS_KEY")
+	serverName := firstNonEmptyEnv(envZAPTLSServerName, "INGRESS_ZAP_TLS_SERVER_NAME", "HANZO_ZAP_TLS_SERVER_NAME")
+	insecure := parseEnvBool(firstNonEmptyEnv(envZAPTLSInsecure, "INGRESS_ZAP_TLS_INSECURE_SKIP_VERIFY"))
 
 	if ca == "" && cert == "" && key == "" {
-		if dir := strings.TrimSpace(os.Getenv(envZAPTLSDir)); dir != "" {
+		if dir := firstNonEmptyEnv(envZAPTLSDir, "INGRESS_ZAP_TLS_DIR", "HANZO_PQ_TLS_DIR"); dir != "" {
 			ca = filepath.Join(dir, "ca.crt")
 			cert = filepath.Join(dir, "tls.crt")
 			key = filepath.Join(dir, "tls.key")

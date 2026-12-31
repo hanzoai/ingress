@@ -49,21 +49,42 @@ import (
 
 // zapBackendEnv is the env var that lists ZAP backend host:port (or
 // zap://host:port) targets, comma-separated.
-const zapBackendEnv = "ZAP_BACKENDS"
+const (
+	zapBackendEnv        = "ZAP_BACKENDS"
+	ingressZapBackendEnv = "INGRESS_ZAP_BACKENDS"
+)
 
 // zapMaxBodyEnv overrides the per-request body cap (bytes) buffered for a
 // native binary ZAP frame. Defaults to defaultMaxZapBodyBytes.
-const zapMaxBodyEnv = "ZAP_MAX_BODY_BYTES"
+const (
+	zapMaxBodyEnv        = "ZAP_MAX_BODY_BYTES"
+	ingressZapMaxBodyEnv = "INGRESS_ZAP_MAX_BODY_BYTES"
+)
 
 const (
-	zapProtocolEnv      = "ZAP_PROTOCOL"
+	zapProtocolEnv        = "ZAP_PROTOCOL"
+	ingressZapProtocolEnv = "INGRESS_ZAP_PROTOCOL"
+
 	zapTLSCAEnv         = "ZAP_TLS_CA"
 	zapTLSCertEnv       = "ZAP_TLS_CERT"
 	zapTLSKeyEnv        = "ZAP_TLS_KEY"
 	zapTLSServerNameEnv = "ZAP_TLS_SERVER_NAME"
 	zapTLSDirEnv        = "ZAP_TLS_DIR"
 	zapTLSInsecureEnv   = "ZAP_TLS_INSECURE_SKIP_VERIFY"
-	defaultPQTLSDIR     = "/etc/hanzo/pq-tls"
+
+	ingressZAPTLSCAEnv         = "INGRESS_ZAP_TLS_CA"
+	ingressZAPTLSCertEnv       = "INGRESS_ZAP_TLS_CERT"
+	ingressZAPTLSKeyEnv        = "INGRESS_ZAP_TLS_KEY"
+	ingressZAPTLSServerNameEnv = "INGRESS_ZAP_TLS_SERVER_NAME"
+	ingressZAPTLSDirEnv        = "INGRESS_ZAP_TLS_DIR"
+	ingressZAPTLSInsecureEnv   = "INGRESS_ZAP_TLS_INSECURE_SKIP_VERIFY"
+
+	hanzoZAPTLSCAEnv         = "HANZO_ZAP_TLS_CA"
+	hanzoZAPTLSCertEnv       = "HANZO_ZAP_TLS_CERT"
+	hanzoZAPTLSKeyEnv        = "HANZO_ZAP_TLS_KEY"
+	hanzoZAPTLSServerNameEnv = "HANZO_ZAP_TLS_SERVER_NAME"
+	hanzoPQTLSDIR            = "HANZO_PQ_TLS_DIR"
+	defaultPQTLSDIR          = "/etc/hanzo/pq-tls"
 
 	ingressRequirePQEnv          = "INGRESS_REQUIRE_PQ"
 	hanzoZapRequirePQEnv         = "HANZO_ZAP_REQUIRE_PQ"
@@ -184,12 +205,12 @@ type zapBackendOptions struct {
 // Non-ZAP requests pass through for PQ HTTP (https:// / wss://) and loopback
 // HTTP, while non-loopback plaintext HTTP is rejected fail-closed by default.
 func newZapBackendRoundTripper(next http.RoundTripper, options ...zapBackendOptions) http.RoundTripper {
-	entries := parseZapBackendList(os.Getenv(zapBackendEnv))
+	entries := parseZapBackendList(firstNonEmptyEnv(zapBackendEnv, ingressZapBackendEnv))
 	var allow map[string]struct{}
 	var allowPorts map[string]struct{}
 	var initErr error
 
-	if proto := strings.ToLower(strings.TrimSpace(os.Getenv(zapProtocolEnv))); proto != "" && proto != "native" {
+	if proto := strings.ToLower(firstNonEmptyEnv(zapProtocolEnv, ingressZapProtocolEnv)); proto != "" && proto != "native" {
 		initErr = fmt.Errorf("%w: %s=%q", ErrZapHTTPForbidden, zapProtocolEnv, proto)
 	}
 
@@ -243,7 +264,7 @@ func newZapBackendRoundTripper(next http.RoundTripper, options ...zapBackendOpti
 		cryptoPolicy:     cryptoPolicy,
 		tlsConfig:        tlsCfg,
 		initErr:          initErr,
-		maxBody:          parseMaxBody(os.Getenv(zapMaxBodyEnv)),
+		maxBody:          parseMaxBody(firstNonEmptyEnv(zapMaxBodyEnv, ingressZapMaxBodyEnv)),
 		dialTimeout:      opts.dialTimeout,
 	}
 	rt.portsOnce.Do(rt.initPortSets)
@@ -739,19 +760,28 @@ func validateZapCAForPolicy(ca string, pol zapCryptoPolicy) error {
 	return nil
 }
 
+func firstNonEmptyEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func loadZapPurePQTLSConfig(fallback *tls.Config) (*tls.Config, error) {
 	return loadZapTLSConfigForPolicy(fallback, zapCryptoPolicy{})
 }
 
 func loadZapTLSConfigForPolicy(fallback *tls.Config, pol zapCryptoPolicy) (*tls.Config, error) {
-	ca := strings.TrimSpace(os.Getenv(zapTLSCAEnv))
-	cert := strings.TrimSpace(os.Getenv(zapTLSCertEnv))
-	key := strings.TrimSpace(os.Getenv(zapTLSKeyEnv))
-	serverName := strings.TrimSpace(os.Getenv(zapTLSServerNameEnv))
-	insecure := parseEnvBool(os.Getenv(zapTLSInsecureEnv))
+	ca := firstNonEmptyEnv(zapTLSCAEnv, ingressZAPTLSCAEnv, hanzoZAPTLSCAEnv)
+	cert := firstNonEmptyEnv(zapTLSCertEnv, ingressZAPTLSCertEnv, hanzoZAPTLSCertEnv)
+	key := firstNonEmptyEnv(zapTLSKeyEnv, ingressZAPTLSKeyEnv, hanzoZAPTLSKeyEnv)
+	serverName := firstNonEmptyEnv(zapTLSServerNameEnv, ingressZAPTLSServerNameEnv, hanzoZAPTLSServerNameEnv)
+	insecure := parseEnvBool(firstNonEmptyEnv(zapTLSInsecureEnv, ingressZAPTLSInsecureEnv))
 
 	if ca == "" && cert == "" && key == "" {
-		if dir := strings.TrimSpace(os.Getenv(zapTLSDirEnv)); dir != "" {
+		if dir := firstNonEmptyEnv(zapTLSDirEnv, ingressZAPTLSDirEnv, hanzoPQTLSDIR); dir != "" {
 			ca = filepath.Join(dir, "ca.crt")
 			cert = filepath.Join(dir, "tls.crt")
 			key = filepath.Join(dir, "tls.key")
