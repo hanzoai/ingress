@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -14,8 +15,6 @@ import (
 	"testing"
 	"time"
 
-	s3 "github.com/hanzos3/go"
-	"github.com/hanzos3/go/pkg/credentials"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 )
 
@@ -392,16 +391,23 @@ func TestNewObjectFSFailsClosed(t *testing.T) {
 	}
 
 	// Missing credentials.
-	t.Setenv("S3_ENDPOINT", "s3.local:9000")
+	t.Setenv("S3_ENDPOINT", "zap+pq://s3.local:18901")
 	t.Setenv("AWS_ACCESS_KEY_ID", "")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "")
 	if _, err := newObjectFS("s3://cdn/cd"); err == nil {
 		t.Fatal("expected error with no credentials")
 	}
 
-	// Endpoint + credentials + non-empty prefix -> builds.
+	// Plaintext HTTP endpoint refused fail-closed.
+	t.Setenv("S3_ENDPOINT", "http://s3-ha:9005")
 	t.Setenv("AWS_ACCESS_KEY_ID", "ak")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "sk")
+	if _, err := newObjectFS("s3://cdn/cd"); err == nil {
+		t.Fatal("expected error for http:// endpoint")
+	}
+
+	// Endpoint + credentials + non-empty prefix -> builds.
+	t.Setenv("S3_ENDPOINT", "zap+pq://s3.local:18901")
 	if _, err := newObjectFS("s3://cdn/cd"); err != nil {
 		t.Fatalf("expected success, got %v", err)
 	}
@@ -646,41 +652,113 @@ func TestS3ObjectCacheControlMetadata(t *testing.T) {
 	}
 }
 
-// TestMinioStoreStatPreservesCacheControl proves the real hanzos3/go HEAD path
-// extracts the S3 Cache-Control response header into objectInfo.cacheControl.
-func TestMinioStoreStatPreservesCacheControl(t *testing.T) {
+// TestZAPS3StoreOverPurePQ proves the real Pure-PQ mTLS 1.3 HanzoS3Object ZAP
+// (:18901) client preserves Cache-Control/ETag/ModTime on Stat, streams small,
+// empty, and multi-chunk (>4 MiB) objects with Seek/IfMatch, lists prefixes,
+// and maps NoSuchKey/AccessDenied cleanly.
+func TestZAPS3StoreOverPurePQ(t *testing.T) {
 	const wantCC = "no-store, no-transform"
-	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodHead {
-			http.Error(w, "method", http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Length", "7")
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("ETag", `"deadbeef"`)
-		w.Header().Set("Last-Modified", "Wed, 30 Dec 2026 12:00:00 GMT")
-		w.Header().Set("Cache-Control", "  "+wantCC+"  ")
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer s3Srv.Close()
+	bigPayload := bytes.Repeat([]byte("0123456789abcdef"), (zapReadChunkSize+4096)/16)
+	mod := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 
-	endpoint := strings.TrimPrefix(s3Srv.URL, "http://")
-	client, err := s3.New(endpoint, &s3.Options{
-		Creds:        credentials.NewStaticV4("ak", "sk", ""),
-		Secure:       false,
-		Region:       "us-east-1",
-		BucketLookup: s3.BucketLookupPath,
-	})
+	srv := startFakePurePQZAPS3Server(t, map[string]fakeZAPObject{
+		"hanzo-sites/hanzoai/sh/releases/hanzoai/cli/latest.txt": {
+			data:         []byte("v1.2.3\n"),
+			etag:         "deadbeef",
+			cacheControl: "  " + wantCC + "  ",
+			modTime:      mod,
+		},
+		"hanzo-sites/hanzoai/sh/empty.txt": {
+			data:    nil,
+			etag:    "e3b0c442",
+			modTime: mod,
+		},
+		"hanzo-sites/hanzoai/sh/big.bin": {
+			data:    bigPayload,
+			etag:    "bigetag1",
+			modTime: mod,
+		},
+	}, "ak", "sk")
+
+	t.Setenv("S3_ZAP_TLS_CA", srv.caFile)
+	t.Setenv("S3_ZAP_TLS_CERT", srv.cliCert)
+	t.Setenv("S3_ZAP_TLS_KEY", srv.cliKey)
+	t.Setenv("S3_ZAP_TLS_SERVER_NAME", "hanzo-pq-zap.internal")
+
+	target, err := parseS3ZAPEndpoint("zap+pq://" + srv.addr)
 	if err != nil {
-		t.Fatalf("s3.New: %v", err)
+		t.Fatalf("parseS3ZAPEndpoint: %v", err)
 	}
+	cli, err := zapS3ClientFor(target, "ak", "sk")
+	if err != nil {
+		t.Fatalf("zapS3ClientFor: %v", err)
+	}
+	zs := &zapS3Store{client: cli, bucket: "hanzo-sites"}
 
-	ms := &minioStore{client: client, bucket: "hanzo-sites"}
-	info, err := ms.stat(t.Context(), "hanzoai/sh/releases/hanzoai/cli/latest.txt")
+	// Stat preserves Cache-Control, ETag, Size, ModTime.
+	info, err := zs.stat(t.Context(), "hanzoai/sh/releases/hanzoai/cli/latest.txt")
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
-	if info.CacheControl() != wantCC {
-		t.Fatalf("info.CacheControl() = %q, want %q", info.CacheControl(), wantCC)
+	if info.CacheControl() != wantCC || info.ETag() != "deadbeef" || info.Size() != 7 || !info.ModTime().Equal(mod) {
+		t.Fatalf("stat info = %+v, want cc=%q etag=deadbeef size=7 mod=%v", info, wantCC, mod)
+	}
+
+	// Missing key -> fs.ErrNotExist.
+	if _, err := zs.stat(t.Context(), "hanzoai/sh/missing.txt"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing stat err = %v, want fs.ErrNotExist", err)
+	}
+
+	// Empty (0-byte) object reads cleanly without InvalidRange.
+	erc, err := zs.open(t.Context(), "hanzoai/sh/empty.txt", "e3b0c442")
+	if err != nil {
+		t.Fatalf("open empty: %v", err)
+	}
+	ebody, err := io.ReadAll(erc)
+	_ = erc.Close()
+	if err != nil || len(ebody) != 0 {
+		t.Fatalf("empty read = (%d bytes, %v), want (0, nil)", len(ebody), err)
+	}
+
+	// Multi-chunk (>4 MiB) object streams across multiple ranged GetObject RPCs and supports Seek.
+	brc, err := zs.open(t.Context(), "hanzoai/sh/big.bin", "bigetag1")
+	if err != nil {
+		t.Fatalf("open big: %v", err)
+	}
+	gotBig, err := io.ReadAll(brc)
+	if err != nil {
+		t.Fatalf("read big: %v", err)
+	}
+	if !bytes.Equal(gotBig, bigPayload) {
+		t.Fatalf("big body mismatch: got %d bytes want %d", len(gotBig), len(bigPayload))
+	}
+	pos, err := brc.Seek(-32, io.SeekEnd)
+	if err != nil || pos != int64(len(bigPayload)-32) {
+		t.Fatalf("SeekEnd(-32) = (%d, %v)", pos, err)
+	}
+	tail, err := io.ReadAll(brc)
+	_ = brc.Close()
+	if err != nil || !bytes.Equal(tail, bigPayload[len(bigPayload)-32:]) {
+		t.Fatalf("tail read mismatch: err=%v len=%d", err, len(tail))
+	}
+
+	// Prefix check & directory listing.
+	found, err := zs.hasPrefix(t.Context(), "hanzoai/sh/")
+	if err != nil || !found {
+		t.Fatalf("hasPrefix(hanzoai/sh/) = (%v, %v), want (true, nil)", found, err)
+	}
+	items, err := zs.list(t.Context(), "hanzoai/sh/")
+	if err != nil || len(items) < 3 {
+		t.Fatalf("list(hanzoai/sh/) = (%d items, %v), want >=3", len(items), err)
+	}
+
+	// Wrong credentials -> fs.ErrPermission.
+	badCli, err := zapS3ClientFor(target, "wrong", "creds")
+	if err != nil {
+		t.Fatalf("zapS3ClientFor(bad): %v", err)
+	}
+	badStore := &zapS3Store{client: badCli, bucket: "hanzo-sites"}
+	if _, err := badStore.stat(t.Context(), "hanzoai/sh/empty.txt"); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("bad creds err = %v, want fs.ErrPermission", err)
 	}
 }

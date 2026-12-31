@@ -6,8 +6,6 @@ import (
 	"io"
 	"sync"
 	"time"
-
-	s3 "github.com/hanzos3/go"
 )
 
 // downFor is how long a member that failed with an availability error is passed
@@ -106,7 +104,7 @@ func (f *failoverStore) hasPrefix(ctx context.Context, prefix string) (found boo
 }
 
 // versioned is a stream that can report the version of the object it reads.
-type versioned interface{ Stat() (s3.ObjectInfo, error) }
+type versioned interface{ ETag() string }
 
 func (f *failoverStore) open(ctx context.Context, key, etag string) (readSeekCloser, error) {
 	fs := &failoverStream{store: f, ctx: ctx, key: key, etag: etag}
@@ -141,18 +139,15 @@ func (s *failoverStream) reopen(off int64) error {
 		}
 		if s.etag == "" {
 			if v, ok := rc.(versioned); ok {
-				oi, err := v.Stat()
-				if err != nil {
-					rc.Close()
-					return classifyStoreErr(err)
+				if tag := v.ETag(); tag != "" {
+					s.etag = tag
 				}
-				s.etag = oi.ETag
 			}
 		}
 		if off > 0 {
 			if _, err := rc.Seek(off, io.SeekStart); err != nil {
 				rc.Close()
-				return classifyStoreErr(err)
+				return err
 			}
 		}
 		s.cur = rc
