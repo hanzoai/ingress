@@ -10,14 +10,8 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
-
-	s3 "github.com/hanzos3/go"
-	"github.com/hanzos3/go/pkg/credentials"
-	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 )
 
 const (
@@ -304,94 +298,10 @@ func (d *s3Dir) Readdir(int) ([]fs.FileInfo, error) {
 	return out, nil
 }
 
-// minioStore is the production object store over hanzos3/go-sdk. It is the one
-// object-store implementation shared with the standalone static server.
-type minioStore struct {
-	client *s3.Client
-	bucket string
-}
-
-func (m *minioStore) stat(ctx context.Context, key string) (objectInfo, error) {
-	oi, err := m.client.StatObject(ctx, m.bucket, key, s3.StatObjectOptions{})
-	if err != nil {
-		return objectInfo{}, classifyStoreErr(err)
-	}
-	return objectInfo{
-		key:          key,
-		size:         oi.Size,
-		modTime:      oi.LastModified,
-		etag:         oi.ETag,
-		cacheControl: strings.TrimSpace(oi.Metadata.Get("Cache-Control")),
-	}, nil
-}
-
-func (m *minioStore) open(ctx context.Context, key, etag string) (readSeekCloser, error) {
-	var opts s3.GetObjectOptions
-	if etag != "" {
-		if err := opts.SetMatchETag(etag); err != nil {
-			return nil, err
-		}
-	}
-	obj, err := m.client.GetObject(ctx, m.bucket, key, opts)
-	if err != nil {
-		return nil, classifyStoreErr(err)
-	}
-	return obj, nil
-}
-
 // prefixChecker is optionally implemented by objectStores that can check
 // whether any object exists under a prefix in a single 1-key list call.
 type prefixChecker interface {
 	hasPrefix(ctx context.Context, prefix string) (bool, error)
-}
-
-func (m *minioStore) hasPrefix(ctx context.Context, prefix string) (bool, error) {
-	lctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	found := false
-	var firstErr error
-	for oi := range m.client.ListObjects(lctx, m.bucket, s3.ListObjectsOptions{
-		Prefix:  prefix,
-		MaxKeys: 1,
-	}) {
-		if oi.Err != nil {
-			if !found {
-				firstErr = classifyStoreErr(oi.Err)
-			}
-			continue
-		}
-		if !found {
-			found = true
-			cancel()
-		}
-	}
-	if found {
-		return true, nil
-	}
-	if firstErr != nil {
-		if errors.Is(firstErr, fs.ErrNotExist) {
-			return false, nil
-		}
-		return false, firstErr
-	}
-	return false, nil
-}
-
-func (m *minioStore) list(ctx context.Context, prefix string) ([]objectInfo, error) {
-	self := strings.TrimSuffix(prefix, "/")
-	var out []objectInfo
-	for oi := range m.client.ListObjects(ctx, m.bucket, s3.ListObjectsOptions{Prefix: prefix}) {
-		if oi.Err != nil {
-			return nil, oi.Err
-		}
-		isDir := strings.HasSuffix(oi.Key, "/")
-		key := strings.TrimSuffix(oi.Key, "/")
-		if key == self {
-			continue
-		}
-		out = append(out, objectInfo{key: key, size: oi.Size, modTime: oi.LastModified, etag: oi.ETag, isDir: isDir})
-	}
-	return out, nil
 }
 
 // errObjectStoreUnavailable marks an object-store transport/availability
@@ -399,23 +309,8 @@ func (m *minioStore) list(ctx context.Context, prefix string) ([]objectInfo, err
 // mislabeling an outage as an authorization failure.
 var errObjectStoreUnavailable = errors.New("object store unavailable")
 
-// classifyStoreErr maps an object-store error to the handler's response policy:
-// missing -> fs.ErrNotExist (404 / SPA fallback); access denied ->
-// fs.ErrPermission (403); anything else -> errObjectStoreUnavailable (502).
-func classifyStoreErr(err error) error {
-	resp := s3.ToErrorResponse(err)
-	switch {
-	case resp.StatusCode == http.StatusNotFound || resp.Code == "NoSuchKey" || resp.Code == "NoSuchBucket":
-		return fs.ErrNotExist
-	case resp.StatusCode == http.StatusForbidden || resp.Code == "AccessDenied":
-		return fs.ErrPermission
-	default:
-		return fmt.Errorf("%w: %w", errObjectStoreUnavailable, err)
-	}
-}
-
 // newObjectFS builds an object-store file system for an "s3://bucket/prefix"
-// root. The object store (endpoint, region, credentials) is defined ONLY by the
+// root. The object store (endpoint, credentials) is defined ONLY by the
 // ingress environment — one shared store for the whole fleet — so a Middleware
 // CR can neither point the ingress credential at another host nor leak a secret
 // into the dynamic configuration plane. It fails closed: an empty prefix (which
@@ -439,18 +334,13 @@ func newObjectFS(root string) (*s3FS, error) {
 }
 
 // newRawBucketStore builds the failover-backed objectStore for bucket from the
-// ingress environment (S3_ENDPOINT, S3_REGION, AWS_ACCESS_KEY_ID,
-// AWS_SECRET_ACCESS_KEY, S3_USE_SSL), reusing the shared process-wide client
-// pool.
+// ingress environment (S3_ZAP_ENDPOINT / S3_ZAP_ADDR / S3_ENDPOINT,
+// AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY), dialing Pure-PQ mTLS 1.3 ZAP
+// (:18901) exclusively with zero HTTP fallback.
 func newRawBucketStore(bucket, root string) (objectStore, error) {
-	endpoint := os.Getenv("S3_ENDPOINT")
+	endpoint := firstNonEmptyEnv("S3_ZAP_ENDPOINT", "S3_ZAP_ADDR", "S3_ENDPOINT")
 	if endpoint == "" {
-		return nil, fmt.Errorf("s3 root %q needs S3_ENDPOINT in the ingress environment", root)
-	}
-
-	region := os.Getenv("S3_REGION")
-	if region == "" {
-		region = "us-east-1"
+		return nil, fmt.Errorf("s3 root %q needs S3_ENDPOINT (or S3_ZAP_ENDPOINT) in the ingress environment", root)
 	}
 
 	accessKey := os.Getenv("AWS_ACCESS_KEY_ID")
@@ -460,24 +350,22 @@ func newRawBucketStore(bucket, root string) (objectStore, error) {
 	}
 
 	// S3_ENDPOINT is one endpoint or a comma-separated list of equivalent
-	// ones; reads fail over across the list.
-	useSSLEnv := os.Getenv("S3_USE_SSL")
+	// ones; reads fail over across the list over Pure-PQ ZAP (:18901).
 	var members []objectStore
 	for _, raw := range strings.Split(endpoint, ",") {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			continue
 		}
-		secure := s3EndpointSecure(raw, useSSLEnv)
-		ep := ingressfabric.NormalizeS3Endpoint(raw)
-		if ep == "" {
-			continue
-		}
-		client, err := clientFor(ep, region, accessKey, secretKey, secure)
+		target, err := parseS3ZAPEndpoint(raw)
 		if err != nil {
-			return nil, fmt.Errorf("s3 client: %w", err)
+			return nil, fmt.Errorf("s3 root %q: %w", root, err)
 		}
-		members = append(members, &minioStore{client: client, bucket: bucket})
+		client, err := zapS3ClientFor(target, accessKey, secretKey)
+		if err != nil {
+			return nil, fmt.Errorf("s3 zap client: %w", err)
+		}
+		members = append(members, &zapS3Store{client: client, bucket: bucket})
 	}
 	if len(members) == 0 {
 		return nil, fmt.Errorf("s3 root %q: S3_ENDPOINT lists no endpoint", root)
@@ -485,65 +373,5 @@ func newRawBucketStore(bucket, root string) (objectStore, error) {
 	return newFailoverStore(members), nil
 }
 
-// s3EndpointSecure decides whether an S3_ENDPOINT entry dials TLS.
-// Explicit URL schemes take precedence; otherwise S3_USE_SSL is honored when
-// set. Unset S3_USE_SSL on *.zt / zt:// fabric endpoints defaults to TLS
-// rather than silently downgrading to plaintext HTTP.
-func s3EndpointSecure(raw, useSSLEnv string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	switch {
-	case strings.HasPrefix(lower, "https://"),
-		strings.HasPrefix(lower, "zt+https://"),
-		strings.HasPrefix(lower, "https+zt://"):
-		return true
-	case strings.HasPrefix(lower, "http://"),
-		strings.HasPrefix(lower, "zt+http://"),
-		strings.HasPrefix(lower, "http+zt://"):
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(useSSLEnv)) {
-	case "true", "1", "yes":
-		return true
-	case "false", "0", "no":
-		return false
-	}
-	return ingressfabric.IsTarget(raw)
-}
-
-// storeConns is the store client's pool of kept-alive connections, and so also
-// how many reads into the object cache run at once.
+// storeConns bounds how many concurrent cache fills run at once against S3.
 const storeConns = 64
-
-// clients holds one client per store configuration, so every site rides one
-// pool of kept-alive connections instead of each middleware dialing its own.
-var (
-	clientsMu sync.Mutex
-	clients   = map[string]*s3.Client{}
-)
-
-func clientFor(endpoint, region, accessKey, secretKey string, secure bool) (*s3.Client, error) {
-	id := strings.Join([]string{endpoint, region, accessKey, secretKey, strconv.FormatBool(secure)}, "\x00")
-	clientsMu.Lock()
-	defer clientsMu.Unlock()
-	if c, ok := clients[id]; ok {
-		return c, nil
-	}
-	tr, err := s3.DefaultTransport(secure)
-	if err != nil {
-		return nil, err
-	}
-	tr.MaxIdleConnsPerHost = storeConns
-	tr.DialContext = ingressfabric.WrapDialContext(tr.DialContext)
-	c, err := s3.New(endpoint, &s3.Options{
-		Creds:        credentials.NewStaticV4(accessKey, secretKey, ""),
-		Secure:       secure,
-		Region:       region,
-		BucketLookup: s3.BucketLookupPath,
-		Transport:    tr,
-	})
-	if err != nil {
-		return nil, err
-	}
-	clients[id] = c
-	return c, nil
-}

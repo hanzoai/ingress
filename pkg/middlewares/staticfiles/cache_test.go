@@ -515,9 +515,9 @@ func TestNextStaticIsImmutable(t *testing.T) {
 }
 
 // TestObjectFSSharesClient: every root under one store configuration rides one
-// client, and so one connection pool.
+// Pure-PQ ZAP client, and so one connection pool.
 func TestObjectFSSharesClient(t *testing.T) {
-	t.Setenv("S3_ENDPOINT", "http://s3.test:9000")
+	t.Setenv("S3_ENDPOINT", "zap+pq://s3.test:18901")
 	t.Setenv("AWS_ACCESS_KEY_ID", "k")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "s")
 	a, err := newObjectFS("s3://sites/org/a")
@@ -528,8 +528,8 @@ func TestObjectFSSharesClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ca := a.store.(*cachedStore).objectStore.(*minioStore).client
-	cb := b.store.(*cachedStore).objectStore.(*minioStore).client
+	ca := a.store.(*cachedStore).objectStore.(*zapS3Store).client
+	cb := b.store.(*cachedStore).objectStore.(*zapS3Store).client
 	if ca != cb {
 		t.Fatal("two roots on one store built two clients")
 	}
