@@ -123,8 +123,8 @@ type forwardPeer struct {
 //
 // This is the one and only place these legs are composed; the transport
 // call sites use this, never the per-leg constructors directly.
-func newZapEdgeRoundTripper(next http.RoundTripper, baseTLS ...*tls.Config) http.RoundTripper {
-	return newForwardBackendRoundTripper(newZapBackendRoundTripper(next, baseTLS...))
+func newZapEdgeRoundTripper(next http.RoundTripper, options ...zapBackendOptions) http.RoundTripper {
+	return newForwardBackendRoundTripper(newZapBackendRoundTripper(next, options...))
 }
 
 // newForwardBackendRoundTripper wraps next. If either env var is empty it
