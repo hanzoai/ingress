@@ -339,10 +339,7 @@ func roundTripKMSNativeZap(ctx context.Context, tc *tls.Conn, req *http.Request,
 			if err != nil {
 				return nil, fmt.Errorf("kms zap parse stream frame: %w", err)
 			}
-			sf, err := gwedge.ReadStreamFrame(smsg)
-			if err != nil {
-				return nil, fmt.Errorf("kms zap read stream frame payload: %w", err)
-			}
+			sf := gwedge.ReadStreamFrame(smsg)
 			if len(sf.Data) > 0 {
 				body.Write(sf.Data)
 			}
