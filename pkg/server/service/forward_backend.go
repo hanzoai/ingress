@@ -42,7 +42,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 
@@ -132,8 +131,8 @@ func newZapEdgeRoundTripper(next http.RoundTripper, options ...zapBackendOptions
 // returns next unchanged so the call site stays oblivious — the Forward leg
 // is opt-in and default-off (additive, non-breaking).
 func newForwardBackendRoundTripper(next http.RoundTripper) http.RoundTripper {
-	rawAddr := strings.TrimSpace(os.Getenv(forwardZapAddrEnv))
-	prefixes := parseForwardRoutes(os.Getenv(forwardRoutesEnv))
+	rawAddr := firstNonEmptyEnv(forwardZapAddrEnv, "INGRESS_FORWARD_ZAP_ADDR")
+	prefixes := parseForwardRoutes(firstNonEmptyEnv(forwardRoutesEnv, "INGRESS_FORWARD_ROUTES"))
 	if rawAddr == "" || len(prefixes) == 0 {
 		return next
 	}
