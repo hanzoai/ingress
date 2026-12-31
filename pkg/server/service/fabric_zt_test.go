@@ -113,8 +113,8 @@ func TestZapBackendRoutesZTSchemesThroughFabricWithZeroDNS(t *testing.T) {
 	if !IsZapScheme("zap+pq+zt") || !IsZapScheme("zap+purepq+zt") || !IsZapScheme("zap+native+pq+zt") {
 		t.Fatal("IsZapScheme must accept +zt ZAP schemes")
 	}
-	if addr, _, _, isNative := parseZapBackendSpec("zap+purepq+zt://cloud"); addr != "cloud.zt" || !isNative {
-		t.Fatalf("parseZapBackendSpec(zap+purepq+zt://cloud) = (%q, native=%v), want (cloud.zt, true)", addr, isNative)
+	if addr, _, _, isNative := parseZapBackendSpec("zap+purepq+zt://cloud"); addr != "cloud.zt:9999" || !isNative {
+		t.Fatalf("parseZapBackendSpec(zap+purepq+zt://cloud) = (%q, native=%v), want (cloud.zt:9999, true)", addr, isNative)
 	}
 	if addr, _, _, isNative := parseZapBackendSpec("zap+native+pq+zt://cloud:9653"); addr != "cloud.zt:9653" || !isNative {
 		t.Fatalf("parseZapBackendSpec(zap+native+pq+zt://cloud:9653) = (%q, native=%v), want (cloud.zt:9653, true)", addr, isNative)

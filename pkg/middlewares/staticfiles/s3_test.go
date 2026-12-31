@@ -407,7 +407,7 @@ func TestNewObjectFSFailsClosed(t *testing.T) {
 	}
 
 	// Endpoint + credentials + non-empty prefix -> builds for canonical zap:// and cutover aliases.
-	for _, ep := range []string{"zap://s3.zt:18901", "zap+pq://s3.local:18901", "zap+native+pq://s3.local:18901"} {
+	for _, ep := range []string{"zap://s3.zt", "zap://s3.zt:18901", "zap+pq://s3.local:18901", "zap+native+pq://s3.local:18901"} {
 		t.Setenv("S3_ENDPOINT", ep)
 		if _, err := newObjectFS("s3://cdn/cd"); err != nil {
 			t.Fatalf("expected success for %s, got %v", ep, err)
