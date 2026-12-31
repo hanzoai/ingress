@@ -37,8 +37,8 @@ case "$GOPROXY:$2" in
         ;;
     https://proxy.golang.org:download)
         test "$GONOPROXY" = "$GONOSUMDB"
-        test "$GOVCS" = "github.com/hanzoai:git,github.com/hanzozt:git,*:off"
-        test "$GONOPROXY" = "hanzo.ai/*,zap-proto.io/*,github.com/hanzoai/*,github.com/hanzozt/*,github.com/hanzo-inc/*,github.com/hanzo-ds/*"
+        test "$GOVCS" = "github.com/hanzoai:git,github.com/hanzozt:git,github.com/hanzokv:git,*:off"
+        test "$GONOPROXY" = "hanzo.ai/*,zap-proto.io/*,github.com/hanzoai/*,github.com/hanzozt/*,github.com/hanzokv/*,github.com/hanzo-inc/*,github.com/hanzo-ds/*"
         test "$#" = 3
         ;;
     off:verify) test "$GONOPROXY" = none ;;

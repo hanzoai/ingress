@@ -25,7 +25,7 @@ require (
 	github.com/hanzoai/gateway/v2 v2.16.33-0.20261222101107-2d09663e0d21
 	github.com/hanzoai/ingress-parser v0.2.3
 	github.com/hanzoai/yaegi v0.16.2
-	github.com/hanzokv/go/v9 v9.22.1
+	github.com/hanzokv/go/v9 v9.23.0
 	github.com/hanzos3/go v1.0.2
 	github.com/hanzozt/channel/v4 v4.3.12
 	github.com/hashicorp/go-multierror v1.1.1
