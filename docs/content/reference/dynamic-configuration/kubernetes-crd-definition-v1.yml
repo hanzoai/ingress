@@ -2758,7 +2758,7 @@ spec:
                       to org names (e.g. "hanzoai") inheriting the top-level defaults.
                     type: object
                   gitHost:
-                    description: GitHost is the default Git forge host for clone URLs
+                    description: GitHost is the default Git Factory host for clone URLs
                       (e.g. "git.hanzo.ai").
                     type: string
                   org:
@@ -2783,7 +2783,7 @@ spec:
                             domain.
                           type: string
                         org:
-                          description: Org is the forge organization or owner name
+                          description: Org is the Factory organization or owner name
                             (e.g. "hanzoai", "luxfi").
                           type: string
                         repoOverrides:
