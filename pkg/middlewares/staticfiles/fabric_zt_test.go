@@ -348,9 +348,9 @@ func TestS3StaticClientRoutesZTThroughFabricOverPurePQZAP(t *testing.T) {
 	})
 	defer restore()
 
-	// Legacy s3-http.zt:9005 MUST map to ZT service "s3" (:18901 Pure-PQ ZAP)
-	// with zero HTTP :9005 fallback and NextProtos == nil.
-	t.Setenv("S3_ENDPOINT", "s3-http.zt:9005")
+	// Canonical zap://s3.zt:18901 and legacy s3-http.zt:9005 MUST map to ZT
+	// service "s3" (:18901 Pure-PQ ZAP) with zero HTTP :9005 fallback and
+	// NextProtos == nil.
 	t.Setenv("AWS_ACCESS_KEY_ID", "test-ak")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test-sk")
 	t.Setenv("INGRESS_ZAP_TLS_CA", srv.caFile)
@@ -358,21 +358,24 @@ func TestS3StaticClientRoutesZTThroughFabricOverPurePQZAP(t *testing.T) {
 	t.Setenv("INGRESS_ZAP_TLS_KEY", srv.cliKey)
 	t.Setenv("INGRESS_ZAP_TLS_SERVER_NAME", "hanzo-pq-zap.internal")
 
-	fsys, err := newObjectFS("s3://hanzo-sites/test-zt")
-	if err != nil {
-		t.Fatalf("newObjectFS(s3-http.zt:9005): %v", err)
-	}
-	f, err := fsys.Open("index.txt")
-	if err != nil {
-		t.Fatalf("s3FS.Open: %v", err)
-	}
-	got, err := io.ReadAll(f)
-	_ = f.Close()
-	if err != nil {
-		t.Fatalf("read index.txt: %v", err)
-	}
-	if !bytes.Equal(got, []byte("hello-pq-zap")) {
-		t.Fatalf("body = %q, want hello-pq-zap", got)
+	for _, ep := range []string{"zap://s3.zt:18901", "zap+pq://s3.zt:18901", "zap+native+pq://s3.zt:18901", "s3-http.zt:9005"} {
+		t.Setenv("S3_ENDPOINT", ep)
+		fsys, err := newObjectFS("s3://hanzo-sites/test-zt")
+		if err != nil {
+			t.Fatalf("newObjectFS(%s): %v", ep, err)
+		}
+		f, err := fsys.Open("index.txt")
+		if err != nil {
+			t.Fatalf("s3FS.Open(%s): %v", ep, err)
+		}
+		got, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil {
+			t.Fatalf("read index.txt (%s): %v", ep, err)
+		}
+		if !bytes.Equal(got, []byte("hello-pq-zap")) {
+			t.Fatalf("body (%s) = %q, want hello-pq-zap", ep, got)
+		}
 	}
 
 	mu.Lock()
@@ -402,22 +405,31 @@ func TestParseS3ZAPEndpoint_PurePQOnlyNoHTTPFallback(t *testing.T) {
 		wantAddr  string
 		wantZTSvc string
 	}{
+		{"zap://s3.zt:18901", "zt://s3", "s3"},
+		{"zap://s3.zt", "zt://s3", "s3"},
+		{"zap+pq://s3.zt:18901", "zt://s3", "s3"},
+		{"zap+purepq://s3.zt:18901", "zt://s3", "s3"},
+		{"zap+native+pq://s3.zt:18901", "zt://s3", "s3"},
+		{"zap+native://s3.zt:18901", "zt://s3", "s3"},
 		{"s3-http.zt:9005", "zt://s3", "s3"},
 		{"s3-ha.zt:9005", "zt://s3", "s3"},
 		{"s3.zt:9005", "zt://s3", "s3"},
 		{"s3.zt:18901", "zt://s3", "s3"},
 		{"zt://s3", "zt://s3", "s3"},
 		{"zt://s3-http", "zt://s3", "s3"},
-		{"zap+pq://s3.zt:18901", "zt://s3", "s3"},
-		{"zap+purepq://s3.zt:18901", "zt://s3", "s3"},
 		{"zt://s3-archive", "zt://s3-archive", "s3-archive"},
+		{"zap://s3-archive.zt:18911", "zt://s3-archive", "s3-archive"},
 		{"s3-ha.hanzo.svc:9005", "s3-ha.hanzo.svc:18901", ""},
 		{"s3-ha.hanzo.svc.cluster.local:9005", "s3-ha.hanzo.svc.cluster.local:18901", ""},
 		{"s3.hanzo.svc:9000", "s3.hanzo.svc:18901", ""},
 		{"s3.hanzo.svc", "s3.hanzo.svc:18901", ""},
 		{"s3-archive.hanzo.svc:9000", "s3-archive.hanzo.svc:18911", ""},
+		{"zap://s3-ha.hanzo.svc:18901", "s3-ha.hanzo.svc:18901", ""},
+		{"zap://127.0.0.1:45678", "127.0.0.1:45678", ""},
 		{"zap+pq://s3-ha.hanzo.svc:18901", "s3-ha.hanzo.svc:18901", ""},
 		{"zap+purepq://127.0.0.1:45678", "127.0.0.1:45678", ""},
+		{"zap+native+pq://s3-ha.hanzo.svc:18901", "s3-ha.hanzo.svc:18901", ""},
+		{"zap+native://s3-ha.hanzo.svc:18901", "s3-ha.hanzo.svc:18901", ""},
 	}
 	for _, tc := range valid {
 		got, err := parseS3ZAPEndpoint(tc.raw)
@@ -437,8 +449,10 @@ func TestParseS3ZAPEndpoint_PurePQOnlyNoHTTPFallback(t *testing.T) {
 		"https://s3.zt:9005",
 		"zt+http://s3-http",
 		"zt+https://s3",
-		"zap://s3.hanzo.svc:18901",
+		"http+zt://s3",
+		"https+zt://s3",
 		"zap+tls://s3.hanzo.svc:18901",
+		"zap-http://s3.zt:18901",
 	}
 	for _, raw := range forbidden {
 		if _, err := parseS3ZAPEndpoint(raw); !errors.Is(err, zaptransport.ErrPurePQRequired) {

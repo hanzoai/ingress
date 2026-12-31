@@ -99,9 +99,11 @@ func newPQNativeZapTransportWithPolicy(addr string, base *tls.Config, maxBody in
 	if maxBody <= 0 {
 		maxBody = defaultMaxZapBodyBytes
 	}
+	tlsCfg := zapTLSConfigForPolicy(base, pol)
+	tlsCfg.NextProtos = nil
 	return &pqNativeZapTransport{
 		addr:         addr,
-		tlsConfig:    zapTLSConfigForPolicy(base, pol),
+		tlsConfig:    tlsCfg,
 		cryptoPolicy: pol,
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
@@ -262,6 +264,7 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 	}
 
 	cfg := zapTLSConfigForPolicy(t.tlsConfig, t.cryptoPolicy)
+	cfg.NextProtos = nil
 	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
 		if host, _, err := net.SplitHostPort(t.addr); err == nil && host != "" {
 			cfg.ServerName = host
