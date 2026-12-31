@@ -1047,7 +1047,7 @@ type WAF struct {
 // It serves <meta name="go-import"> and <meta name="go-source"> responses
 // directly at the edge while passing all non-go-get traffic through untouched.
 type GoVanity struct {
-	// GitHost is the default Git forge host for clone URLs (e.g. "git.hanzo.ai").
+	// GitHost is the default Git Factory host for clone URLs (e.g. "git.hanzo.ai").
 	GitHost string `json:"gitHost,omitempty" toml:"gitHost,omitempty" yaml:"gitHost,omitempty" export:"true"`
 	// SourceHost is the default web UI host for go-source and browser refresh URLs
 	// (e.g. "factory.hanzo.ai"). Defaults to GitHost when empty.
@@ -1082,7 +1082,7 @@ type GoVanity struct {
 // GoVanityOrg holds per-domain / per-organization overrides for GoVanity.
 // Any empty field inherits from the parent GoVanity defaults.
 type GoVanityOrg struct {
-	// Org is the forge organization or owner name (e.g. "hanzoai", "luxfi").
+	// Org is the Factory organization or owner name (e.g. "hanzoai", "luxfi").
 	Org string `json:"org,omitempty" toml:"org,omitempty" yaml:"org,omitempty" export:"true"`
 	// GitHost overrides the parent GitHost for this domain.
 	GitHost string `json:"gitHost,omitempty" toml:"gitHost,omitempty" yaml:"gitHost,omitempty" export:"true"`
