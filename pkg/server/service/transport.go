@@ -51,6 +51,14 @@ func NewTransportManager(spiffeX509Source SpiffeX509Source) *TransportManager {
 	}
 }
 
+func zapOptions(cfg *dynamic.ServersTransport, base *tls.Config) zapBackendOptions {
+	opts := zapBackendOptions{baseTLS: base}
+	if cfg != nil && cfg.ForwardingTimeouts != nil {
+		opts.dialTimeout = time.Duration(cfg.ForwardingTimeouts.DialTimeout)
+	}
+	return opts
+}
+
 // Update updates the transport configurations.
 func (t *TransportManager) Update(newConfigs map[string]*dynamic.ServersTransport) {
 	t.rtLock.Lock()
@@ -80,7 +88,7 @@ func (t *TransportManager) Update(newConfigs map[string]*dynamic.ServersTranspor
 		t.roundTrippers[configName], err = t.createRoundTripper(newConfig, tlsConfig)
 		if err != nil {
 			log.Error().Err(err).Msgf("Could not configure HTTP Transport %s, fallback on default transport", configName)
-			t.roundTrippers[configName] = newZapEdgeRoundTripper(http.DefaultTransport, tlsConfig)
+			t.roundTrippers[configName] = newZapEdgeRoundTripper(http.DefaultTransport, zapOptions(newConfig, tlsConfig))
 		}
 	}
 
@@ -100,7 +108,7 @@ func (t *TransportManager) Update(newConfigs map[string]*dynamic.ServersTranspor
 		t.roundTrippers[newConfigName], err = t.createRoundTripper(newConfig, tlsConfig)
 		if err != nil {
 			log.Error().Err(err).Msgf("Could not configure HTTP Transport %s, fallback on default transport", newConfigName)
-			t.roundTrippers[newConfigName] = newZapEdgeRoundTripper(http.DefaultTransport, tlsConfig)
+			t.roundTrippers[newConfigName] = newZapEdgeRoundTripper(http.DefaultTransport, zapOptions(newConfig, tlsConfig))
 		}
 	}
 
@@ -349,7 +357,7 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 			new: func() http.RoundTripper {
 				return transport.Clone()
 			},
-		}, tlsConfig), nil
+		}, zapOptions(cfg, tlsConfig)), nil
 	}
 
 	rt, err := newSmartRoundTripper(transport, cfg.ForwardingTimeouts)
@@ -361,7 +369,7 @@ func (t *TransportManager) createRoundTripper(cfg *dynamic.ServersTransport, tls
 		new: func() http.RoundTripper {
 			return rt.Clone()
 		},
-	}, tlsConfig), nil
+	}, zapOptions(cfg, tlsConfig)), nil
 }
 
 type stickyRoundTripper struct {
