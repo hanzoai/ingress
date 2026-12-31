@@ -358,7 +358,7 @@ func TestS3StaticClientRoutesZTThroughFabricOverPurePQZAP(t *testing.T) {
 	t.Setenv("INGRESS_ZAP_TLS_KEY", srv.cliKey)
 	t.Setenv("INGRESS_ZAP_TLS_SERVER_NAME", "hanzo-pq-zap.internal")
 
-	for _, ep := range []string{"zap://s3.zt:18901", "zap+pq://s3.zt:18901", "zap+native+pq://s3.zt:18901", "s3-http.zt:9005"} {
+	for _, ep := range []string{"zap://s3.zt", "zap://s3.zt:18901", "zap+pq://s3.zt:18901", "zap+native+pq://s3.zt:18901", "s3-http.zt:9005"} {
 		t.Setenv("S3_ENDPOINT", ep)
 		fsys, err := newObjectFS("s3://hanzo-sites/test-zt")
 		if err != nil {
@@ -405,25 +405,27 @@ func TestParseS3ZAPEndpoint_PurePQOnlyNoHTTPFallback(t *testing.T) {
 		wantAddr  string
 		wantZTSvc string
 	}{
-		{"zap://s3.zt:18901", "zt://s3", "s3"},
-		{"zap://s3.zt", "zt://s3", "s3"},
-		{"zap+pq://s3.zt:18901", "zt://s3", "s3"},
-		{"zap+purepq://s3.zt:18901", "zt://s3", "s3"},
-		{"zap+native+pq://s3.zt:18901", "zt://s3", "s3"},
-		{"zap+native://s3.zt:18901", "zt://s3", "s3"},
-		{"s3-http.zt:9005", "zt://s3", "s3"},
-		{"s3-ha.zt:9005", "zt://s3", "s3"},
-		{"s3.zt:9005", "zt://s3", "s3"},
-		{"s3.zt:18901", "zt://s3", "s3"},
-		{"zt://s3", "zt://s3", "s3"},
-		{"zt://s3-http", "zt://s3", "s3"},
-		{"zt://s3-archive", "zt://s3-archive", "s3-archive"},
-		{"zap://s3-archive.zt:18911", "zt://s3-archive", "s3-archive"},
-		{"s3-ha.hanzo.svc:9005", "s3-ha.hanzo.svc:18901", ""},
-		{"s3-ha.hanzo.svc.cluster.local:9005", "s3-ha.hanzo.svc.cluster.local:18901", ""},
-		{"s3.hanzo.svc:9000", "s3.hanzo.svc:18901", ""},
-		{"s3.hanzo.svc", "s3.hanzo.svc:18901", ""},
-		{"s3-archive.hanzo.svc:9000", "s3-archive.hanzo.svc:18911", ""},
+		{"zap://s3.zt", "s3.zt:9999", "s3"},
+		{"zap://s3.zt:18901", "s3.zt:18901", "s3"},
+		{"zap+pq://s3.zt:18901", "s3.zt:18901", "s3"},
+		{"zap+purepq://s3.zt:18901", "s3.zt:18901", "s3"},
+		{"zap+native+pq://s3.zt:18901", "s3.zt:18901", "s3"},
+		{"zap+native://s3.zt:18901", "s3.zt:18901", "s3"},
+		{"s3-http.zt:9005", "s3.zt:9999", "s3"},
+		{"s3-ha.zt:9005", "s3.zt:9999", "s3"},
+		{"s3.zt:9005", "s3.zt:9999", "s3"},
+		{"s3.zt:18901", "s3.zt:18901", "s3"},
+		{"zt://s3", "s3.zt:9999", "s3"},
+		{"zt://s3-http", "s3.zt:9999", "s3"},
+		{"zt://s3-archive", "s3-archive.zt:9999", "s3-archive"},
+		{"zap://s3-archive.zt", "s3-archive.zt:9999", "s3-archive"},
+		{"zap://s3-archive.zt:18911", "s3-archive.zt:18911", "s3-archive"},
+		{"s3-ha.hanzo.svc:9005", "s3-ha.hanzo.svc:9999", ""},
+		{"s3-ha.hanzo.svc.cluster.local:9005", "s3-ha.hanzo.svc.cluster.local:9999", ""},
+		{"s3.hanzo.svc:9000", "s3.hanzo.svc:9999", ""},
+		{"s3.hanzo.svc", "s3.hanzo.svc:9999", ""},
+		{"s3-archive.hanzo.svc:9000", "s3-archive.hanzo.svc:9999", ""},
+		{"zap://s3-archive.hanzo.svc:18911", "s3-archive.hanzo.svc:18911", ""},
 		{"zap://s3-ha.hanzo.svc:18901", "s3-ha.hanzo.svc:18901", ""},
 		{"zap://127.0.0.1:45678", "127.0.0.1:45678", ""},
 		{"zap+pq://s3-ha.hanzo.svc:18901", "s3-ha.hanzo.svc:18901", ""},

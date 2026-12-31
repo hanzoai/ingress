@@ -1489,24 +1489,39 @@ func TestZapBackendRoundTripper_P256StrictlyBannedEvenUnderHybridAndLegacyOptIn(
 // isNative=true, populates ZAP_BACKENDS allowlists for zap://cloud.zt:9653,
 // and forces NextProtos: nil on Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65).
 func TestZapCanonicalSchemeAndBackendsParsing(t *testing.T) {
-	for _, raw := range []string{
-		"zap://cloud.zt:9653",
-		"zap+pq://cloud.zt:9653",
-		"zap+purepq://cloud.zt:9653",
-		"zap+native+pq://cloud.zt:9653",
-		"zap+native://cloud.zt:9653",
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"zap://cloud.zt", "cloud.zt:9999"},
+		{"zap+pq://cloud.zt", "cloud.zt:9999"},
+		{"zap+purepq://cloud.zt", "cloud.zt:9999"},
+		{"zap+native+pq://cloud.zt", "cloud.zt:9999"},
+		{"zap+native://cloud.zt", "cloud.zt:9999"},
+		{"zap+purepq+zt://cloud", "cloud.zt:9999"},
+		{"zap://cloud.zt:9653", "cloud.zt:9653"},
+		{"zap+pq://cloud.zt:9653", "cloud.zt:9653"},
+		{"zap+purepq://cloud.zt:9653", "cloud.zt:9653"},
+		{"zap+native+pq://cloud.zt:9653", "cloud.zt:9653"},
+		{"zap+native://cloud.zt:9653", "cloud.zt:9653"},
 	} {
-		addr, isPQ, isPurePQ, isNative := parseZapBackendSpec(raw)
-		if addr != "cloud.zt:9653" || !isPQ || !isPurePQ || !isNative {
-			t.Fatalf("parseZapBackendSpec(%q) = (%q, pq=%v, purePQ=%v, native=%v), want (cloud.zt:9653, true, true, true)",
-				raw, addr, isPQ, isPurePQ, isNative)
+		addr, isPQ, isPurePQ, isNative := parseZapBackendSpec(tc.raw)
+		if addr != tc.want || !isPQ || !isPurePQ || !isNative {
+			t.Fatalf("parseZapBackendSpec(%q) = (%q, pq=%v, purePQ=%v, native=%v), want (%s, true, true, true)",
+				tc.raw, addr, isPQ, isPurePQ, isNative, tc.want)
 		}
 	}
 
-	t.Setenv(zapBackendEnv, "zap://cloud.zt:9653")
+	t.Setenv(zapBackendEnv, "zap://cloud.zt,zap://cloud.zt:9653")
 	rt, ok := newZapBackendRoundTripper(http.DefaultTransport).(*zapBackendRoundTripper)
 	if !ok {
 		t.Fatal("expected *zapBackendRoundTripper")
+	}
+	if _, ok := rt.allowlist["cloud.zt:9999"]; !ok {
+		t.Fatalf("ZAP_BACKENDS=zap://cloud.zt missing cloud.zt:9999 from allowlist: %+v", rt.allowlist)
+	}
+	if !rt.matchPort("10.0.0.42:9999") {
+		t.Fatalf("ZAP_BACKENDS=zap://cloud.zt missing port 9999 in allowPorts: %+v", rt.allowPorts)
 	}
 	if _, ok := rt.allowlist["cloud.zt:9653"]; !ok {
 		t.Fatalf("ZAP_BACKENDS=zap://cloud.zt:9653 missing from allowlist: %+v", rt.allowlist)
@@ -1565,5 +1580,33 @@ func TestZapCanonicalSchemeAndBackendsParsing(t *testing.T) {
 	}
 	if tls.CurveID(gotCurve.Load()) != tls.MLKEM1024 {
 		t.Fatalf("zap:// negotiated curve = %v, want MLKEM1024", tls.CurveID(gotCurve.Load()))
+	}
+}
+
+func TestBackendAddrDefaultZapPort(t *testing.T) {
+	cases := []struct {
+		rawURL string
+		want   string
+	}{
+		{"zap://cloud.zt/v1/health", "cloud.zt:9999"},
+		{"zap+pq://cloud.zt/v1/health", "cloud.zt:9999"},
+		{"zap+purepq://cloud.zt/v1/health", "cloud.zt:9999"},
+		{"zap+native+pq://cloud.zt/v1/health", "cloud.zt:9999"},
+		{"zap+pq+zt://cloud/v1/health", "cloud.zt:9999"},
+		{"zap://cloud.zt:9653/v1/health", "cloud.zt:9653"},
+		{"zap+pq+zt://cloud:9653/v1/health", "cloud.zt:9653"},
+		{"zap://[::1]/v1/health", "[::1]:9999"},
+		{"zap://[::1]:9653/v1/health", "[::1]:9653"},
+		{"https://api.hanzo.ai/v1/health", "api.hanzo.ai"},
+		{"http://127.0.0.1:8096/health", "127.0.0.1:8096"},
+	}
+	for _, tc := range cases {
+		req, err := http.NewRequest(http.MethodGet, tc.rawURL, nil)
+		if err != nil {
+			t.Fatalf("http.NewRequest(%q): %v", tc.rawURL, err)
+		}
+		if got := backendAddr(req); got != tc.want {
+			t.Errorf("backendAddr(%q) = %q, want %q", tc.rawURL, got, tc.want)
+		}
 	}
 }

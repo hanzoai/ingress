@@ -27,11 +27,10 @@ import (
 )
 
 const (
-	defaultZAPS3Port        = "18901"
-	defaultZAPS3ArchivePort = "18911"
-	defaultZAPS3ServerName  = "hanzo-pq-zap.internal"
-	zapS3DialTimeout        = 15 * time.Second
-	zapReadChunkSize        = 4 << 20 // 4 MiB per ranged GetObject RPC
+	defaultZAPPort         = "9999"
+	defaultZAPS3ServerName = "hanzo-pq-zap.internal"
+	zapS3DialTimeout       = 15 * time.Second
+	zapReadChunkSize       = 4 << 20 // 4 MiB per ranged GetObject RPC
 
 	// HanzoS3Object ZAP RPC method ordinals (hanzo.ai/s3 s3/wire/object/service_zap.go).
 	zapS3GetObjectOrdinal   uint32 = 1
@@ -108,20 +107,21 @@ var defaultZAPPQTLSDirs = []string{
 	"/etc/hanzo/pq-tls",
 }
 
-// zapS3Target is a normalized Pure-PQ ZAP (:18901) S3 endpoint.
+// zapS3Target is a normalized Pure-PQ ZAP (:9999 default) S3 endpoint.
 type zapS3Target struct {
-	addr      string // canonical key ("zt://<svc>" or "host:port")
+	addr      string // canonical host:port ("s3.zt:9999", "s3.zt:18901", or "host:port")
 	ztService string // non-empty when dialed over hanzo.ai/fabric
 }
 
 // parseS3ZAPEndpoint validates and normalizes an S3_ENDPOINT / S3_ZAP_ENDPOINT
-// entry exclusively to Pure-PQ mTLS 1.3 ZAP (:18901 / :18911). Canonical zap://
-// and cutover aliases (zap+pq://, zap+purepq://, zap+native+pq://,
-// zap+native://) all dial Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65)
-// fail-closed. Explicit HTTP, HTTPS, legacy ZAP-HTTP, and non-Pure-PQ
-// zap+tls:// schemes are refused fail-closed. Legacy HTTP ZT names (s3-http.zt,
-// s3-ha.zt) map to zt://s3, and legacy HTTP S3 ports (:9000, :9005) rewrite to
-// :18901 (:18911 for s3-archive).
+// entry exclusively to Pure-PQ mTLS 1.3 ZAP (defaulting port-less endpoints
+// and legacy HTTP ports :9000/:9005 to :9999 while preserving explicit ports
+// such as :18901/:18911 verbatim). Canonical zap:// and cutover aliases
+// (zap+pq://, zap+purepq://, zap+native+pq://, zap+native://) all dial
+// Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65) fail-closed. Explicit HTTP,
+// HTTPS, legacy ZAP-HTTP, and non-Pure-PQ zap+tls:// schemes are refused
+// fail-closed. Legacy HTTP ZT names (s3-http.zt, s3-ha.zt) map to ZT service
+// "s3" (s3.zt:9999).
 func parseS3ZAPEndpoint(raw string) (zapS3Target, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -133,19 +133,35 @@ func parseS3ZAPEndpoint(raw string) (zapS3Target, error) {
 		scheme := lower[:idx]
 		switch scheme {
 		case "http", "https", "zt+http", "zt+https", "http+zt", "https+zt":
-			return zapS3Target{}, fmt.Errorf("s3 zap: HTTP S3 endpoint %q forbidden; use Pure-PQ ZAP (zap://<host>:18901): %w", s, zaptransport.ErrPurePQRequired)
+			return zapS3Target{}, fmt.Errorf("s3 zap: HTTP S3 endpoint %q forbidden; use Pure-PQ ZAP (zap://<host>): %w", s, zaptransport.ErrPurePQRequired)
 		case "zap+tls":
-			return zapS3Target{}, fmt.Errorf("s3 zap: non-pure-PQ endpoint %q forbidden; use Pure-PQ ZAP (zap://<host>:18901): %w", s, zaptransport.ErrPurePQRequired)
+			return zapS3Target{}, fmt.Errorf("s3 zap: non-pure-PQ endpoint %q forbidden; use Pure-PQ ZAP (zap://<host>): %w", s, zaptransport.ErrPurePQRequired)
 		case "zap", "zap+pq", "zap+purepq", "zap+native+pq", "zap+native",
 			"zt", "zap+zt", "zt+zap", "zap+pq+zt", "zt+zap+pq",
 			"zap+purepq+zt", "zt+zap+purepq", "zap+native+pq+zt", "zt+zap+native+pq",
 			"zap+native+zt", "zt+zap+native":
 			addr = strings.TrimRight(s[idx+3:], "/")
 		default:
-			return zapS3Target{}, fmt.Errorf("s3 zap: unsupported endpoint scheme %q; use Pure-PQ ZAP (zap://<host>:18901): %w", s, zaptransport.ErrPurePQRequired)
+			return zapS3Target{}, fmt.Errorf("s3 zap: unsupported endpoint scheme %q; use Pure-PQ ZAP (zap://<host>): %w", s, zaptransport.ErrPurePQRequired)
 		}
 	} else {
 		addr = strings.TrimRight(s, "/")
+	}
+
+	if addr == "" {
+		return zapS3Target{}, fmt.Errorf("s3 zap: missing host:port in %q", raw)
+	}
+
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		host, port = strings.TrimPrefix(strings.TrimSuffix(addr, "]"), "["), ""
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return zapS3Target{}, fmt.Errorf("s3 zap: missing host in %q", raw)
+	}
+	if port == "" || port == "9000" || port == "9005" {
+		port = defaultZAPPort
 	}
 
 	if svc, ok := ingressfabric.ServiceName(s); ok {
@@ -156,27 +172,7 @@ func parseS3ZAPEndpoint(raw string) (zapS3Target, error) {
 		case "s3-archive":
 			normSvc = "s3-archive"
 		}
-		return zapS3Target{addr: "zt://" + normSvc, ztService: normSvc}, nil
-	}
-	if addr == "" {
-		return zapS3Target{}, fmt.Errorf("s3 zap: missing host:port in %q", raw)
-	}
-
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		host, port = addr, ""
-	}
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return zapS3Target{}, fmt.Errorf("s3 zap: missing host in %q", raw)
-	}
-	defaultPort := defaultZAPS3Port
-	lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
-	if lowerHost == "s3-archive" || strings.HasPrefix(lowerHost, "s3-archive.") {
-		defaultPort = defaultZAPS3ArchivePort
-	}
-	if port == "" || port == "9000" || port == "9005" {
-		port = defaultPort
+		return zapS3Target{addr: net.JoinHostPort(normSvc+".zt", port), ztService: normSvc}, nil
 	}
 	return zapS3Target{addr: net.JoinHostPort(host, port)}, nil
 }

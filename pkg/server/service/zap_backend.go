@@ -81,6 +81,8 @@ const (
 	zapNativeScheme   = "zap+native"
 	zapNativePQScheme = "zap+native+pq"
 
+	defaultZAPPort = "9999"
+
 	defaultZapDialTimeout  = 10 * time.Second
 	defaultZapReadTimeout  = 30 * time.Second
 	defaultZapWriteTimeout = 10 * time.Second
@@ -398,6 +400,20 @@ func stripZTSchemeToken(scheme string) string {
 	return strings.Join(out, "+")
 }
 
+func ensureDefaultZapPort(hostport string) string {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return ""
+	}
+	if host, port, err := net.SplitHostPort(h); err == nil {
+		if port == "" {
+			return net.JoinHostPort(host, defaultZAPPort)
+		}
+		return h
+	}
+	return net.JoinHostPort(strings.TrimPrefix(strings.TrimSuffix(h, "]"), "["), defaultZAPPort)
+}
+
 func parseZapBackendSpec(raw string) (addr string, isPQ, isPurePQ, isNative bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -407,24 +423,26 @@ func parseZapBackendSpec(raw string) (addr string, isPQ, isPurePQ, isNative bool
 		s = normalized
 	}
 	lower := strings.ToLower(s)
+	var hostport string
 	switch {
 	case strings.HasPrefix(lower, zapNativePQScheme+"://"):
-		return strings.TrimSuffix(s[len(zapNativePQScheme)+3:], "/"), true, true, true
+		hostport = strings.TrimSuffix(s[len(zapNativePQScheme)+3:], "/")
 	case strings.HasPrefix(lower, zapNativeScheme+"://"):
-		return strings.TrimSuffix(s[len(zapNativeScheme)+3:], "/"), true, true, true
+		hostport = strings.TrimSuffix(s[len(zapNativeScheme)+3:], "/")
 	case strings.HasPrefix(lower, zapPurePQScheme+"://"):
-		return strings.TrimSuffix(s[len(zapPurePQScheme)+3:], "/"), true, true, true
+		hostport = strings.TrimSuffix(s[len(zapPurePQScheme)+3:], "/")
 	case strings.HasPrefix(lower, zapPQScheme+"://"):
-		return strings.TrimSuffix(s[len(zapPQScheme)+3:], "/"), true, true, true
+		hostport = strings.TrimSuffix(s[len(zapPQScheme)+3:], "/")
 	case strings.HasPrefix(lower, zapTLSScheme+"://"):
-		return strings.TrimSuffix(s[len(zapTLSScheme)+3:], "/"), true, true, true
+		hostport = strings.TrimSuffix(s[len(zapTLSScheme)+3:], "/")
 	case strings.HasPrefix(lower, zapsScheme+"://"):
-		return strings.TrimSuffix(s[len(zapsScheme)+3:], "/"), true, true, true
+		hostport = strings.TrimSuffix(s[len(zapsScheme)+3:], "/")
 	case strings.HasPrefix(lower, zapScheme+"://"):
-		return strings.TrimSuffix(s[len(zapScheme)+3:], "/"), true, true, true
+		hostport = strings.TrimSuffix(s[len(zapScheme)+3:], "/")
 	default:
-		return s, true, true, true
+		hostport = strings.TrimSuffix(s, "/")
 	}
+	return ensureDefaultZapPort(hostport), true, true, true
 }
 
 // isBannedP256Curve reports whether c is NIST P-256 (secp256r1) or a P-256
@@ -1091,13 +1109,20 @@ func backendAddr(req *http.Request) string {
 		return ""
 	}
 	if req.URL != nil && req.URL.Host != "" {
+		isZap := IsZapScheme(req.URL.Scheme)
 		if req.URL.Scheme != "" && strings.Contains(strings.ToLower(req.URL.Scheme), "zt") {
 			if svc, ok := ingressfabric.ServiceName(req.URL.String()); ok {
 				if port := req.URL.Port(); port != "" {
 					return net.JoinHostPort(svc+".zt", port)
 				}
+				if isZap {
+					return net.JoinHostPort(svc+".zt", defaultZAPPort)
+				}
 				return svc + ".zt"
 			}
+		}
+		if isZap {
+			return ensureDefaultZapPort(req.URL.Host)
 		}
 		return req.URL.Host
 	}
