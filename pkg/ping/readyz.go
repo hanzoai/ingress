@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,21 +33,40 @@ const (
 	// EnvZTCtrlReadyURL configures the built-in ZT controller readiness probe URL.
 	EnvZTCtrlReadyURL = "ZT_CTRL_READY_URL"
 
-	// ZTCtrlCheckName is the canonical check key for the ZT controller/router probe.
+	// ZTCtrlCheckName is the canonical check key for the ZT controller probe.
 	ZTCtrlCheckName = "zt_controller"
+
+	// ZTRouterCheckName is the canonical check key for an embedded ZT router
+	// readiness probe (active controller links and edge forwarders/terminators).
+	ZTRouterCheckName = "zt_router"
 
 	maxZTCtrlBodyBytes = 64 << 10
 	defaultPQCADir     = "/etc/ssl/hanzo-pq-ca"
+)
+
+var (
+	readyzContentType  = []string{"application/json"}
+	readyzCacheControl = []string{"no-store"}
+	readyzReadyBody    = []byte(`{"status":"ready"}`)
+	readyzDrainingBody = []byte(`{"status":"draining","reason":"draining"}`)
+	readyzUnreadyBody  = []byte(`{"status":"unready","reason":"readiness probe canceled"}`)
 )
 
 // ReadinessCheck probes one readiness dependency within a bounded deadline.
 // Returning nil signals ready; any non-nil error marks the pod unready.
 type ReadinessCheck func(ctx context.Context) error
 
-// ZTStatusReporter is implemented by an embedded ZT controller or router
-// handle to report active leader/session readiness to /readyz.
+// ZTStatusReporter is implemented by an embedded ZT controller handle to report
+// active leader/session readiness to /readyz.
 type ZTStatusReporter interface {
 	ZTReady(ctx context.Context) error
+}
+
+// ZTRouterReporter is implemented by an embedded ZT router handle (such as
+// hanzoai/edge) to gate /readyz on active controller links and edge forwarder
+// readiness.
+type ZTRouterReporter interface {
+	ZTRouterReady(ctx context.Context) error
 }
 
 // ReadinessCheckResult records the outcome of a single readiness check.
@@ -59,6 +79,7 @@ type ReadinessCheckResult struct {
 // ReadinessResponse is the JSON payload returned by GET /readyz.
 type ReadinessResponse struct {
 	Status string                          `json:"status"`
+	Reason string                          `json:"reason,omitempty"`
 	Checks map[string]ReadinessCheckResult `json:"checks,omitempty"`
 }
 
@@ -68,9 +89,9 @@ type namedCheck struct {
 }
 
 type readyEval struct {
-	statusCode int
-	resp       ReadinessResponse
-	at         time.Time
+	statusCode      int
+	body            []byte
+	expiresUnixNano int64
 }
 
 type inFlightEval struct {
@@ -79,12 +100,11 @@ type inFlightEval struct {
 }
 
 type readyState struct {
+	cachedPtr  atomic.Pointer[readyEval]
 	mu         sync.Mutex
 	checks     []namedCheck
 	timeout    time.Duration
 	cacheTTL   time.Duration
-	cacheSet   bool
-	cached     readyEval
 	inFlight   *inFlightEval
 	generation uint64
 }
@@ -101,6 +121,15 @@ func (h *Handler) readinessState() *readyState {
 		return fresh
 	}
 	return h.ready.Load()
+}
+
+// RegisterReadyCheck registers or replaces a named readiness check on the
+// handler and immediately invalidates any cached /readyz result.
+func (h *Handler) RegisterReadyCheck(name string, check func(context.Context) error) {
+	if check == nil {
+		return
+	}
+	h.RegisterReadinessCheck(name, ReadinessCheck(check))
 }
 
 // RegisterReadinessCheck registers or replaces a named readiness check on the
@@ -124,19 +153,53 @@ func (h *Handler) RegisterReadinessCheck(name string, check ReadinessCheck) {
 	if !replaced {
 		s.checks = append(s.checks, namedCheck{name: name, check: check})
 	}
-	s.cacheSet = false
+	s.cachedPtr.Store(nil)
 	s.inFlight = nil
 	s.generation++
 	s.mu.Unlock()
 }
 
+// UnregisterReadinessCheck removes a previously registered readiness check and
+// invalidates any cached /readyz result.
+func (h *Handler) UnregisterReadinessCheck(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	s := h.ready.Load()
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	for i := range s.checks {
+		if s.checks[i].name == name {
+			s.checks = slices.Delete(s.checks, i, i+1)
+			s.cachedPtr.Store(nil)
+			s.inFlight = nil
+			s.generation++
+			break
+		}
+	}
+	s.mu.Unlock()
+}
+
 // RegisterZTController registers a readiness check backed by an embedded ZT
-// controller/router handle.
+// controller handle.
 func (h *Handler) RegisterZTController(reporter ZTStatusReporter) {
 	if reporter == nil {
 		return
 	}
 	h.RegisterReadinessCheck(ZTCtrlCheckName, reporter.ZTReady)
+}
+
+// RegisterZTRouter registers a readiness check backed by an embedded ZT router
+// handle (active controller links and edge forwarders/terminators) under the
+// canonical ZTRouterCheckName key, independent of ZTCtrlCheckName.
+func (h *Handler) RegisterZTRouter(reporter ZTRouterReporter) {
+	if reporter == nil {
+		return
+	}
+	h.RegisterReadinessCheck(ZTRouterCheckName, reporter.ZTRouterReady)
 }
 
 // RegisterZTCtrlFromEnv registers the built-in ZT controller readiness check
@@ -158,7 +221,7 @@ func (h *Handler) SetReadinessTimeout(d time.Duration) {
 	s := h.readinessState()
 	s.mu.Lock()
 	s.timeout = d
-	s.cacheSet = false
+	s.cachedPtr.Store(nil)
 	s.inFlight = nil
 	s.generation++
 	s.mu.Unlock()
@@ -174,7 +237,7 @@ func (h *Handler) SetReadinessCacheTTL(d time.Duration) {
 	s := h.readinessState()
 	s.mu.Lock()
 	s.cacheTTL = d
-	s.cacheSet = false
+	s.cachedPtr.Store(nil)
 	s.inFlight = nil
 	s.generation++
 	s.mu.Unlock()
@@ -183,13 +246,23 @@ func (h *Handler) SetReadinessCacheTTL(d time.Duration) {
 // ServeReadyz handles GET/HEAD /readyz deep readiness probes.
 func (h *Handler) ServeReadyz(response http.ResponseWriter, request *http.Request) {
 	if h.draining.Load() {
-		writeReadyzJSON(response, request, http.StatusServiceUnavailable, ReadinessResponse{Status: "draining"})
+		writeReadyzRaw(response, request, http.StatusServiceUnavailable, readyzDrainingBody)
 		return
 	}
 
 	s := h.ready.Load()
 	if s == nil {
-		writeReadyzJSON(response, request, http.StatusOK, ReadinessResponse{Status: "ready"})
+		writeReadyzRaw(response, request, http.StatusOK, readyzReadyBody)
+		return
+	}
+
+	// Lock-free, zero-allocation fast path for fresh cached probe evaluations.
+	if cached := s.cachedPtr.Load(); cached != nil && time.Now().UnixNano() < cached.expiresUnixNano {
+		if h.draining.Load() {
+			writeReadyzRaw(response, request, http.StatusServiceUnavailable, readyzDrainingBody)
+			return
+		}
+		writeReadyzRaw(response, request, cached.statusCode, cached.body)
 		return
 	}
 
@@ -202,11 +275,11 @@ func (h *Handler) ServeReadyz(response http.ResponseWriter, request *http.Reques
 	// Re-check draining after checks finish so SIGTERM/MarkDraining always wins
 	// immediately over a concurrent or cached ready result.
 	if h.draining.Load() {
-		writeReadyzJSON(response, request, http.StatusServiceUnavailable, ReadinessResponse{Status: "draining"})
+		writeReadyzRaw(response, request, http.StatusServiceUnavailable, readyzDrainingBody)
 		return
 	}
 
-	writeReadyzJSON(response, request, eval.statusCode, eval.resp)
+	writeReadyzRaw(response, request, eval.statusCode, eval.body)
 }
 
 func (s *readyState) evaluate(reqCtx context.Context) readyEval {
@@ -215,14 +288,14 @@ func (s *readyState) evaluate(reqCtx context.Context) readyEval {
 		s.mu.Unlock()
 		return readyEval{
 			statusCode: http.StatusOK,
-			resp:       ReadinessResponse{Status: "ready"},
+			body:       readyzReadyBody,
 		}
 	}
 
-	if s.cacheTTL > 0 && s.cacheSet && time.Since(s.cached.at) < s.cacheTTL {
-		cached := s.cached
+	if cached := s.cachedPtr.Load(); cached != nil && s.cacheTTL > 0 && time.Now().UnixNano() < cached.expiresUnixNano {
+		res := *cached
 		s.mu.Unlock()
-		return cached
+		return res
 	}
 
 	if s.inFlight != nil {
@@ -245,9 +318,10 @@ func (s *readyState) evaluate(reqCtx context.Context) readyEval {
 		res := runReadinessChecks(checks, timeout)
 		s.mu.Lock()
 		flight.res = res
-		if s.generation == gen {
-			s.cached = res
-			s.cacheSet = true
+		if s.generation == gen && s.cacheTTL > 0 {
+			cached := res
+			cached.expiresUnixNano = time.Now().Add(s.cacheTTL).UnixNano()
+			s.cachedPtr.Store(&cached)
 		}
 		if s.inFlight == flight {
 			s.inFlight = nil
@@ -266,7 +340,7 @@ func waitForFlight(ctx context.Context, flight *inFlightEval) readyEval {
 	case <-ctx.Done():
 		return readyEval{
 			statusCode: http.StatusServiceUnavailable,
-			resp:       ReadinessResponse{Status: "unready"},
+			body:       readyzUnreadyBody,
 		}
 	}
 }
@@ -282,28 +356,41 @@ func runReadinessChecks(checks []namedCheck, timeout time.Duration) readyEval {
 	wg.Wait()
 
 	results := make(map[string]ReadinessCheckResult, len(checks))
-	allReady := true
+	var failedReasons []string
 	for i, c := range checks {
 		results[c.name] = outcomes[i]
 		if outcomes[i].Status != "ready" {
-			allReady = false
+			detail := outcomes[i].Error
+			if detail == "" {
+				detail = "unready"
+			}
+			failedReasons = append(failedReasons, c.name+": "+detail)
 		}
 	}
 
 	statusCode := http.StatusOK
 	status := "ready"
-	if !allReady {
+	reason := ""
+	if len(failedReasons) > 0 {
+		slices.Sort(failedReasons)
 		statusCode = http.StatusServiceUnavailable
 		status = "unready"
+		reason = strings.Join(failedReasons, "; ")
+	}
+
+	body, err := json.Marshal(ReadinessResponse{
+		Status: status,
+		Reason: reason,
+		Checks: results,
+	})
+	if err != nil {
+		statusCode = http.StatusServiceUnavailable
+		body = readyzUnreadyBody
 	}
 
 	return readyEval{
 		statusCode: statusCode,
-		resp: ReadinessResponse{
-			Status: status,
-			Checks: results,
-		},
-		at: time.Now(),
+		body:       body,
 	}
 }
 
@@ -343,19 +430,10 @@ func runCheckBounded(check ReadinessCheck, timeout time.Duration) ReadinessCheck
 	}
 }
 
-func writeReadyzJSON(w http.ResponseWriter, r *http.Request, statusCode int, payload ReadinessResponse) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		if r == nil || r.Method != http.MethodHead {
-			_, _ = w.Write([]byte(`{"status":"unready"}`))
-		}
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
+func writeReadyzRaw(w http.ResponseWriter, r *http.Request, statusCode int, body []byte) {
+	hdr := w.Header()
+	hdr["Content-Type"] = readyzContentType
+	hdr["Cache-Control"] = readyzCacheControl
 	w.WriteHeader(statusCode)
 	if r == nil || r.Method != http.MethodHead {
 		_, _ = w.Write(body)
