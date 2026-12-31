@@ -55,6 +55,7 @@ func zapOptions(cfg *dynamic.ServersTransport, base *tls.Config) zapBackendOptio
 	opts := zapBackendOptions{baseTLS: base}
 	if cfg != nil && cfg.ForwardingTimeouts != nil {
 		opts.dialTimeout = time.Duration(cfg.ForwardingTimeouts.DialTimeout)
+		opts.responseHeaderTimeout = time.Duration(cfg.ForwardingTimeouts.ResponseHeaderTimeout)
 	}
 	return opts
 }
