@@ -1,32 +1,21 @@
-/*
-Copyright (C) 2022-2026 Hanzo AI Inc
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU Affero General Public License as published
-by the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-GNU Affero General Public License for more details.
-You should have received a copy of the GNU Affero General Public License
-along with this program. If not, see <https://www.gnu.org/licenses/>.
-*/
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hanzo AI Inc
 
 import { Button, Flex, Text } from '@traefiklabs/faency'
-import { ComponentProps, ReactNode } from 'react'
+import { type ComponentProps, type ReactNode } from 'react'
 
-type IconButtonProps = ComponentProps<typeof Button> & {
-  gap?: 1 | 2
+export type IconButtonProps = ComponentProps<typeof Button> & {
   icon: ReactNode
   text?: string
+  gap?: 1 | 2
 }
 
-export default function IconButton({ css = {}, gap = 2, icon, text, ...props }: IconButtonProps) {
+export default function IconButton({ icon, text, gap = 2, css, ...buttonProps }: IconButtonProps) {
   return (
-    <Button variant="primary" size="large" css={{ borderRadius: 0, ...css }} {...props}>
+    <Button variant="primary" size="large" css={{ borderRadius: 0, ...css }} {...buttonProps}>
       <Flex align="center" justify="between" gap={gap}>
         {icon}
-        {text && <Text css={{ color: 'currentColor', paddingTop: '1px' }}>{text}</Text>}
+        {text ? <Text css={{ color: 'currentColor', paddingTop: '1px' }}>{text}</Text> : null}
       </Flex>
     </Button>
   )
