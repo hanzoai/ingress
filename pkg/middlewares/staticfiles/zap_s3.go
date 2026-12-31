@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	ingressfabric "hanzo.ai/ingress/pkg/fabric"
@@ -27,10 +28,11 @@ import (
 )
 
 const (
-	defaultZAPPort         = "9999"
-	defaultZAPS3ServerName = "hanzo-pq-zap.internal"
-	zapS3DialTimeout       = 15 * time.Second
-	zapReadChunkSize       = 4 << 20 // 4 MiB per ranged GetObject RPC
+	defaultZAPPort            = "9999"
+	defaultZAPS3ServerName    = "hanzo-pq-zap.internal"
+	zapS3DialTimeout          = 15 * time.Second
+	zapS3ReusedAttemptTimeout = 2500 * time.Millisecond
+	zapReadChunkSize          = 4 << 20 // 4 MiB per ranged GetObject RPC
 
 	// HanzoS3Object ZAP RPC method ordinals (hanzo.ai/s3 s3/wire/object/service_zap.go).
 	zapS3GetObjectOrdinal   uint32 = 1
@@ -324,10 +326,11 @@ func loadS3ZAPTLSConfig(target zapS3Target, files zapS3TLSFiles) (*tls.Config, e
 // zapS3Client pools a Pure-PQ mTLS 1.3 HanzoS3Object ZAP (:18901) connection
 // shared across every static site backed by the same endpoint and credentials.
 type zapS3Client struct {
-	target  zapS3Target
-	tlsCfg  *tls.Config
-	authCap []byte
-	pool    *zaptransport.Pool
+	target         zapS3Target
+	tlsCfg         *tls.Config
+	authCap        []byte
+	pool           *zaptransport.Pool
+	attemptTimeout time.Duration // optional test override; defaults to zapS3ReusedAttemptTimeout
 }
 
 var (
@@ -398,6 +401,43 @@ func (c *zapS3Client) dialPooled(_ string) (zaptransport.Conn, error) {
 	return zaptransport.NewConn(tc, nil), nil
 }
 
+// isRetryableZAPS3Err reports transport errors typical of a stale, closed,
+// reset, or half-open pooled S3 ZAP socket (e.g. rotated S3 pod IP).
+func isRetryableZAPS3Err(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, zaptransport.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func (c *zapS3Client) firstAttemptTimeout(ctx context.Context) time.Duration {
+	at := c.attemptTimeout
+	if at <= 0 {
+		at = zapS3ReusedAttemptTimeout
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem <= 200*time.Millisecond {
+			return 0
+		}
+		if half := rem / 2; half < at {
+			at = half
+		}
+	}
+	return at
+}
+
 func (c *zapS3Client) call(ctx context.Context, method uint32, name string, payload []byte) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -411,6 +451,13 @@ func (c *zapS3Client) call(ctx context.Context, method uint32, name string, payl
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", errObjectStoreUnavailable, err)
 		}
+		callCtx := ctx
+		var cancel context.CancelFunc
+		if attempt == 0 {
+			if budget := c.firstAttemptTimeout(ctx); budget > 0 {
+				callCtx, cancel = context.WithTimeout(ctx, budget)
+			}
+		}
 		env := rpc.BuildRequest(rpc.Call{
 			Method:    method,
 			PromiseID: conn.NextPromiseID(),
@@ -418,9 +465,13 @@ func (c *zapS3Client) call(ctx context.Context, method uint32, name string, payl
 			Cap:       c.authCap,
 			Payload:   payload,
 		})
-		resp, err := conn.CallContext(ctx, env)
+		resp, err := conn.CallContext(callCtx, env)
+		if cancel != nil {
+			cancel()
+		}
 		if err != nil {
-			if conn.IsClosed() || errors.Is(err, zaptransport.ErrClosed) {
+			attemptTimedOut := attempt == 0 && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded)
+			if conn.IsClosed() || isRetryableZAPS3Err(err) || attemptTimedOut {
 				c.pool.Evict(c.target.addr, conn)
 				_ = conn.Close()
 				if attempt == 0 && ctx.Err() == nil {

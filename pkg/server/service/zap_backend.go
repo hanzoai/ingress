@@ -105,14 +105,16 @@ const (
 
 	defaultZAPPort = "9999"
 
-	defaultZapDialTimeout    = 10 * time.Second
-	defaultZapReadTimeout    = 30 * time.Second
-	defaultZapWriteTimeout   = 10 * time.Second
-	defaultZapProbeTimeout   = 2 * time.Second
-	defaultZapFabricReuseTTL = 5 * time.Minute
-	defaultZapMaxIdleConns   = 128
-	zapConnReadBufSize       = 16 << 10
-	zapTCPBufBytes           = 4 << 20
+	defaultZapDialTimeout            = 10 * time.Second
+	defaultZapReadTimeout            = 30 * time.Second
+	defaultZapWriteTimeout           = 10 * time.Second
+	defaultZapProbeTimeout           = 5 * time.Second
+	defaultZapReusedProbeReadTimeout = 1500 * time.Millisecond
+	defaultZapFabricReuseTTL         = 5 * time.Minute
+	defaultZapMaxIdleConns           = 128
+	zapConnReadBufSize               = 16 << 10
+	zapTCPBufBytes                   = 4 << 20
+	zapTCPKeepAlivePeriod            = 15 * time.Second
 )
 
 // defaultMaxZapBodyBytes bounds the request body buffered in one native binary
@@ -177,9 +179,10 @@ type zapBackendRoundTripper struct {
 	cryptoPolicy     zapCryptoPolicy // Default strict Pure-PQ; opt in via HANZO_ALLOW_HYBRID_CRYPTO / HANZO_ALLOW_LEGACY_CRYPTO
 	tlsConfig        *tls.Config     // Hardened TLS 1.3 config (Pure-PQ by default; P-256 always banned)
 	initErr          error           // fail-closed error if TLS/protocol validation failed (applies to ZAP requests)
-	maxBody          int64
-	dialTimeout      time.Duration
-	nativeClients    sync.Map // host:port -> *pqNativeZapTransport (ONLY ZAP transport)
+	maxBody               int64
+	dialTimeout           time.Duration
+	responseHeaderTimeout time.Duration
+	nativeClients         sync.Map // host:port -> *pqNativeZapTransport (ONLY ZAP transport)
 }
 
 func (z *zapBackendRoundTripper) initPortSets() {
@@ -195,8 +198,9 @@ func (z *zapBackendRoundTripper) initPortSets() {
 }
 
 type zapBackendOptions struct {
-	baseTLS     *tls.Config
-	dialTimeout time.Duration
+	baseTLS               *tls.Config
+	dialTimeout           time.Duration
+	responseHeaderTimeout time.Duration
 }
 
 // newZapBackendRoundTripper wraps next so every zap*:// backend URL and
@@ -264,8 +268,9 @@ func newZapBackendRoundTripper(next http.RoundTripper, options ...zapBackendOpti
 		cryptoPolicy:     cryptoPolicy,
 		tlsConfig:        tlsCfg,
 		initErr:          initErr,
-		maxBody:          parseMaxBody(firstNonEmptyEnv(zapMaxBodyEnv, ingressZapMaxBodyEnv)),
-		dialTimeout:      opts.dialTimeout,
+		maxBody:               parseMaxBody(firstNonEmptyEnv(zapMaxBodyEnv, ingressZapMaxBodyEnv)),
+		dialTimeout:           opts.dialTimeout,
+		responseHeaderTimeout: opts.responseHeaderTimeout,
 	}
 	rt.portsOnce.Do(rt.initPortSets)
 	return rt
@@ -976,10 +981,25 @@ func (z *zapBackendRoundTripper) nativeTransportFor(addr string) *pqNativeZapTra
 		return v.(*pqNativeZapTransport)
 	}
 	t := newPQNativeZapTransportWithPolicy(addr, z.tlsConfig, z.maxBody, z.cryptoPolicy)
-	// A shorter configured dial budget covers the fabric and the PQ handshake.
-	// Zero or a longer HTTP timeout must not remove the native upper bound.
-	if z.dialTimeout > 0 && z.dialTimeout < t.dialTimeout {
-		t.dialTimeout = z.dialTimeout
+	// Honor configured serversTransport.forwardingTimeouts.dialTimeout (capped
+	// by defaultZapDialTimeout so a huge HTTP timeout cannot disable the native
+	// upper bound). Also raise probeTimeout to at least dialTimeout (capped by
+	// defaultZapDialTimeout) so short probes do not chop an explicitly configured
+	// dialTimeout (e.g. 5s on dds-fabric) during cross-node PQ handshakes.
+	if z.dialTimeout > 0 {
+		if z.dialTimeout < t.dialTimeout {
+			t.dialTimeout = z.dialTimeout
+		}
+		if z.dialTimeout > t.probeTimeout {
+			if z.dialTimeout < defaultZapDialTimeout {
+				t.probeTimeout = z.dialTimeout
+			} else {
+				t.probeTimeout = defaultZapDialTimeout
+			}
+		}
+	}
+	if z.responseHeaderTimeout > 0 && z.responseHeaderTimeout < t.readTimeout {
+		t.readTimeout = z.responseHeaderTimeout
 	}
 	actual, _ := z.nativeClients.LoadOrStore(addr, t)
 	return actual.(*pqNativeZapTransport)
@@ -991,6 +1011,8 @@ func tuneZapTCP(nc net.Conn) {
 		return
 	}
 	_ = tc.SetNoDelay(true)
+	_ = tc.SetKeepAlive(true)
+	_ = tc.SetKeepAlivePeriod(zapTCPKeepAlivePeriod)
 	_ = tc.SetReadBuffer(zapTCPBufBytes)
 	_ = tc.SetWriteBuffer(zapTCPBufBytes)
 }

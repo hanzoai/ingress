@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	gwedge "github.com/hanzoai/gateway/v2/edge"
@@ -74,10 +75,11 @@ type pqNativeZapTransport struct {
 	tlsConfig    *tls.Config
 	cryptoPolicy zapCryptoPolicy
 	wrapPQ       *wrapPQConfig // optional lux.network/zap WrapPQ handshake config
-	dialTimeout  time.Duration
-	readTimeout  time.Duration
-	probeTimeout time.Duration
-	writeTimeout time.Duration
+	dialTimeout       time.Duration
+	readTimeout       time.Duration
+	reusedReadTimeout time.Duration // optional test/override cap for first-frame read on a reused pooled socket
+	probeTimeout      time.Duration
+	writeTimeout      time.Duration
 	maxIdleConns int
 	maxBody      int64
 
@@ -221,6 +223,11 @@ func (t *pqNativeZapTransport) dial(ctx context.Context) (net.Conn, error) {
 }
 
 func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooledConn, error) {
+	pc, _, err := t.acquireConnWithState(ctx)
+	return pc, err
+}
+
+func (t *pqNativeZapTransport) acquireConnWithState(ctx context.Context) (*nativePQPooledConn, bool, error) {
 	for {
 		t.mu.Lock()
 		n := len(t.idle)
@@ -233,11 +240,15 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 		t.idle = t.idle[:n-1]
 		t.mu.Unlock()
 		if !zapExpired(pc.reuseUntil) {
-			return pc, nil
+			return pc, true, nil
 		}
 		t.abortConn(pc)
 	}
+	pc, err := t.dialFreshConn(ctx)
+	return pc, false, err
+}
 
+func (t *pqNativeZapTransport) dialFreshConn(ctx context.Context) (*nativePQPooledConn, error) {
 	until := zapReuseUntil(t.addr)
 	if !until.IsZero() {
 		var cancel context.CancelFunc
@@ -302,6 +313,65 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 	}, nil
 }
 
+// isIdempotentZapReq reports whether req can be safely retried once on a
+// fresh connection if a reused pooled socket fails before any response frame
+// arrives. Only body-less GET, HEAD, and OPTIONS qualify; POST/PUT/PATCH/DELETE
+// and bodied requests are never replayed after bytes touch the wire.
+func isIdempotentZapReq(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	switch req.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+	default:
+		return false
+	}
+	return req.Body == nil || req.Body == http.NoBody || req.ContentLength == 0
+}
+
+// isRetryableZapDeadPeerErr reports transport-layer errors characteristic of a
+// stale/closed/reset/half-open pooled ZAP socket (e.g. rotated pod IP during a
+// rolling upgrade). Caller context cancellation/expiry is never retried.
+func isRetryableZapDeadPeerErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// reusedAttemptReadCap bounds the first-frame read on a reused pooled socket
+// so a silently blackholed peer fails fast and leaves budget for a fresh retry
+// without shortening slow legitimate non-probe API/SSE GETs.
+func (t *pqNativeZapTransport) reusedAttemptReadCap(ctx context.Context, req *http.Request) time.Duration {
+	if t.reusedReadTimeout > 0 {
+		return t.reusedReadTimeout
+	}
+	if zapShortProbe(req) {
+		capDur := defaultZapReusedProbeReadTimeout
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl)
+			if rem <= 200*time.Millisecond {
+				return 0
+			}
+			if half := rem / 2; half < capDur {
+				capDur = half
+			}
+		}
+		return capDur
+	}
+	return 0
+}
+
 func (t *pqNativeZapTransport) releaseConn(pc *nativePQPooledConn) {
 	t.mu.Lock()
 	if len(t.idle) >= t.maxIdleConns || zapExpired(pc.reuseUntil) {
@@ -328,7 +398,7 @@ func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request)
 	}
 
 	start := time.Now()
-	pc, err := t.acquireConn(ctx)
+	pc, reused, err := t.acquireConnWithState(ctx)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			path := ""
@@ -352,7 +422,7 @@ func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request)
 	// once before any wire bytes are written, never retrying a dispatched frame.
 	if zapExpired(pc.reuseUntil) {
 		t.abortConn(pc)
-		pc, err = t.acquireConn(ctx)
+		pc, reused, err = t.acquireConnWithState(ctx)
 		if err != nil {
 			if trace != nil && trace.WroteRequest != nil {
 				trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
@@ -377,9 +447,13 @@ func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request)
 		t.releaseConn(pc)
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { abortZapConn(pc.c) })
+
+	idempotent := isIdempotentZapReq(req)
+	var stop func() bool
 	fail := func(err error) (*http.Response, error) {
-		stop()
+		if stop != nil {
+			stop()
+		}
 		t.abortConn(pc)
 		if ctx.Err() != nil {
 			cause := context.Cause(ctx)
@@ -392,41 +466,106 @@ func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request)
 		return nil, err
 	}
 
-	pc.wbuf = pc.wbuf[:0]
-	pc.wbuf = binary.BigEndian.AppendUint32(pc.wbuf, uint32(len(wireBytes)))
-	pc.wbuf = append(pc.wbuf, wireBytes...)
+	for attempt := 0; attempt < 2; attempt++ {
+		canRetry := attempt == 0 && reused && idempotent
+		conn := pc.c
+		stop = context.AfterFunc(ctx, func() { abortZapConn(conn) })
 
-	if t.writeTimeout > 0 {
-		wd := time.Now().Add(t.writeTimeout)
-		if d, ok := ctx.Deadline(); ok && d.Before(wd) {
-			wd = d
-		}
-		_ = pc.c.SetWriteDeadline(wd)
-	}
-	_, err = pc.c.Write(pc.wbuf)
-	if trace != nil {
-		if err == nil && trace.WroteHeaders != nil {
-			trace.WroteHeaders()
-		}
-		if trace.WroteRequest != nil {
-			trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
-		}
-	}
-	if err != nil {
-		return fail(fmt.Errorf("zap-native: write request: %w", err))
-	}
+		pc.wbuf = pc.wbuf[:0]
+		pc.wbuf = binary.BigEndian.AppendUint32(pc.wbuf, uint32(len(wireBytes)))
+		pc.wbuf = append(pc.wbuf, wireBytes...)
 
-	if t.readTimeout > 0 {
-		rd := time.Now().Add(t.readTimeout)
-		if d, ok := ctx.Deadline(); ok && d.Before(rd) {
+		if t.writeTimeout > 0 {
+			wd := time.Now().Add(t.writeTimeout)
+			if d, ok := ctx.Deadline(); ok && d.Before(wd) {
+				wd = d
+			}
+			_ = pc.c.SetWriteDeadline(wd)
+		}
+		_, err = pc.c.Write(pc.wbuf)
+		if err != nil {
+			if canRetry && ctx.Err() == nil && isRetryableZapDeadPeerErr(err) {
+				stop()
+				t.abortConn(pc)
+				log.Warn().Err(err).Str("backend", t.addr).Str("host", req.Host).Dur("elapsed", time.Since(start)).Msg("zap-native: dead pooled connection on write, evicting and redialing fresh")
+				pc, err = t.dialFreshConn(ctx)
+				if err != nil {
+					if !errors.Is(err, context.Canceled) {
+						log.Warn().Err(err).Str("backend", t.addr).Str("host", req.Host).Dur("elapsed", time.Since(start)).Msg("zap-native: redial after dead pooled write failed")
+					}
+					return nil, fmt.Errorf("zap-native: redial %s: %w", t.addr, err)
+				}
+				reused = false
+				continue
+			}
+			if trace != nil && trace.WroteRequest != nil {
+				trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+			}
+			return fail(fmt.Errorf("zap-native: write request: %w", err))
+		}
+		if !canRetry && trace != nil {
+			if trace.WroteHeaders != nil {
+				trace.WroteHeaders()
+			}
+			if trace.WroteRequest != nil {
+				trace.WroteRequest(httptrace.WroteRequestInfo{Err: nil})
+			}
+		}
+
+		var rd time.Time
+		if t.readTimeout > 0 {
+			rd = time.Now().Add(t.readTimeout)
+		}
+		if d, ok := ctx.Deadline(); ok && (rd.IsZero() || d.Before(rd)) {
 			rd = d
 		}
-		_ = pc.c.SetReadDeadline(rd)
-	}
+		if canRetry {
+			if capDur := t.reusedAttemptReadCap(ctx, req); capDur > 0 {
+				cd := time.Now().Add(capDur)
+				if rd.IsZero() || cd.Before(rd) {
+					rd = cd
+				}
+			}
+		}
+		if !rd.IsZero() {
+			_ = pc.c.SetReadDeadline(rd)
+		}
 
-	pc.rbuf, err = readZapFrameInto(pc.br, pc.rbuf)
-	if err != nil {
-		return fail(fmt.Errorf("zap-native: read response: %w", err))
+		pc.rbuf, err = readZapFrameInto(pc.br, pc.rbuf)
+		if err != nil {
+			if canRetry && ctx.Err() == nil && isRetryableZapDeadPeerErr(err) {
+				stop()
+				t.abortConn(pc)
+				log.Warn().Err(err).Str("backend", t.addr).Str("host", req.Host).Dur("elapsed", time.Since(start)).Msg("zap-native: dead pooled connection on read, evicting and redialing fresh")
+				pc, err = t.dialFreshConn(ctx)
+				if err != nil {
+					if !errors.Is(err, context.Canceled) {
+						log.Warn().Err(err).Str("backend", t.addr).Str("host", req.Host).Dur("elapsed", time.Since(start)).Msg("zap-native: redial after dead pooled read failed")
+					}
+					return nil, fmt.Errorf("zap-native: redial %s: %w", t.addr, err)
+				}
+				reused = false
+				continue
+			}
+			if canRetry && trace != nil {
+				if trace.WroteHeaders != nil {
+					trace.WroteHeaders()
+				}
+				if trace.WroteRequest != nil {
+					trace.WroteRequest(httptrace.WroteRequestInfo{Err: nil})
+				}
+			}
+			return fail(fmt.Errorf("zap-native: read response: %w", err))
+		}
+		if canRetry && trace != nil {
+			if trace.WroteHeaders != nil {
+				trace.WroteHeaders()
+			}
+			if trace.WroteRequest != nil {
+				trace.WroteRequest(httptrace.WroteRequestInfo{Err: nil})
+			}
+		}
+		break
 	}
 	respMsg, err := zaplib.Parse(pc.rbuf)
 	if err != nil {
