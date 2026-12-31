@@ -3,7 +3,7 @@
 // Shadow proof: drives the REAL Pure-PQ ZAP (:18901) object-store origin
 // against a real Hanzo S3 server serving a real static bundle. Run with:
 //
-//	S3_ENDPOINT=zap+pq://127.0.0.1:18901 \
+//	S3_ENDPOINT=zap://127.0.0.1:18901 \
 //	AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
 //	S3_ZAP_TLS_DIR=/certs/hanzo-pq-zap \
 //	BUNDLE_DIR=/path/to/out \

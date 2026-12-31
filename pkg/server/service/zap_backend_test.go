@@ -1483,3 +1483,87 @@ func TestZapBackendRoundTripper_P256StrictlyBannedEvenUnderHybridAndLegacyOptIn(
 		_ = types.FileOrContent("")
 	})
 }
+
+// TestZapCanonicalSchemeAndBackendsParsing verifies that canonical zap://
+// (alongside cutover aliases) parses with isPQ=true, isPurePQ=true,
+// isNative=true, populates ZAP_BACKENDS allowlists for zap://cloud.zt:9653,
+// and forces NextProtos: nil on Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65).
+func TestZapCanonicalSchemeAndBackendsParsing(t *testing.T) {
+	for _, raw := range []string{
+		"zap://cloud.zt:9653",
+		"zap+pq://cloud.zt:9653",
+		"zap+purepq://cloud.zt:9653",
+		"zap+native+pq://cloud.zt:9653",
+		"zap+native://cloud.zt:9653",
+	} {
+		addr, isPQ, isPurePQ, isNative := parseZapBackendSpec(raw)
+		if addr != "cloud.zt:9653" || !isPQ || !isPurePQ || !isNative {
+			t.Fatalf("parseZapBackendSpec(%q) = (%q, pq=%v, purePQ=%v, native=%v), want (cloud.zt:9653, true, true, true)",
+				raw, addr, isPQ, isPurePQ, isNative)
+		}
+	}
+
+	t.Setenv(zapBackendEnv, "zap://cloud.zt:9653")
+	rt, ok := newZapBackendRoundTripper(http.DefaultTransport).(*zapBackendRoundTripper)
+	if !ok {
+		t.Fatal("expected *zapBackendRoundTripper")
+	}
+	if _, ok := rt.allowlist["cloud.zt:9653"]; !ok {
+		t.Fatalf("ZAP_BACKENDS=zap://cloud.zt:9653 missing from allowlist: %+v", rt.allowlist)
+	}
+	if !rt.matchPort("10.0.0.42:9653") {
+		t.Fatalf("ZAP_BACKENDS=zap://cloud.zt:9653 missing port 9653 in allowPorts: %+v", rt.allowPorts)
+	}
+
+	// Prove zap:// forces NextProtos: nil even when base TLS config offers HTTP ALPNs.
+	dir := t.TempDir()
+	_, cliCertFile, cliKeyFile, caPool, srvPair := genZapMLDSA65PKI(t, dir)
+	cliPair, err := tls.LoadX509KeyPair(cliCertFile, cliKeyFile)
+	if err != nil {
+		t.Fatalf("load client pair: %v", err)
+	}
+	var gotALPN atomic.Value
+	var gotCurve atomic.Uint32
+	srvTLS := zaptransport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{srvPair},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		NextProtos:   []string{"h2", "http/1.1"},
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			gotALPN.Store(cs.NegotiatedProtocol)
+			gotCurve.Store(uint32(cs.CurveID))
+			return nil
+		},
+	})
+	pqAddr, _, stop := startNativeBinaryZapTestServer(t, srvTLS, func(op gwedge.OpRequest) gwedge.OpResponse {
+		return gwedge.OpResponse{Status: http.StatusOK, Payload: []byte("ok:" + op.OpID)}
+	})
+	defer stop()
+
+	directRT := &zapBackendRoundTripper{
+		next: http.DefaultTransport,
+		tlsConfig: &tls.Config{
+			RootCAs:      caPool,
+			Certificates: []tls.Certificate{cliPair},
+			NextProtos:   []string{"h2", "http/1.1"},
+		},
+	}
+	defer directRT.CloseIdleConnections()
+
+	req, _ := http.NewRequest(http.MethodGet, "zap://"+pqAddr+"/readyz", nil)
+	resp, err := directRT.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("zap:// RoundTrip: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "ok:GET /readyz" {
+		t.Fatalf("zap:// resp = (%d, %q), want (200, ok:GET /readyz)", resp.StatusCode, body)
+	}
+	if alpn, _ := gotALPN.Load().(string); alpn != "" {
+		t.Fatalf("zap:// negotiated ALPN = %q, want empty (NextProtos: nil)", alpn)
+	}
+	if tls.CurveID(gotCurve.Load()) != tls.MLKEM1024 {
+		t.Fatalf("zap:// negotiated curve = %v, want MLKEM1024", tls.CurveID(gotCurve.Load()))
+	}
+}

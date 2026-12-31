@@ -115,28 +115,37 @@ type zapS3Target struct {
 }
 
 // parseS3ZAPEndpoint validates and normalizes an S3_ENDPOINT / S3_ZAP_ENDPOINT
-// entry exclusively to Pure-PQ mTLS 1.3 ZAP (:18901 / :18911). Explicit HTTP,
-// HTTPS, plaintext zap://, and non-Pure-PQ zap+tls:// schemes are refused
-// fail-closed. Legacy HTTP ZT names (s3-http.zt, s3-ha.zt) map to zt://s3, and
-// legacy HTTP S3 ports (:9000, :9005) rewrite to :18901 (:18911 for s3-archive).
+// entry exclusively to Pure-PQ mTLS 1.3 ZAP (:18901 / :18911). Canonical zap://
+// and cutover aliases (zap+pq://, zap+purepq://, zap+native+pq://,
+// zap+native://) all dial Pure-PQ mTLS 1.3 (ML-KEM-1024 + ML-DSA-65)
+// fail-closed. Explicit HTTP, HTTPS, legacy ZAP-HTTP, and non-Pure-PQ
+// zap+tls:// schemes are refused fail-closed. Legacy HTTP ZT names (s3-http.zt,
+// s3-ha.zt) map to zt://s3, and legacy HTTP S3 ports (:9000, :9005) rewrite to
+// :18901 (:18911 for s3-archive).
 func parseS3ZAPEndpoint(raw string) (zapS3Target, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return zapS3Target{}, errors.New("s3 zap: empty endpoint")
 	}
 	lower := strings.ToLower(s)
-	switch {
-	case strings.HasPrefix(lower, "http://"),
-		strings.HasPrefix(lower, "https://"),
-		strings.HasPrefix(lower, "zt+http://"),
-		strings.HasPrefix(lower, "zt+https://"),
-		strings.HasPrefix(lower, "http+zt://"),
-		strings.HasPrefix(lower, "https+zt://"):
-		return zapS3Target{}, fmt.Errorf("s3 zap: HTTP S3 endpoint %q forbidden; use Pure-PQ ZAP (:18901): %w", s, zaptransport.ErrPurePQRequired)
-	case strings.HasPrefix(lower, "zap://"):
-		return zapS3Target{}, fmt.Errorf("s3 zap: plaintext endpoint %q forbidden; use Pure-PQ ZAP (:18901): %w", s, zaptransport.ErrPurePQRequired)
-	case strings.HasPrefix(lower, "zap+tls://"):
-		return zapS3Target{}, fmt.Errorf("s3 zap: non-pure-PQ endpoint %q forbidden; use Pure-PQ ZAP (:18901): %w", s, zaptransport.ErrPurePQRequired)
+	var addr string
+	if idx := strings.Index(lower, "://"); idx >= 0 {
+		scheme := lower[:idx]
+		switch scheme {
+		case "http", "https", "zt+http", "zt+https", "http+zt", "https+zt":
+			return zapS3Target{}, fmt.Errorf("s3 zap: HTTP S3 endpoint %q forbidden; use Pure-PQ ZAP (zap://<host>:18901): %w", s, zaptransport.ErrPurePQRequired)
+		case "zap+tls":
+			return zapS3Target{}, fmt.Errorf("s3 zap: non-pure-PQ endpoint %q forbidden; use Pure-PQ ZAP (zap://<host>:18901): %w", s, zaptransport.ErrPurePQRequired)
+		case "zap", "zap+pq", "zap+purepq", "zap+native+pq", "zap+native",
+			"zt", "zap+zt", "zt+zap", "zap+pq+zt", "zt+zap+pq",
+			"zap+purepq+zt", "zt+zap+purepq", "zap+native+pq+zt", "zt+zap+native+pq",
+			"zap+native+zt", "zt+zap+native":
+			addr = strings.TrimRight(s[idx+3:], "/")
+		default:
+			return zapS3Target{}, fmt.Errorf("s3 zap: unsupported endpoint scheme %q; use Pure-PQ ZAP (zap://<host>:18901): %w", s, zaptransport.ErrPurePQRequired)
+		}
+	} else {
+		addr = strings.TrimRight(s, "/")
 	}
 
 	if svc, ok := ingressfabric.ServiceName(s); ok {
@@ -148,16 +157,6 @@ func parseS3ZAPEndpoint(raw string) (zapS3Target, error) {
 			normSvc = "s3-archive"
 		}
 		return zapS3Target{addr: "zt://" + normSvc, ztService: normSvc}, nil
-	}
-
-	var addr string
-	switch {
-	case strings.HasPrefix(lower, "zap+purepq://"):
-		addr = strings.TrimRight(s[len("zap+purepq://"):], "/")
-	case strings.HasPrefix(lower, "zap+pq://"):
-		addr = strings.TrimRight(s[len("zap+pq://"):], "/")
-	default:
-		addr = strings.TrimRight(s, "/")
 	}
 	if addr == "" {
 		return zapS3Target{}, fmt.Errorf("s3 zap: missing host:port in %q", raw)

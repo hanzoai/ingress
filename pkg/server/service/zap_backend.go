@@ -47,7 +47,7 @@ import (
 )
 
 // zapBackendEnv is the env var that lists ZAP backend host:port (or
-// zap+pq://host:port) targets, comma-separated.
+// zap://host:port) targets, comma-separated.
 const zapBackendEnv = "ZAP_BACKENDS"
 
 // zapMaxBodyEnv overrides the per-request body cap (bytes) buffered for a
@@ -314,7 +314,7 @@ func checkBackendRequirePQ(scheme, host string, requirePQ, denyLoopbackHTTP bool
 		!denyLoopbackHTTP && isLoopbackBackendHost(host) {
 		return nil
 	}
-	return fmt.Errorf("%w: scheme=%q host=%q (use zap+pq:// / zap+native+pq:// or PQ https://)", ErrPlaintextHTTPForbidden, scheme, host)
+	return fmt.Errorf("%w: scheme=%q host=%q (use zap:// or PQ https://)", ErrPlaintextHTTPForbidden, scheme, host)
 }
 
 func (z *zapBackendRoundTripper) enforceRequirePQ(req *http.Request) error {
