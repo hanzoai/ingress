@@ -17,11 +17,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vulcand/oxy/v2/utils"
-	"hanzo.ai/ttl"
 	lua "github.com/yuin/gopher-lua"
 	"golang.org/x/time/rate"
 	"hanzo.ai/ingress/pkg/config/dynamic"
 	"hanzo.ai/ingress/pkg/testhelpers"
+	"hanzo.ai/ttl"
 )
 
 const delta float64 = 1e-10
@@ -552,8 +552,11 @@ func TestKVRateLimit(t *testing.T) {
 }
 
 type mockKVClient struct {
-	ttl  time.Duration
-	keys *ttl.Cache[string, []string]
+	ttl        time.Duration
+	keys       *ttl.Cache[string, []string]
+	lastDoArgs []any
+	doResult   []any
+	evalCalled bool
 }
 
 func newMockKVClient(ttlSec int) KVClient {
@@ -567,7 +570,19 @@ func newMockKVClient(ttlSec int) KVClient {
 	}
 }
 
+func (m *mockKVClient) Do(ctx context.Context, args ...any) *kv.Cmd {
+	m.lastDoArgs = append([]any(nil), args...)
+	cmd := kv.NewCmd(ctx, args...)
+	if m.doResult != nil {
+		cmd.SetVal(m.doResult)
+	} else {
+		cmd.SetVal([]any{"true", "0", "0"})
+	}
+	return cmd
+}
+
 func (m *mockKVClient) EvalSha(ctx context.Context, _ string, keys []string, args ...any) *kv.Cmd {
+	m.evalCalled = true
 	state := lua.NewState()
 	defer state.Close()
 
@@ -682,4 +697,95 @@ func computeMinCount(wantCount int) int {
 	}
 
 	return wantCount * 95 / 100
+}
+
+func TestIsZAPEndpoint(t *testing.T) {
+	assert.True(t, isZAPEndpoint("zap+pq://127.0.0.1:9182"))
+	assert.True(t, isZAPEndpoint("zap+purepq://127.0.0.1:9182/0"))
+	assert.True(t, isZAPEndpoint("zap://127.0.0.1:9182"))
+	assert.True(t, isZAPEndpoint("  ZAP+PQ://127.0.0.1:9182  "))
+	assert.False(t, isZAPEndpoint("localhost:6379"))
+	assert.False(t, isZAPEndpoint("kv://localhost:6379"))
+	assert.False(t, isZAPEndpoint(""))
+}
+
+func TestApplyRedisConfigToKVOptions(t *testing.T) {
+	dial := ptypes.Duration(2 * time.Second)
+	read := ptypes.Duration(500 * time.Millisecond)
+	write := ptypes.Duration(750 * time.Millisecond)
+
+	opts := &kv.Options{
+		Addr:     "127.0.0.1:9182",
+		Username: "url-user",
+		Password: "url-password",
+		DB:       2,
+		PoolSize: 8,
+	}
+	err := applyRedisConfigToKVOptions(t.Context(), opts, &dynamic.Redis{
+		PoolSize:       32,
+		MinIdleConns:   4,
+		MaxActiveConns: 64,
+		DialTimeout:    &dial,
+		ReadTimeout:    &read,
+		WriteTimeout:   &write,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "url-user", opts.Username)
+	assert.Equal(t, "url-password", opts.Password)
+	assert.Equal(t, 2, opts.DB)
+	assert.Equal(t, 32, opts.PoolSize)
+	assert.Equal(t, 4, opts.MinIdleConns)
+	assert.Equal(t, 64, opts.MaxActiveConns)
+	assert.Equal(t, 2*time.Second, opts.DialTimeout)
+	assert.Equal(t, 500*time.Millisecond, opts.ReadTimeout)
+	assert.Equal(t, 750*time.Millisecond, opts.WriteTimeout)
+}
+
+func TestKVLimiterNativeZAPRateLimit(t *testing.T) {
+	t.Run("string tuple reply", func(t *testing.T) {
+		mock := &mockKVClient{
+			doResult: []any{"true", "1250", "4"},
+		}
+		lim := &kvLimiter{
+			rate:               rate.Limit(100),
+			burst:              10,
+			maxDelay:           5 * time.Millisecond,
+			ttl:                2,
+			client:             mock,
+			useNativeRateLimit: true,
+		}
+
+		delay, ok, err := lim.Allow(t.Context(), "rl:127.0.0.1")
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, 1250*time.Microsecond, delay)
+		assert.False(t, mock.evalCalled, "native ZAP rate limit must not invoke Lua Eval/EvalSha")
+		require.Len(t, mock.lastDoArgs, 7)
+		assert.Equal(t, "RATELIMIT", mock.lastDoArgs[0])
+		assert.Equal(t, kvPrefix+"rl:127.0.0.1", mock.lastDoArgs[1])
+		assert.InDelta(t, float64(100)/1000000, mock.lastDoArgs[2], delta)
+		assert.Equal(t, int64(10), mock.lastDoArgs[3])
+		assert.Equal(t, 2, mock.lastDoArgs[4])
+		assert.Equal(t, int64(5000), mock.lastDoArgs[6])
+	})
+
+	t.Run("native TLV typed reply", func(t *testing.T) {
+		mock := &mockKVClient{
+			doResult: []any{true, float64(250), float64(9)},
+		}
+		lim := &kvLimiter{
+			rate:               rate.Limit(50),
+			burst:              5,
+			maxDelay:           10 * time.Millisecond,
+			ttl:                2,
+			client:             mock,
+			useNativeRateLimit: true,
+		}
+
+		delay, ok, err := lim.Allow(t.Context(), "rl:10.0.0.1")
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, 250*time.Microsecond, delay)
+		assert.False(t, mock.evalCalled)
+	})
 }
