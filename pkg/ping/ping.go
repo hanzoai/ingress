@@ -27,7 +27,7 @@ func (h *Handler) SetDefaults() {
 // non 200 responses once ctx is canceled (e.g. on SIGTERM/SIGINT).
 func (h *Handler) WithContext(ctx context.Context) {
 	context.AfterFunc(ctx, func() {
-		h.draining.Store(true)
+		h.MarkDraining()
 		h.terminating.Store(true)
 	})
 }
@@ -36,6 +36,9 @@ func (h *Handler) WithContext(ctx context.Context) {
 // altering /ping liveness responses.
 func (h *Handler) MarkDraining() {
 	h.draining.Store(true)
+	if s := h.ready.Load(); s != nil {
+		s.cachedPtr.Store(nil)
+	}
 }
 
 // IsDraining reports whether the handler is draining.

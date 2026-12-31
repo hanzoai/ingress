@@ -364,3 +364,239 @@ func TestReadyzRegisterZTCtrlFromEnv(t *testing.T) {
 		t.Fatalf("missing check %q in %+v", ZTCtrlCheckName, body.Checks)
 	}
 }
+
+type stubZTRouterReporter struct {
+	ready atomic.Bool
+	err   string
+}
+
+func (s *stubZTRouterReporter) ZTRouterReady(_ context.Context) error {
+	if s.ready.Load() {
+		return nil
+	}
+	return errors.New(s.err)
+}
+
+func TestReadyzEmbeddedZTRouterLifecycle(t *testing.T) {
+	router := &stubZTRouterReporter{err: "no active edge forwarder: controller link pending"}
+	h := &Handler{}
+	h.SetDefaults()
+	h.SetReadinessCacheTTL(0)
+	h.RegisterZTController(stubZTReporter{err: nil})
+	h.RegisterZTRouter(router)
+
+	// Cold start: ZT router forwarders not yet registered -> /readyz 503 with reason, /ping 200.
+	coldRec := httptest.NewRecorder()
+	h.ServeHTTP(coldRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if coldRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("cold-start /readyz status = %d, want 503 (body=%s)", coldRec.Code, coldRec.Body.String())
+	}
+	coldBody := decodeReadyz(t, coldRec)
+	if coldBody.Status != "unready" {
+		t.Fatalf("cold-start status = %q, want unready", coldBody.Status)
+	}
+	if !strings.Contains(coldBody.Reason, ZTRouterCheckName) || !strings.Contains(coldBody.Reason, "no active edge forwarder") {
+		t.Fatalf("cold-start reason = %q, want %q and failure detail", coldBody.Reason, ZTRouterCheckName)
+	}
+	if chk, ok := coldBody.Checks[ZTRouterCheckName]; !ok || chk.Status != "unready" {
+		t.Fatalf("cold-start check %q = %+v (present=%v), want unready", ZTRouterCheckName, chk, ok)
+	}
+	if chk, ok := coldBody.Checks[ZTCtrlCheckName]; !ok || chk.Status != "ready" {
+		t.Fatalf("zt_controller check must coexist independently with zt_router: %+v (present=%v)", chk, ok)
+	}
+
+	pingRec := httptest.NewRecorder()
+	h.ServeHTTP(pingRec, httptest.NewRequest(http.MethodGet, "/ping", nil))
+	if pingRec.Code != http.StatusOK {
+		t.Fatalf("cold-start /ping status = %d, want 200", pingRec.Code)
+	}
+
+	// ZT router connects and registers edge forwarders -> /readyz flips to 200.
+	router.ready.Store(true)
+	readyRec := httptest.NewRecorder()
+	h.ServeHTTP(readyRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if readyRec.Code != http.StatusOK {
+		t.Fatalf("warm /readyz status = %d, want 200 (body=%s)", readyRec.Code, readyRec.Body.String())
+	}
+	readyBody := decodeReadyz(t, readyRec)
+	if readyBody.Status != "ready" || readyBody.Reason != "" {
+		t.Fatalf("warm body = %+v, want status=ready reason empty", readyBody)
+	}
+
+	// MarkDraining flips /readyz to 503 immediately even while ZT router is healthy.
+	h.SetReadinessCacheTTL(5 * time.Second)
+	warmCache := httptest.NewRecorder()
+	h.ServeHTTP(warmCache, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if warmCache.Code != http.StatusOK {
+		t.Fatalf("cached warm /readyz status = %d, want 200", warmCache.Code)
+	}
+
+	h.MarkDraining()
+	drainRec := httptest.NewRecorder()
+	h.ServeHTTP(drainRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if drainRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("draining /readyz status = %d, want 503 (body=%s)", drainRec.Code, drainRec.Body.String())
+	}
+	drainBody := decodeReadyz(t, drainRec)
+	if drainBody.Status != "draining" || drainBody.Reason != "draining" {
+		t.Fatalf("draining body = %+v, want status=draining reason=draining", drainBody)
+	}
+	pingAfterDrain := httptest.NewRecorder()
+	h.ServeHTTP(pingAfterDrain, httptest.NewRequest(http.MethodGet, "/ping", nil))
+	if pingAfterDrain.Code != http.StatusOK {
+		t.Fatalf("draining /ping status = %d, want 200", pingAfterDrain.Code)
+	}
+}
+
+func TestReadyzRegisterReadyCheckAndUnregister(t *testing.T) {
+	h := &Handler{}
+	h.SetDefaults()
+
+	h.RegisterReadyCheck("edge_forwarder", func(_ context.Context) error {
+		return errors.New("waiting for terminator bind")
+	})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz status = %d, want 503", rec.Code)
+	}
+	body := decodeReadyz(t, rec)
+	if body.Reason != "edge_forwarder: waiting for terminator bind" {
+		t.Fatalf("reason = %q, want %q", body.Reason, "edge_forwarder: waiting for terminator bind")
+	}
+
+	// Replacing with a healthy check immediately invalidates the 503 cache.
+	h.RegisterReadyCheck("edge_forwarder", func(_ context.Context) error { return nil })
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("replaced check /readyz status = %d, want 200 (body=%s)", rec2.Code, rec2.Body.String())
+	}
+
+	// Re-fail then unregister -> back to 200 ready immediately.
+	h.RegisterReadyCheck("edge_forwarder", func(_ context.Context) error { return errors.New("down") })
+	h.UnregisterReadinessCheck("edge_forwarder")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("unregistered check /readyz status = %d, want 200 (body=%s)", rec3.Code, rec3.Body.String())
+	}
+}
+
+func TestReadyzConcurrentRegisterServeAndDrain(t *testing.T) {
+	h := &Handler{}
+	h.SetDefaults()
+	h.SetReadinessCacheTTL(5 * time.Millisecond)
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	// Concurrent writers mutating registered checks.
+	for i := range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if i%2 == 0 {
+						h.RegisterReadyCheck("zt_router", func(_ context.Context) error { return nil })
+					} else {
+						h.RegisterReadyCheck("zt_forwarder", func(_ context.Context) error {
+							return errors.New("warming")
+						})
+						h.UnregisterReadinessCheck("zt_forwarder")
+					}
+				}
+			}
+		})
+	}
+
+	// Concurrent readers probing /readyz and /ping.
+	for i := range 16 {
+		wg.Go(func() {
+			reqReady := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+			reqPing := httptest.NewRequest(http.MethodGet, "/ping", nil)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					rec := httptest.NewRecorder()
+					if i%4 == 0 {
+						h.ServeHTTP(rec, reqPing)
+						if rec.Code != http.StatusOK {
+							t.Errorf("/ping returned %d, want 200", rec.Code)
+						}
+					} else {
+						h.ServeHTTP(rec, reqReady)
+						if rec.Code != http.StatusOK && rec.Code != http.StatusServiceUnavailable {
+							t.Errorf("/readyz returned unexpected %d", rec.Code)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	time.Sleep(40 * time.Millisecond)
+	h.MarkDraining()
+	time.Sleep(20 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("post-drain /readyz status = %d, want 503", rec.Code)
+	}
+	if body := decodeReadyz(t, rec); body.Status != "draining" {
+		t.Fatalf("post-drain status = %q, want draining", body.Status)
+	}
+}
+
+type discardResponseWriter struct {
+	hdr  http.Header
+	code int
+}
+
+func (d *discardResponseWriter) Header() http.Header         { return d.hdr }
+func (d *discardResponseWriter) WriteHeader(code int)        { d.code = code }
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func BenchmarkReadyzCachedHotPath(b *testing.B) {
+	h := &Handler{}
+	h.SetDefaults()
+	h.SetReadinessCacheTTL(time.Minute)
+	h.RegisterReadyCheck(ZTRouterCheckName, func(_ context.Context) error { return nil })
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	w := &discardResponseWriter{hdr: make(http.Header, 4)}
+	// Warm the lock-free cache before measuring.
+	h.ServeReadyz(w, req)
+	if w.code != http.StatusOK {
+		b.Fatalf("warm status = %d, want 200", w.code)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		h.ServeReadyz(w, req)
+	}
+}
+
+func BenchmarkReadyzDrainingHotPath(b *testing.B) {
+	h := &Handler{}
+	h.SetDefaults()
+	h.MarkDraining()
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	w := &discardResponseWriter{hdr: make(http.Header, 4)}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		h.ServeReadyz(w, req)
+	}
+}
