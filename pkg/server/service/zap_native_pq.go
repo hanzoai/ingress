@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	gwedge "github.com/hanzoai/gateway/v2/edge"
+	"github.com/rs/zerolog/log"
 	"hanzo.ai/authz"
 	ingressfabric "hanzo.ai/ingress/pkg/fabric"
 	zaplib "lux.network/zap"
@@ -199,6 +201,9 @@ func (t *pqNativeZapTransport) dial(ctx context.Context) (net.Conn, error) {
 			if c != nil {
 				_ = c.Close()
 			}
+			if err != nil && !errors.Is(err, context.Canceled) {
+				log.Warn().Err(err).Str("backend", t.addr).Msg("zap-native: background fabric dial failed after caller deadline")
+			}
 		}
 	}()
 	select {
@@ -322,8 +327,16 @@ func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request)
 		return nil, context.Cause(ctx)
 	}
 
+	start := time.Now()
 	pc, err := t.acquireConn(ctx)
 	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			path := ""
+			if req.URL != nil {
+				path = req.URL.Path
+			}
+			log.Warn().Err(err).Str("backend", t.addr).Str("host", req.Host).Str("path", path).Dur("elapsed", time.Since(start)).Msg("zap-native: dial failed")
+		}
 		return nil, fmt.Errorf("zap-native: dial %s: %w", t.addr, err)
 	}
 	trace := httptrace.ContextClientTrace(ctx)
@@ -369,8 +382,13 @@ func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request)
 		stop()
 		t.abortConn(pc)
 		if ctx.Err() != nil {
-			return nil, context.Cause(ctx)
+			cause := context.Cause(ctx)
+			if !errors.Is(cause, context.Canceled) {
+				log.Warn().Err(cause).AnErr("io_err", err).Str("backend", t.addr).Str("host", req.Host).Dur("elapsed", time.Since(start)).Msg("zap-native: request failed")
+			}
+			return nil, cause
 		}
+		log.Warn().Err(err).Str("backend", t.addr).Str("host", req.Host).Dur("elapsed", time.Since(start)).Msg("zap-native: request failed")
 		return nil, err
 	}
 
