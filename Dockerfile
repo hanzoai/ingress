@@ -25,6 +25,8 @@ COPY scripts/download-modules.sh scripts/
 COPY go.mod go.sum ./
 COPY pkg/config/dynamic/ext/ ./pkg/config/dynamic/ext/
 RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=secret,id=GIT_AUTH_TOKEN \
+    --mount=type=secret,id=package_token \
     sh scripts/download-modules.sh
 
 # Copy full source.
