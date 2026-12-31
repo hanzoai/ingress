@@ -38,6 +38,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -83,13 +84,14 @@ const (
 
 	defaultZAPPort = "9999"
 
-	defaultZapDialTimeout  = 10 * time.Second
-	defaultZapReadTimeout  = 30 * time.Second
-	defaultZapWriteTimeout = 10 * time.Second
-	defaultZapProbeTimeout = 2 * time.Second
-	defaultZapMaxIdleConns = 32
-	zapConnReadBufSize     = 16 << 10
-	zapTCPBufBytes         = 4 << 20
+	defaultZapDialTimeout    = 10 * time.Second
+	defaultZapReadTimeout    = 30 * time.Second
+	defaultZapWriteTimeout   = 10 * time.Second
+	defaultZapProbeTimeout   = 2 * time.Second
+	defaultZapFabricReuseTTL = 5 * time.Minute
+	defaultZapMaxIdleConns   = 128
+	zapConnReadBufSize       = 16 << 10
+	zapTCPBufBytes           = 4 << 20
 )
 
 // defaultMaxZapBodyBytes bounds the request body buffered in one native binary
@@ -963,13 +965,26 @@ func tuneZapTCP(nc net.Conn) {
 	_ = tc.SetWriteBuffer(zapTCPBufBytes)
 }
 
+// zapFabricReuseTTL optionally overrides defaultZapFabricReuseTTL in tests;
+// zero means defaultZapFabricReuseTTL.
+var zapFabricReuseTTL atomic.Int64
+
+func currentZapFabricReuseTTL() time.Duration {
+	if d := time.Duration(zapFabricReuseTTL.Load()); d > 0 {
+		return d
+	}
+	return defaultZapFabricReuseTTL
+}
+
 // A fabric dial pins one endpoint even after it leaves the ready set.
-// Leave five seconds of Cloud's 15s preStop for routing convergence.
-// This is an admission deadline measured from dial start, never a deadline
-// on an active response. Ordinary direct backends keep their existing policy.
+// Keep pooled *.zt connections alive for defaultZapFabricReuseTTL (5m) to
+// avoid forced ZT circuit + ML-KEM-1024/ML-DSA-65 re-handshakes while still
+// bounding stale endpoint lifetime. This is an admission deadline measured
+// from dial start, never a deadline on an active response. Ordinary direct
+// backends keep their existing unbounded policy.
 func zapReuseUntil(addr string) time.Time {
 	if ingressfabric.IsTarget(addr) {
-		return time.Now().Add(10 * time.Second)
+		return time.Now().Add(currentZapFabricReuseTTL())
 	}
 	return time.Time{}
 }

@@ -95,15 +95,26 @@ func newPQNativeZapTransport(addr string, base *tls.Config, maxBody int64) *pqNa
 	return newPQNativeZapTransportWithPolicy(addr, base, maxBody, zapCryptoPolicy{})
 }
 
+func bakePQNativeZapTLSConfig(addr string, base *tls.Config, pol zapCryptoPolicy) *tls.Config {
+	tlsCfg := zapTLSConfigForPolicy(base, pol)
+	tlsCfg.NextProtos = nil
+	if tlsCfg.ServerName == "" && !tlsCfg.InsecureSkipVerify {
+		if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
+			tlsCfg.ServerName = host
+		} else if host := strings.TrimSpace(addr); host != "" {
+			tlsCfg.ServerName = host
+		}
+	}
+	return tlsCfg
+}
+
 func newPQNativeZapTransportWithPolicy(addr string, base *tls.Config, maxBody int64, pol zapCryptoPolicy) *pqNativeZapTransport {
 	if maxBody <= 0 {
 		maxBody = defaultMaxZapBodyBytes
 	}
-	tlsCfg := zapTLSConfigForPolicy(base, pol)
-	tlsCfg.NextProtos = nil
 	return &pqNativeZapTransport{
 		addr:         addr,
-		tlsConfig:    tlsCfg,
+		tlsConfig:    bakePQNativeZapTLSConfig(addr, base, pol),
 		cryptoPolicy: pol,
 		dialTimeout:  defaultZapDialTimeout,
 		readTimeout:  defaultZapReadTimeout,
@@ -263,14 +274,9 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 		}, nil
 	}
 
-	cfg := zapTLSConfigForPolicy(t.tlsConfig, t.cryptoPolicy)
-	cfg.NextProtos = nil
-	if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
-		if host, _, err := net.SplitHostPort(t.addr); err == nil && host != "" {
-			cfg.ServerName = host
-		} else if host := strings.TrimSpace(t.addr); host != "" {
-			cfg.ServerName = host
-		}
+	cfg := t.tlsConfig
+	if cfg == nil {
+		cfg = bakePQNativeZapTLSConfig(t.addr, nil, t.cryptoPolicy)
 	}
 
 	tc := tls.Client(raw, cfg)

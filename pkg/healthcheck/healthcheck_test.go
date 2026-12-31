@@ -2,6 +2,7 @@ package healthcheck
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -651,4 +652,33 @@ func TestDecodeGRPCHealthStatus(t *testing.T) {
 
 	_, err = decodeGRPCHealthStatus([]byte{0, 0, 0})
 	require.Error(t, err)
+}
+
+func TestPurePQZAPRoundTripperReusesTLSConfig(t *testing.T) {
+	t.Parallel()
+
+	rt, ok := NewPurePQZAPRoundTripper(&tls.Config{
+		ServerName: "cloud.zt",
+		NextProtos: []string{"h2"},
+	}).(*purePQZAPHealthTransport)
+	require.True(t, ok)
+	require.NotNil(t, rt.tlsConfig)
+	assert.Nil(t, rt.tlsConfig.NextProtos)
+	assert.Equal(t, []tls.CurveID{tls.MLKEM1024}, rt.tlsConfig.CurvePreferences)
+
+	cfg1 := rt.tlsConfigForAddr("cloud.zt:9653")
+	cfg2 := rt.tlsConfigForAddr("cloud.zt:9653")
+	assert.Same(t, rt.tlsConfig, cfg1)
+	assert.Same(t, cfg1, cfg2)
+
+	rtNoSNI, ok := NewPurePQZAPRoundTripper(&tls.Config{}).(*purePQZAPHealthTransport)
+	require.True(t, ok)
+	a1 := rtNoSNI.tlsConfigForAddr("cloud.zt:9653")
+	a2 := rtNoSNI.tlsConfigForAddr("cloud.zt:9653")
+	b1 := rtNoSNI.tlsConfigForAddr("iam.zt:9653")
+	assert.Same(t, a1, a2)
+	assert.Equal(t, "cloud.zt", a1.ServerName)
+	assert.Equal(t, "iam.zt", b1.ServerName)
+	assert.NotSame(t, a1, b1)
+	assert.Nil(t, a1.NextProtos)
 }

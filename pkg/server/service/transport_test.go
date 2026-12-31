@@ -883,3 +883,46 @@ func TestKerberosRoundTripper(t *testing.T) {
 		})
 	}
 }
+
+func TestZapTransportDefaultMaxIdleConnsPerHost(t *testing.T) {
+	t.Setenv(forwardZapAddrEnv, "")
+	tm := NewTransportManager(nil)
+
+	cases := []struct {
+		name       string
+		configured int
+		want       int
+	}{
+		{name: "default_when_zero", configured: 0, want: defaultMaxIdleConnsPerHost},
+		{name: "explicit_positive", configured: 16, want: 16},
+		{name: "explicit_negative_disables_reuse", configured: -1, want: -1},
+	}
+
+	assert.Equal(t, 64, defaultMaxIdleConnsPerHost)
+
+	for _, tc := range cases {
+		for _, disableHTTP2 := range []bool{false, true} {
+			rt, err := tm.createRoundTripper(&dynamic.ServersTransport{
+				DisableHTTP2:        disableHTTP2,
+				MaxIdleConnsPerHost: tc.configured,
+			}, nil)
+			require.NoError(t, err)
+
+			backend, ok := rt.(*zapBackendRoundTripper)
+			require.True(t, ok, "expected *zapBackendRoundTripper, got %T", rt)
+			kerb, ok := backend.next.(*kerberosRoundTripper)
+			require.True(t, ok, "expected *kerberosRoundTripper, got %T", backend.next)
+
+			if disableHTTP2 {
+				ht, ok := kerb.OriginalRoundTripper.(*http.Transport)
+				require.True(t, ok, "expected *http.Transport, got %T", kerb.OriginalRoundTripper)
+				assert.Equal(t, tc.want, ht.MaxIdleConnsPerHost, "%s disableHTTP2=true", tc.name)
+			} else {
+				smart, ok := kerb.OriginalRoundTripper.(*smartRoundTripper)
+				require.True(t, ok, "expected *smartRoundTripper, got %T", kerb.OriginalRoundTripper)
+				assert.Equal(t, tc.want, smart.http2.MaxIdleConnsPerHost, "%s http2", tc.name)
+				assert.Equal(t, tc.want, smart.http.MaxIdleConnsPerHost, "%s http", tc.name)
+			}
+		}
+	}
+}

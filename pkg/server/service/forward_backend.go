@@ -88,10 +88,11 @@ type forwardBackendRoundTripper struct {
 	initErr   error       // fail-closed error if PQ TLS bundle loading failed
 
 	// nodes caches the singleton node+peer keyed by gwAddr (a sync.Map,
-	// mirroring the gateway's getOrCreateNode caching idiom). The value is
-	// a *forwardPeer once dialed; an in-flight dial is serialized by once.
-	nodes sync.Map // gwAddr -> *forwardPeer
-	once  sync.Map // gwAddr -> *sync.Once
+	// mirroring the gateway's getOrCreateNode caching idiom). peerMu
+	// serializes lazy dial and eviction so concurrent errors never leak
+	// or double-stop a zaplib.Node or race with a fresh dial.
+	nodes  sync.Map // gwAddr -> *forwardPeer
+	peerMu sync.Mutex
 }
 
 // forwardPeer is the cached, dialed result: a started ZAP node connected to
@@ -219,13 +220,37 @@ func (f *forwardBackendRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 	resp, err := peer.forwarder.RoundTrip(stripEdgeIdentity(req))
 	if err != nil {
 		// Self-heal: a Call error may mean the gateway-relay restarted and this
-		// cached connection is dead. Evict so the NEXT matched request re-dials a
-		// fresh node. This request still fails CLOSED (returns err — never falls
-		// through to net/http and never bypasses gateway auth/billing).
-		f.nodes.Delete(f.gwAddr)
-		f.once.Delete(f.gwAddr)
+		// cached connection is dead. Stop the evicted node and evict gwAddr so
+		// failed rounds never leak ephemeral TCP listeners or goroutines, and
+		// the NEXT matched request re-dials a fresh node. This request still
+		// fails CLOSED (returns err — never falls through to net/http and never
+		// bypasses gateway auth/billing).
+		f.evictPeer(peer)
 	}
 	return resp, err
+}
+
+// evictPeer removes peer from the cache if it is still the active entry for
+// gwAddr and stops its zaplib.Node so failed rounds never leak listeners or
+// goroutines. CompareAndDelete ownership guarantees concurrent failing
+// requests stop a peer at most once and never evict a newer replacement peer.
+func (f *forwardBackendRoundTripper) evictPeer(peer *forwardPeer) {
+	if peer == nil {
+		return
+	}
+	f.peerMu.Lock()
+	evicted := f.nodes.CompareAndDelete(f.gwAddr, peer)
+	f.peerMu.Unlock()
+	if evicted && peer.node != nil {
+		peer.node.Stop()
+	}
+}
+
+// CloseIdleConnections delegates to the wrapped RoundTripper if supported.
+func (f *forwardBackendRoundTripper) CloseIdleConnections() {
+	if ci, ok := f.next.(interface{ CloseIdleConnections() }); ok {
+		ci.CloseIdleConnections()
+	}
 }
 
 // stripEdgeIdentity returns req with the four PROMOTABLE identity headers
@@ -264,20 +289,19 @@ func stripEdgeIdentity(req *http.Request) *http.Request {
 }
 
 // peer returns the singleton dialed forward.Forwarder for the gateway-relay,
-// creating it exactly once. Mirrors the gateway's getOrCreateNode double-
-// check: a sync.Once per gwAddr serializes the dial; the result (success or
-// dialErr) is cached in the nodes map and reused by every later request.
+// creating it lazily and reusing it across requests.
 func (f *forwardBackendRoundTripper) peer() *forwardPeer {
 	if v, ok := f.nodes.Load(f.gwAddr); ok {
 		return v.(*forwardPeer)
 	}
-	onceVal, _ := f.once.LoadOrStore(f.gwAddr, &sync.Once{})
-	once := onceVal.(*sync.Once)
-	once.Do(func() {
-		f.nodes.Store(f.gwAddr, f.dial())
-	})
-	v, _ := f.nodes.Load(f.gwAddr)
-	return v.(*forwardPeer)
+	f.peerMu.Lock()
+	defer f.peerMu.Unlock()
+	if v, ok := f.nodes.Load(f.gwAddr); ok {
+		return v.(*forwardPeer)
+	}
+	p := f.dial()
+	f.nodes.Store(f.gwAddr, p)
+	return p
 }
 
 // dial starts the edge ZAP node and ConnectDirectID's the gateway-relay,
