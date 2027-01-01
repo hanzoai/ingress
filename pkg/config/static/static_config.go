@@ -266,7 +266,8 @@ func (c *Configuration) SetEffectiveConfiguration() {
 	}
 
 	// Auto-register missing EntryPoints for canonical QuasarHA listeners (e.g.
-	// :5435 pg-rw, :9655 pg-zap, :5436 pg-ro, :6381 kv, :9005 s3, :8085-8087 ai).
+	// :6381 kv, :9656 kv-zap, :9005 s3, :18902 s3-zap, :8085-8087 ai; Hanzo SQL
+	// speaks native Pure-PQ ZAP on :9999 directly without an ingress SQL proxy).
 	// Use non-zero drain defaults so SIGTERM keeps accepting in-flight traffic
 	// briefly after /readyz flips 503 and gives active HA connections time to drain.
 	if c.Providers != nil && c.Providers.QuasarHA != nil && c.Providers.QuasarHA.AutoEntryPoints {

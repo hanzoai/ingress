@@ -286,7 +286,7 @@ spec:
 
 The workload Deployment and Service are declared in `hanzoai/universe` (`infra/k8s/ingress/`, pinned by immutable image digest) and reconciled by `cd.hanzo.ai`. Cluster-level prerequisites live in `k8s/hanzo/` (RBAC, default `IngressClass`, `security-headers` Middleware).
 
-TLS defaults enforce strict post-quantum TLS 1.3 (`MLKEM1024` + `ML-DSA-65`, CA `/etc/hanzo/pki/ca.crt`; zero classical EC curves) with native Pure-PQ binary ZAP healthchecks and Quasar HA lease observation (`:9182`).
+TLS defaults enforce strict post-quantum TLS 1.3 (`MLKEM1024` + `ML-DSA-65`, CA `/etc/hanzo/pki/ca.crt`; zero classical EC curves) with native Pure-PQ binary ZAP healthchecks and Quasar HA lease observation (`:9999`).
 
 ### Deploy / Verify
 

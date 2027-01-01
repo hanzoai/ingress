@@ -19,7 +19,7 @@ func TestNormalizeHelpers(t *testing.T) {
 		{"zt://cloud-http:8000", "http://cloud-http.zt:8000"},
 		{"zt+https://api", "https://api.zt"},
 		{"zap+pq+zt://cloud", "zap+pq://cloud.zt"},
-		{"zap+purepq+zt://cloud:9653", "zap+purepq://cloud.zt:9653"},
+		{"zap+purepq+zt://cloud:9999", "zap+purepq://cloud.zt:9999"},
 		{"zap+native+pq+zt://cloud", "zap+native+pq://cloud.zt"},
 		{"http://s3-http.zt:9005", "http://s3-http.zt:9005"},
 		{"https://zt-ha.hanzo.svc.cluster.local:1280", "https://zt-ha.hanzo.svc.cluster.local:1280"},
@@ -35,9 +35,9 @@ func TestNormalizeHelpers(t *testing.T) {
 		in   string
 		want string
 	}{
-		{"zt://sql-ro", "sql-ro.zt:0"},
-		{"sql-ro.zt", "sql-ro.zt:0"},
-		{"sql-ro.zt:5436", "sql-ro.zt:5436"},
+		{"zt://sql", "sql.zt:0"},
+		{"sql.zt", "sql.zt:0"},
+		{"sql.zt:9999", "sql.zt:9999"},
 		{"zt://s3-http:9005", "s3-http.zt:9005"},
 		{"127.0.0.1:5432", "127.0.0.1:5432"},
 		{"zt-ha.hanzo.svc.cluster.local:1280", "zt-ha.hanzo.svc.cluster.local:1280"},
@@ -91,7 +91,7 @@ func TestDialContextRoutesZTWithoutDNSAndPreservesDirectFallback(t *testing.T) {
 	}
 
 	wrapped := WrapDialContext(fallback)
-	for _, addr := range []string{"cloud.zt:9653", "visor.zt:80", "zt://s3-http", "sql-ro.zt:0"} {
+	for _, addr := range []string{"cloud.zt:9999", "visor.zt:80", "zt://s3-http", "sql.zt:0"} {
 		conn, err := wrapped(context.Background(), "tcp", addr)
 		if err != nil {
 			t.Fatalf("WrapDialContext(%q) failed: %v", addr, err)
@@ -107,15 +107,15 @@ func TestDialContextRoutesZTWithoutDNSAndPreservesDirectFallback(t *testing.T) {
 	_ = conn.Close()
 
 	// DialTCP enforces timeout and routes *.zt through fabric.
-	conn, err = DialTCP(context.Background(), 2*time.Second, "cloud.zt:9653")
+	conn, err = DialTCP(context.Background(), 2*time.Second, "cloud.zt:9999")
 	if err != nil {
-		t.Fatalf("DialTCP(cloud.zt:9653) failed: %v", err)
+		t.Fatalf("DialTCP(cloud.zt:9999) failed: %v", err)
 	}
 	_ = conn.Close()
 
 	mu.Lock()
 	defer mu.Unlock()
-	wantFabric := []string{"cloud", "visor", "s3-http", "sql-ro", "cloud"}
+	wantFabric := []string{"cloud", "visor", "s3-http", "sql", "cloud"}
 	if len(fabricServices) != len(wantFabric) {
 		t.Fatalf("fabricServices = %v, want %v", fabricServices, wantFabric)
 	}

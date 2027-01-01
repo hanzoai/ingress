@@ -102,13 +102,16 @@ func encodeTestIngressLeaseResp(ok, exists bool, errCode uint8, modRev int64, va
 }
 
 func TestHanzodLeaseStorePurePQZAP(t *testing.T) {
-	if _, err := newHanzodLeaseStore([]string{"zap+pq://127.0.0.1:9182"}, nil, "", true, true); err == nil {
+	if _, err := newHanzodLeaseStore([]string{"zap://127.0.0.1:9999"}, nil, "", true, true); err == nil {
 		t.Fatal("expected fail-closed error when TLS config is nil")
 	}
-	if got := normalizeZAPLeaseEndpoint("https://10.0.0.19:9183/v1/ha"); got != "10.0.0.19:9182" {
-		t.Fatalf("normalizeZAPLeaseEndpoint mismatch: got %q", got)
+	if got := normalizeZAPLeaseEndpoint("zap://10.0.0.19"); got != "10.0.0.19:9999" {
+		t.Fatalf("normalizeZAPLeaseEndpoint port-less mismatch: got %q", got)
 	}
-	if got := normalizeZAPLeaseEndpoint("zap+pq://10.0.0.57:9182"); got != "10.0.0.57:9182" {
+	if got := normalizeZAPLeaseEndpoint("zap://hanzod.zt"); got != "hanzod.zt:9999" {
+		t.Fatalf("normalizeZAPLeaseEndpoint zt mismatch: got %q", got)
+	}
+	if got := normalizeZAPLeaseEndpoint("zap+pq://10.0.0.57:9999"); got != "10.0.0.57:9999" {
 		t.Fatalf("normalizeZAPLeaseEndpoint mismatch: got %q", got)
 	}
 
@@ -185,8 +188,8 @@ func TestHanzodLeaseStorePurePQZAP(t *testing.T) {
 		t.Fatalf("expected absent record: absent=%+v err=%v", absent, err)
 	}
 
-	gotOrder := prioritizeLocalZAPLeaseEndpoints([]string{"dgx.zt:9182", "van.zt:9182", "evo.zt:9182"}, "evo.local")
-	if len(gotOrder) != 3 || gotOrder[0] != "evo.zt:9182" || gotOrder[1] != "dgx.zt:9182" || gotOrder[2] != "van.zt:9182" {
+	gotOrder := prioritizeLocalZAPLeaseEndpoints([]string{"dgx.zt:9999", "van.zt:9999", "evo.zt:9999"}, "evo.local")
+	if len(gotOrder) != 3 || gotOrder[0] != "evo.zt:9999" || gotOrder[1] != "dgx.zt:9999" || gotOrder[2] != "van.zt:9999" {
 		t.Fatalf("unexpected local-first endpoint ordering: %v", gotOrder)
 	}
 

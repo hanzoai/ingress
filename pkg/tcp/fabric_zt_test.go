@@ -52,9 +52,9 @@ func TestTCPDialerRoutesZTThroughFabricWithZeroDNS(t *testing.T) {
 	}
 
 	// Unresolvable *.zt TCP backend routes via fabric (zero DNS).
-	conn, err := d.DialContext(context.Background(), "tcp", "sql-ro.zt:5436", nil)
+	conn, err := d.DialContext(context.Background(), "tcp", "sql.zt:9999", nil)
 	if err != nil {
-		t.Fatalf("DialContext(sql-ro.zt:5436): %v", err)
+		t.Fatalf("DialContext(sql.zt:9999): %v", err)
 	}
 	got, _ := io.ReadAll(conn)
 	_ = conn.Close()
@@ -72,7 +72,7 @@ func TestTCPDialerRoutesZTThroughFabricWithZeroDNS(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(services) != 1 || services[0] != "sql-ro" {
-		t.Fatalf("fabric services dialed = %v, want [sql-ro]", services)
+	if len(services) != 1 || services[0] != "sql" {
+		t.Fatalf("fabric services dialed = %v, want [sql]", services)
 	}
 }

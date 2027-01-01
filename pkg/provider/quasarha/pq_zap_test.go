@@ -134,10 +134,17 @@ func TestProvider_KineTLSPinsPQAndFailsClosedWithoutTLS(t *testing.T) {
 	assert.Nil(t, pCompat.KineTLSConfig())
 }
 
-func TestDefaultHAListeners_FourCanonicalZAPPlanes(t *testing.T) {
+func TestDefaultHAListeners_CanonicalZAPPlanes(t *testing.T) {
 	byName := make(map[string]ListenerSpec)
 	for _, l := range DefaultHAListeners() {
 		byName[l.Name] = l
+	}
+
+	// Hanzo SQL speaks Pure-PQ mTLS 1.3 ZAP natively on :9999 (zap://sql.zt)
+	// with native writer redirects — zero ingress SQL proxy listeners.
+	for _, removed := range []string{"pg-rw", "pg-zap", "pg-ro"} {
+		_, ok := byName[removed]
+		assert.False(t, ok, "redundant SQL listener %q must not be in DefaultHAListeners", removed)
 	}
 
 	want := []struct {
@@ -147,10 +154,9 @@ func TestDefaultHAListeners_FourCanonicalZAPPlanes(t *testing.T) {
 		leaseKey   string
 		domain     haquasar.Domain
 	}{
-		{"pg-zap", ":9655", 9651, CanonicalPGWriterLeaseKey, haquasar.DomainDataSQL},
-		{"kv-zap", ":9656", 9653, CanonicalKVMasterLeaseKey, haquasar.DomainDataKV},
-		{"s3-zap", ":18902", 18901, CanonicalS3FilerLeaseKey, haquasar.DomainDataS3},
-		{"datastore-zap", ":9997", 9996, CanonicalDatastoreLeaseKey, haquasar.DomainDataDatastore},
+		{"kv-zap", ":9656", 9999, CanonicalKVMasterLeaseKey, haquasar.DomainDataKV},
+		{"s3-zap", ":18902", 9999, CanonicalS3FilerLeaseKey, haquasar.DomainDataS3},
+		{"datastore-zap", ":9997", 9999, CanonicalDatastoreLeaseKey, haquasar.DomainDataDatastore},
 	}
 
 	for _, w := range want {
@@ -163,6 +169,7 @@ func TestDefaultHAListeners_FourCanonicalZAPPlanes(t *testing.T) {
 		assert.Equal(t, w.targetPort, spec.TargetPort)
 		assert.Equal(t, w.domain, spec.Domain)
 		assert.True(t, spec.BackendPQ, "ZAP listener %q must enable BackendPQ", w.name)
+		assert.True(t, spec.BackendPurePQ, "ZAP listener %q must enable BackendPurePQ", w.name)
 	}
 }
 
@@ -679,7 +686,7 @@ func TestQuasarHA_PurePQ_MLKEM1024_MLDSA65_SucceedsAndRejectsP256AndHybrid(t *te
 
 // TestQuasarHA_GitHTTP_PinnedWriter_NativeBinaryPQZAP verifies that an HTTP
 // pinned-writer listener with BackendPurePQ=true (such as git-http on
-// /hanzo/ha/git/writer -> :9653) emits a zap+native+pq:// backend URL (ZERO
+// /hanzo/ha/git/writer -> :9999) emits a zap+native+pq:// backend URL (ZERO
 // plaintext http:// between edge and git!) and optional PQ HTTP
 // ServersTransport config.
 func TestQuasarHA_GitHTTP_PinnedWriter_NativeBinaryPQZAP(t *testing.T) {

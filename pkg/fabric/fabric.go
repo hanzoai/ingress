@@ -122,9 +122,9 @@ func NormalizeHTTPURL(raw string) string {
 	return normalized
 }
 
-// NormalizeTCPAddress rewrites a ZT TCP backend address (e.g. "zt://sql-ro" or
-// "sql-ro.zt") into a host:port acceptable to net.SplitHostPort while
-// preserving explicit ports ("sql-ro.zt:5436" -> "sql-ro.zt:5436"). Non-ZT
+// NormalizeTCPAddress rewrites a ZT TCP backend address (e.g. "zt://sql" or
+// "sql.zt") into a host:port acceptable to net.SplitHostPort while
+// preserving explicit ports ("sql.zt:9999" -> "sql.zt:9999"). Non-ZT
 // addresses are returned unchanged.
 func NormalizeTCPAddress(raw string) string {
 	trimmed := strings.TrimSpace(raw)

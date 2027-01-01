@@ -70,16 +70,21 @@ func TestStaticConfig_QuasarHAAutoEntryPoints(t *testing.T) {
 	}
 	cfg.SetEffectiveConfiguration()
 
+	for _, removed := range []string{"pg-rw", "pg-zap", "pg-ro"} {
+		_, ok := cfg.EntryPoints[removed]
+		assert.False(t, ok, "redundant SQL entrypoint %q must not be auto-registered", removed)
+	}
+
 	expected := map[string]string{
-		"pg-rw":            ":5435",
-		"pg-zap":           ":9655",
-		"pg-ro":            ":5436",
 		"kv":               ":6381",
+		"kv-zap":           ":9656",
 		"datastore-http":   ":8125",
 		"datastore-native": ":9015",
+		"datastore-zap":    ":9997",
 		"datastore-ro":     ":8126",
 		"base":             ":8097",
 		"s3":               ":9005",
+		"s3-zap":           ":18902",
 		"ai-8085":          ":8085",
 		"ai-8086":          ":8086",
 		"ai-8087":          ":8087",

@@ -76,31 +76,31 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 		byPort[l.Address] = l
 	}
 
+	// Hanzo SQL speaks Pure-PQ mTLS 1.3 ZAP natively on :9999 (zap://sql.zt);
+	// no redundant SQL proxy entrypoints (:5435, :9655, :5436) in ingress.
+	for _, removed := range []string{":5435", ":9655", ":5436"} {
+		_, ok := byPort[removed]
+		assert.False(t, ok, "redundant SQL proxy port %s must be removed from DefaultHAListeners", removed)
+	}
+
 	expectedPorts := []string{
-		":5435", ":9655", ":5436", ":6381",
-		":8125", ":9015", ":8126", ":8097",
-		":9005", ":8085", ":8086", ":8087",
+		":6381", ":9656",
+		":8125", ":9015", ":9997", ":8126", ":8097",
+		":9005", ":18902", ":8085", ":8086", ":8087",
 	}
 	for _, port := range expectedPorts {
 		_, ok := byPort[port]
 		assert.True(t, ok, "missing canonical HA Proxy listener %s", port)
 	}
-	// PG RW (:5435) and PG ZAP (:9655) share the single canonical PG writer lease & DomainDataSQL.
-	assert.Equal(t, haingress.ModePinnedWriter, byPort[":5435"].Mode)
-	assert.Equal(t, CanonicalPGWriterLeaseKey, byPort[":5435"].LeaseKey)
-	assert.Equal(t, haquasar.DomainDataSQL, byPort[":5435"].Domain)
 
-	assert.Equal(t, haingress.ModePinnedWriter, byPort[":9655"].Mode)
-	assert.Equal(t, CanonicalPGWriterLeaseKey, byPort[":9655"].LeaseKey)
-	assert.Equal(t, haquasar.DomainDataSQL, byPort[":9655"].Domain)
-	assert.Positive(t, byPort[":9655"].TargetPort)
-
-	// KV (:6381) uses canonical KV master lease & DomainDataKV.
+	// KV (:6381) and KV ZAP (:9656 -> :9999) use canonical KV master lease & DomainDataKV.
 	assert.Equal(t, haingress.ModePinnedWriter, byPort[":6381"].Mode)
 	assert.Equal(t, CanonicalKVMasterLeaseKey, byPort[":6381"].LeaseKey)
 	assert.Equal(t, haquasar.DomainDataKV, byPort[":6381"].Domain)
+	assert.Equal(t, 9999, byPort[":9656"].TargetPort)
+	assert.True(t, byPort[":9656"].BackendPurePQ)
 
-	// Datastore HTTP (:8125) & Native (:9015) share /hanzo/ha/datastore/writer & DomainDataDatastore.
+	// Datastore HTTP (:8125), Native (:9015), & ZAP (:9997 -> :9999) share /hanzo/ha/datastore/writer & DomainDataDatastore.
 	assert.Equal(t, haingress.ModePinnedWriter, byPort[":8125"].Mode)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8125"].Protocol)
 	assert.Equal(t, CanonicalDatastoreLeaseKey, byPort[":8125"].LeaseKey)
@@ -112,6 +112,8 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 	assert.Equal(t, CanonicalDatastoreLeaseKey, byPort[":9015"].LeaseKey)
 	assert.Equal(t, haquasar.DomainDataDatastore, byPort[":9015"].Domain)
 	assert.Equal(t, 9010, byPort[":9015"].TargetPort)
+	assert.Equal(t, 9999, byPort[":9997"].TargetPort)
+	assert.True(t, byPort[":9997"].BackendPurePQ)
 
 	// Base (:8097) uses canonical Base writer lease & DomainDataBase.
 	assert.Equal(t, haingress.ModePinnedWriter, byPort[":8097"].Mode)
@@ -119,13 +121,14 @@ func TestDefaultHAListeners_AbsorbsAllHAProxyPorts(t *testing.T) {
 	assert.Equal(t, CanonicalBaseWriterLeaseKey, byPort[":8097"].LeaseKey)
 	assert.Equal(t, haquasar.DomainDataBase, byPort[":8097"].Domain)
 
-	// Read/stateless pools.
-	assert.Equal(t, haingress.ModeHealthyPool, byPort[":5436"].Mode)
+	// Read/stateless pools & S3 ZAP (:18902 -> :9999).
 	assert.Equal(t, haingress.ModeHealthyPool, byPort[":8126"].Mode)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8126"].Protocol)
 	assert.Equal(t, haingress.ModeHealthyPool, byPort[":9005"].Mode)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":9005"].Protocol)
 	assert.Equal(t, "s3-master", byPort[":9005"].Probe)
+	assert.Equal(t, 9999, byPort[":18902"].TargetPort)
+	assert.True(t, byPort[":18902"].BackendPurePQ)
 	assert.Equal(t, haingress.ProtocolHTTP, byPort[":8085"].Protocol)
 }
 
@@ -215,7 +218,7 @@ func TestProvider_WriterRoutingAndPoolTranslation(t *testing.T) {
 				EntryPoint: "pg-zap",
 				Store:      qStore,
 				LeaseKey:   CanonicalPGWriterLeaseKey,
-				TargetPort: 9652,
+				TargetPort: 9999,
 				Authority:  sqlVerifier,
 				Probe:      func(string) bool { return true },
 			},
@@ -267,10 +270,10 @@ func TestProvider_WriterRoutingAndPoolTranslation(t *testing.T) {
 	assert.Equal(t, uint64(1), cfg.TCP.Middlewares["pg-rw-fence"].EpochFence.Epoch)
 	assert.False(t, cfg.TCP.Middlewares["pg-rw-fence"].EpochFence.FencedClosed)
 
-	// pg-zap shares /hanzo/ha/pg/writer and rewrites target port to 9652.
+	// pg-zap shares /hanzo/ha/pg/writer and rewrites target port to 9999.
 	require.Contains(t, cfg.TCP.Services, "pg-zap")
 	require.Len(t, cfg.TCP.Services["pg-zap"].LoadBalancer.Servers, 1)
-	assert.Equal(t, "10.0.0.11:9652", cfg.TCP.Services["pg-zap"].LoadBalancer.Servers[0].Address)
+	assert.Equal(t, "10.0.0.11:9999", cfg.TCP.Services["pg-zap"].LoadBalancer.Servers[0].Address)
 	assert.Equal(t, []string{"pg-zap-fence"}, cfg.TCP.Routers["pg-zap"].Middlewares)
 
 	require.Contains(t, cfg.TCP.Services, "kv")
@@ -355,11 +358,11 @@ func TestProvider_DeclarativeStaticConfigAndAutoEntryPoints(t *testing.T) {
 			},
 			{
 				Name:       "pg-zap",
-				Address:    ":9655",
+				Address:    ":9999",
 				Protocol:   "tcp",
 				Mode:       "pinned_writer",
 				LeaseKey:   CanonicalPGWriterLeaseKey,
-				TargetPort: 9652,
+				TargetPort: 9999,
 				Domain:     string(haquasar.DomainDataSQL),
 				Probe:      "none",
 			},
@@ -382,7 +385,7 @@ func TestProvider_DeclarativeStaticConfigAndAutoEntryPoints(t *testing.T) {
 
 	eps := prv.EffectiveEntryPoints()
 	assert.Equal(t, ":5435", eps["pg-rw"])
-	assert.Equal(t, ":9655", eps["pg-zap"])
+	assert.Equal(t, ":9999", eps["pg-zap"])
 	assert.Equal(t, ":5436", eps["pg-ro"])
 
 	snap := prv.Dynamic().Reconcile(ctx)
@@ -390,7 +393,7 @@ func TestProvider_DeclarativeStaticConfigAndAutoEntryPoints(t *testing.T) {
 	require.Len(t, cfg.TCP.Services["pg-rw"].LoadBalancer.Servers, 1)
 	assert.Equal(t, "10.0.0.11:5432", cfg.TCP.Services["pg-rw"].LoadBalancer.Servers[0].Address)
 	require.Len(t, cfg.TCP.Services["pg-zap"].LoadBalancer.Servers, 1)
-	assert.Equal(t, "10.0.0.11:9652", cfg.TCP.Services["pg-zap"].LoadBalancer.Servers[0].Address)
+	assert.Equal(t, "10.0.0.11:9999", cfg.TCP.Services["pg-zap"].LoadBalancer.Servers[0].Address)
 
 	// Advance clock past ExpiresAt -> BOTH pg-rw and pg-zap MUST fail closed!
 	now = now.Add(20 * time.Second)
@@ -846,7 +849,7 @@ func TestProvider_AllCanonicalQuasarHADomainsAndCustomDomain(t *testing.T) {
 
 	cases := []domainCase{
 		{name: "pg-rw", leaseKey: CanonicalPGWriterLeaseKey, domain: haquasar.DomainDataSQL, nodeID: "pg-1", addr: "10.0.1.1:5432", expectedAddr: "10.0.1.1:5432"},
-		{name: "pg-zap", leaseKey: CanonicalPGWriterLeaseKey, domain: haquasar.DomainDataSQL, nodeID: "pg-1", addr: "10.0.1.1:5432", targetPort: 9652, expectedAddr: "10.0.1.1:9652"},
+		{name: "pg-zap", leaseKey: CanonicalPGWriterLeaseKey, domain: haquasar.DomainDataSQL, nodeID: "pg-1", addr: "10.0.1.1:5432", targetPort: 9999, expectedAddr: "10.0.1.1:9999"},
 		{name: "kv", leaseKey: CanonicalKVMasterLeaseKey, domain: haquasar.DomainDataKV, nodeID: "kv-1", addr: "10.0.2.1:6379", expectedAddr: "10.0.2.1:6379"},
 		{name: "s3", leaseKey: CanonicalS3FilerLeaseKey, domain: haquasar.DomainDataS3, nodeID: "s3-1", addr: "10.0.3.1:9000", expectedAddr: "10.0.3.1:9000"},
 		{name: "datastore", leaseKey: CanonicalDatastoreLeaseKey, domain: haquasar.DomainDataDatastore, nodeID: "ds-1", addr: "10.0.4.1:9000", expectedAddr: "10.0.4.1:9000"},
@@ -1227,7 +1230,10 @@ func TestProvider_AutoEntryPointsBootstrapsPinnedWritersAndEmitsInitialFailClose
 		assert.Equal(t, ProviderName, msg.ProviderName)
 		require.NotNil(t, msg.Configuration)
 		require.NotNil(t, msg.Configuration.TCP)
-		for _, name := range []string{"pg-rw", "pg-zap", "kv"} {
+		for _, removed := range []string{"pg-rw", "pg-zap", "pg-ro"} {
+			assert.NotContains(t, msg.Configuration.TCP.Routers, removed)
+		}
+		for _, name := range []string{"kv", "kv-zap", "s3-zap", "datastore-zap"} {
 			require.Contains(t, msg.Configuration.TCP.Routers, name)
 			mw := msg.Configuration.TCP.Middlewares[name+"-fence"]
 			require.NotNil(t, mw)

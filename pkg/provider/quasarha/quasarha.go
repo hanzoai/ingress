@@ -41,6 +41,7 @@ const (
 	defaultPollInterval = 2 * time.Second
 
 	// Canonical lease keys shared with hanzo.ai/ha adapters across all Quasar HA domains.
+	CanonicalSQLWriterLeaseKey   = "/hanzo/ha/sql/writer"
 	CanonicalPGWriterLeaseKey    = "/hanzo/ha/pg/writer"
 	CanonicalKVMasterLeaseKey    = "/hanzo/ha/kv/master"
 	CanonicalS3FilerLeaseKey     = "/hanzo/ha/s3/filer"
@@ -110,54 +111,23 @@ type ListenerSpec struct {
 }
 
 // DefaultHAListeners returns the canonical HA Proxy listener table
-// absorbed by Hanzo Ingress:
-//   - :5435  PG RW            (pinned writer, /hanzo/ha/pg/writer, DomainDataSQL)
-//   - :9655  PG ZAP           (pinned writer, /hanzo/ha/pg/writer -> :9651, PQ TLS 1.3, DomainDataSQL)
-//   - :5436  PG RO            (healthy pool, local-first 10:1)
+// absorbed by Hanzo Ingress (Hanzo SQL is intentionally omitted: sqld speaks
+// Pure-PQ mTLS 1.3 ZAP natively on :9999 / zap://sql.zt with native writer
+// redirects and zero ingress/sidecar proxy):
 //   - :6381  KV               (pinned writer, /hanzo/ha/kv/master, DomainDataKV)
-//   - :9656  KV ZAP           (pinned writer, /hanzo/ha/kv/master -> :9653, PQ TLS 1.3, DomainDataKV)
+//   - :9656  KV ZAP           (pinned writer, /hanzo/ha/kv/master -> :9999, Pure-PQ TLS 1.3, DomainDataKV)
 //   - :8125  Datastore HTTP   (pinned writer, /hanzo/ha/datastore/writer, DomainDataDatastore)
 //   - :9015  Datastore Native (pinned writer, /hanzo/ha/datastore/writer, targetPort 9010, DomainDataDatastore)
-//   - :9997  Datastore ZAP    (pinned writer, /hanzo/ha/datastore/writer -> :9996, PQ TLS 1.3, DomainDataDatastore)
+//   - :9997  Datastore ZAP    (pinned writer, /hanzo/ha/datastore/writer -> :9999, Pure-PQ TLS 1.3, DomainDataDatastore)
 //   - :8126  Datastore RO     (healthy pool, HTTP /ping)
 //   - :8097  Base             (pinned writer, /hanzo/ha/base/writer, DomainDataBase; :8095/:8096 reserved for hanzo-status)
 //   - :9005  S3               (healthy pool, S3 master quorum probe on :9333/cluster/status)
-//   - :18902 S3 ZAP           (pinned writer, /hanzo/ha/s3/filer -> :18901, PQ TLS 1.3, DomainDataS3)
+//   - :18902 S3 ZAP           (pinned writer, /hanzo/ha/s3/filer -> :9999, Pure-PQ TLS 1.3, DomainDataS3)
 //   - :8085  AI Enso          (healthy pool, HTTP)
 //   - :8086  AI Zen           (healthy pool, HTTP)
 //   - :8087  AI Kai           (healthy pool, HTTP)
 func DefaultHAListeners() []ListenerSpec {
 	return []ListenerSpec{
-		{
-			Name:       "pg-rw",
-			EntryPoint: "pg-rw",
-			Address:    ":5435",
-			Protocol:   haingress.ProtocolTCP,
-			Mode:       haingress.ModePinnedWriter,
-			LeaseKey:   CanonicalPGWriterLeaseKey,
-			Domain:     haquasar.DomainDataSQL,
-			Probe:      "pg",
-		},
-		{
-			Name:       "pg-zap",
-			EntryPoint: "pg-zap",
-			Address:    ":9655",
-			Protocol:   haingress.ProtocolTCP,
-			Mode:       haingress.ModePinnedWriter,
-			LeaseKey:   CanonicalPGWriterLeaseKey,
-			TargetPort: 9651,
-			Domain:     haquasar.DomainDataSQL,
-			Probe:      "tcp",
-			BackendPQ:  true,
-		},
-		{
-			Name:       "pg-ro",
-			EntryPoint: "pg-ro",
-			Address:    ":5436",
-			Protocol:   haingress.ProtocolTCP,
-			Mode:       haingress.ModeHealthyPool,
-			Probe:      "pg",
-		},
 		{
 			Name:       "kv",
 			EntryPoint: "kv",
@@ -169,16 +139,17 @@ func DefaultHAListeners() []ListenerSpec {
 			Probe:      "kv",
 		},
 		{
-			Name:       "kv-zap",
-			EntryPoint: "kv-zap",
-			Address:    ":9656",
-			Protocol:   haingress.ProtocolTCP,
-			Mode:       haingress.ModePinnedWriter,
-			LeaseKey:   CanonicalKVMasterLeaseKey,
-			TargetPort: 9653,
-			Domain:     haquasar.DomainDataKV,
-			Probe:      "tcp",
-			BackendPQ:  true,
+			Name:          "kv-zap",
+			EntryPoint:    "kv-zap",
+			Address:       ":9656",
+			Protocol:      haingress.ProtocolTCP,
+			Mode:          haingress.ModePinnedWriter,
+			LeaseKey:      CanonicalKVMasterLeaseKey,
+			TargetPort:    9999,
+			Domain:        haquasar.DomainDataKV,
+			Probe:         "tcp",
+			BackendPQ:     true,
+			BackendPurePQ: true,
 		},
 		{
 			Name:       "datastore-http",
@@ -202,16 +173,17 @@ func DefaultHAListeners() []ListenerSpec {
 			Probe:      "tcp",
 		},
 		{
-			Name:       "datastore-zap",
-			EntryPoint: "datastore-zap",
-			Address:    ":9997",
-			Protocol:   haingress.ProtocolTCP,
-			Mode:       haingress.ModePinnedWriter,
-			LeaseKey:   CanonicalDatastoreLeaseKey,
-			TargetPort: 9996,
-			Domain:     haquasar.DomainDataDatastore,
-			Probe:      "tcp",
-			BackendPQ:  true,
+			Name:          "datastore-zap",
+			EntryPoint:    "datastore-zap",
+			Address:       ":9997",
+			Protocol:      haingress.ProtocolTCP,
+			Mode:          haingress.ModePinnedWriter,
+			LeaseKey:      CanonicalDatastoreLeaseKey,
+			TargetPort:    9999,
+			Domain:        haquasar.DomainDataDatastore,
+			Probe:         "tcp",
+			BackendPQ:     true,
+			BackendPurePQ: true,
 		},
 		{
 			Name:       "datastore-ro",
@@ -240,16 +212,17 @@ func DefaultHAListeners() []ListenerSpec {
 			Probe:      "s3-master",
 		},
 		{
-			Name:       "s3-zap",
-			EntryPoint: "s3-zap",
-			Address:    ":18902",
-			Protocol:   haingress.ProtocolTCP,
-			Mode:       haingress.ModePinnedWriter,
-			LeaseKey:   CanonicalS3FilerLeaseKey,
-			TargetPort: 18901,
-			Domain:     haquasar.DomainDataS3,
-			Probe:      "tcp",
-			BackendPQ:  true,
+			Name:          "s3-zap",
+			EntryPoint:    "s3-zap",
+			Address:       ":18902",
+			Protocol:      haingress.ProtocolTCP,
+			Mode:          haingress.ModePinnedWriter,
+			LeaseKey:      CanonicalS3FilerLeaseKey,
+			TargetPort:    9999,
+			Domain:        haquasar.DomainDataS3,
+			Probe:         "tcp",
+			BackendPQ:     true,
+			BackendPurePQ: true,
 		},
 		{
 			Name:       "ai-8085",
@@ -313,13 +286,13 @@ type BackendTLSConfig struct {
 type ListenerConfig struct {
 	WaitForGitReads bool `description:"Allow a bounded pre-dispatch read wait on the dedicated Git HTTP writer relay." json:"waitForGitReads,omitempty" toml:"waitForGitReads,omitempty" yaml:"waitForGitReads,omitempty" export:"true"`
 
-	Name          string            `description:"Route and service name (e.g. pg-rw, pg-zap, kv-zap, s3-zap, datastore-zap, pg-ro, kv, s3, ai-8085)." json:"name,omitempty" toml:"name,omitempty" yaml:"name,omitempty" export:"true"`
+	Name          string            `description:"Route and service name (e.g. kv-zap, s3-zap, datastore-zap, kv, s3, ai-8085)." json:"name,omitempty" toml:"name,omitempty" yaml:"name,omitempty" export:"true"`
 	EntryPoint    string            `description:"Hanzo Ingress entrypoint name (defaults to name)." json:"entryPoint,omitempty" toml:"entryPoint,omitempty" yaml:"entryPoint,omitempty" export:"true"`
-	Address       string            `description:"Bind address when autoEntryPoints is enabled (e.g. :5435)." json:"address,omitempty" toml:"address,omitempty" yaml:"address,omitempty" export:"true"`
+	Address       string            `description:"Bind address when autoEntryPoints is enabled (e.g. :9656)." json:"address,omitempty" toml:"address,omitempty" yaml:"address,omitempty" export:"true"`
 	Protocol      string            `description:"Listener protocol: tcp or http." json:"protocol,omitempty" toml:"protocol,omitempty" yaml:"protocol,omitempty" export:"true"`
 	Mode          string            `description:"Routing mode: pinned_writer or healthy_pool." json:"mode,omitempty" toml:"mode,omitempty" yaml:"mode,omitempty" export:"true"`
 	LeaseKey      string            `description:"Authoritative lease key in Kine/Quasar store (for pinned_writer)." json:"leaseKey,omitempty" toml:"leaseKey,omitempty" yaml:"leaseKey,omitempty" export:"true"`
-	TargetPort    int               `description:"Optional backend port override applied to resolved writer host (e.g. 9651 for pg-zap sharing /hanzo/ha/pg/writer)." json:"targetPort,omitempty" toml:"targetPort,omitempty" yaml:"targetPort,omitempty" export:"true"`
+	TargetPort    int               `description:"Optional backend port override applied to resolved writer host (e.g. 9999 for ZAP listeners sharing a writer lease)." json:"targetPort,omitempty" toml:"targetPort,omitempty" yaml:"targetPort,omitempty" export:"true"`
 	Domain        string            `description:"Expected Quasar certificate domain (e.g. data.sql, data.kv, data.s3, data.datastore, data.base, cloud, chain, ingress)." json:"domain,omitempty" toml:"domain,omitempty" yaml:"domain,omitempty" export:"true"`
 	TLSCAFile     string            `description:"CA that signed the backends (probe etcd over mutual TLS)." json:"tlsCAFile,omitempty" toml:"tlsCAFile,omitempty" yaml:"tlsCAFile,omitempty" export:"true"`
 	TLSCertFile   string            `description:"Client certificate the etcd probe presents (read-only role)." json:"tlsCertFile,omitempty" toml:"tlsCertFile,omitempty" yaml:"tlsCertFile,omitempty" export:"true"`
@@ -361,7 +334,7 @@ type Provider struct {
 	PollInterval    ptypes.Duration  `description:"Reconciliation interval for Quasar HA leases and pools." json:"pollInterval,omitempty" toml:"pollInterval,omitempty" yaml:"pollInterval,omitempty" export:"true"`
 	KineEndpoints   []string         `description:"Hanzo Kine / etcd v3 endpoints for read-only writer lease observation." json:"kineEndpoints,omitempty" toml:"kineEndpoints,omitempty" yaml:"kineEndpoints,omitempty" export:"true"`
 	KineTLS         *types.ClientTLS `description:"Optional TLS configuration for Kine / etcd v3 endpoints (always pinned to PQ TLS 1.3)." json:"kineTLS,omitempty" toml:"kineTLS,omitempty" yaml:"kineTLS,omitempty" export:"true"`
-	LeaseEndpoints  []string         `description:"Hanzo hanzod Pure-PQ mTLS /v1/ha/leases HTTPS endpoints (port 9183) for read-only writer lease observation without :2379 access." json:"leaseEndpoints,omitempty" toml:"leaseEndpoints,omitempty" yaml:"leaseEndpoints,omitempty" export:"true"`
+	LeaseEndpoints  []string         `description:"Hanzo hanzod Pure-PQ mTLS binary ZAP lease endpoints (canonical :9999 / zap://host.zt) for read-only writer lease observation." json:"leaseEndpoints,omitempty" toml:"leaseEndpoints,omitempty" yaml:"leaseEndpoints,omitempty" export:"true"`
 	LeaseTLS        *types.ClientTLS `description:"TLS configuration for LeaseEndpoints (falls back to KineTLS; always pinned to PQ/Pure-PQ TLS 1.3)." json:"leaseTLS,omitempty" toml:"leaseTLS,omitempty" yaml:"leaseTLS,omitempty" export:"true"`
 	LeaseTokenFile  string           `description:"Optional bearer token file for LeaseEndpoints." json:"leaseTokenFile,omitempty" toml:"leaseTokenFile,omitempty" yaml:"leaseTokenFile,omitempty" export:"true"`
 	RequirePQ       bool             `description:"Fail closed if KineEndpoints or etcd probes lack PQ TLS 1.3 (MLKEM1024 / X25519MLKEM768) configuration." json:"requirePQ,omitempty" toml:"requirePQ,omitempty" yaml:"requirePQ,omitempty" export:"true"`
@@ -843,7 +816,7 @@ func (p *Provider) Init() error {
 	}
 	p.kineTLS = kineTLS
 
-	// Build read-only lease store: prefer dedicated Pure-PQ mTLS LeaseEndpoints (:9183)
+	// Build read-only lease store: prefer native Pure-PQ mTLS binary ZAP LeaseEndpoints (:9999)
 	// over legacy KineEndpoints (:2379). When RequirePQ=true or PurePQ=true without a
 	// TLS config (and no injected store), fail closed.
 	if p.store == nil {
@@ -1265,7 +1238,7 @@ func (p *Provider) BuildDynamicConfiguration(snap haingress.Snapshot) *dynamic.C
 				cfg.TCP.ServersTransports[serversTransport] = buildPQServersTransport(bt)
 			}
 
-			// Preserve local-first weighting (e.g. 10:1 on :5436 pg-ro) via
+			// Preserve local-first weighting (10:1) via
 			// TCPWeightedRoundRobin when a TCP healthy pool has non-uniform weights.
 			if route.Mode == haingress.ModeHealthyPool && hasNonUniformWeights(admittedBackends) {
 				wrrServices := make([]dynamic.TCPWRRService, 0, len(admittedBackends))
@@ -1463,9 +1436,9 @@ func (p *Provider) admitRoute(route haingress.Route) []haingress.Backend {
 		ownerID = writer.Address
 	}
 
-	// For port-remapped listeners (e.g. :9655 pg-zap sharing /hanzo/ha/pg/writer),
-	// the Quasar cert binds the writer's canonical lease address (same host,
-	// canonical PG port) while writer.Address carries the remapped ZAP port.
+	// For port-remapped listeners (e.g. :9656 kv-zap -> :9999 sharing /hanzo/ha/kv/master),
+	// the Quasar cert binds the writer's canonical lease address (same host)
+	// while writer.Address carries the remapped ZAP port.
 	expectedLeaseAddr := writer.Address
 	if targetPort > 0 && route.QuasarCert != nil && sameHost(route.QuasarCert.Lease.Owner.Addr, writer.Address) {
 		expectedLeaseAddr = route.QuasarCert.Lease.Owner.Addr

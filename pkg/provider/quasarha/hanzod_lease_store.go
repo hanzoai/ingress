@@ -40,10 +40,11 @@ const (
 	// interval so a single stalled node fails over to a healthy peer within
 	// the same poll cycle without dropping active TCP writer sessions.
 	defaultZAPLeaseTimeout = 1200 * time.Millisecond
+	defaultZAPLeasePort    = "9999"
 )
 
 // hanzodLeaseStore implements read-only lease.Store directly over hanzod's
-// native Pure-PQ mTLS 1.3 binary ZAP port (:9182, opcode 0x40->0x41) with
+// native Pure-PQ mTLS 1.3 binary ZAP port (:9999, opcode 0x40->0x41) with
 // zero HTTP, zero JSON RPC framing, and zero :2379 access.
 type hanzodLeaseStore struct {
 	endpoints []string
@@ -85,10 +86,10 @@ func normalizeZAPLeaseEndpoint(raw string) string {
 	}
 	host, port, err := net.SplitHostPort(ep)
 	if err != nil {
-		return net.JoinHostPort(ep, "9182")
+		return net.JoinHostPort(ep, defaultZAPLeasePort)
 	}
-	if port == "9183" || port == "2379" {
-		port = "9182"
+	if port == "" {
+		port = defaultZAPLeasePort
 	}
 	return net.JoinHostPort(host, port)
 }
