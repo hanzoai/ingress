@@ -267,6 +267,8 @@ func (c *Configuration) SetEffectiveConfiguration() {
 
 	// Auto-register missing EntryPoints for canonical QuasarHA listeners (e.g.
 	// :5435 pg-rw, :9655 pg-zap, :5436 pg-ro, :6381 kv, :9005 s3, :8085-8087 ai).
+	// Use non-zero drain defaults so SIGTERM keeps accepting in-flight traffic
+	// briefly after /readyz flips 503 and gives active HA connections time to drain.
 	if c.Providers != nil && c.Providers.QuasarHA != nil && c.Providers.QuasarHA.AutoEntryPoints {
 		if c.EntryPoints == nil {
 			c.EntryPoints = make(EntryPoints)
@@ -275,6 +277,8 @@ func (c *Configuration) SetEffectiveConfiguration() {
 			if _, ok := c.EntryPoints[epName]; !ok {
 				ep := &EntryPoint{Address: addr}
 				ep.SetDefaults()
+				ep.Transport.LifeCycle.RequestAcceptGraceTimeout = ptypes.Duration(5 * time.Second)
+				ep.Transport.LifeCycle.GraceTimeOut = ptypes.Duration(30 * time.Second)
 				c.EntryPoints[epName] = ep
 			}
 		}

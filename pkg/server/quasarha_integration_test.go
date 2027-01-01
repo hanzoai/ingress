@@ -88,6 +88,10 @@ func TestStaticConfig_QuasarHAAutoEntryPoints(t *testing.T) {
 		got, ok := cfg.EntryPoints[ep]
 		require.True(t, ok, "missing auto-registered entrypoint %q", ep)
 		assert.Equal(t, addr, got.Address)
+		require.NotNil(t, got.Transport)
+		require.NotNil(t, got.Transport.LifeCycle)
+		assert.Equal(t, 5*time.Second, time.Duration(got.Transport.LifeCycle.RequestAcceptGraceTimeout))
+		assert.Equal(t, 30*time.Second, time.Duration(got.Transport.LifeCycle.GraceTimeOut))
 	}
 }
 

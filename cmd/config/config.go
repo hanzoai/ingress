@@ -41,7 +41,7 @@ func NewCmd() *cli.Command {
 
 func run(args []string) error {
 	fs := flag.NewFlagSet("config", flag.ContinueOnError)
-	endpoints := fs.String("endpoints", "127.0.0.1:2379", "comma-separated etcd-API endpoints")
+	endpoints := fs.String("endpoints", "127.0.0.1:9182", "comma-separated Quasar store endpoints")
 	prefix := fs.String("prefix", "/hanzo/ingress/v1/", "store key prefix")
 	ca := fs.String("ca", "", "TLS CA file (enables TLS)")
 	cert := fs.String("cert", "", "TLS client certificate file")
