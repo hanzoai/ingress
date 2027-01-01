@@ -8,7 +8,7 @@ on:
   pull_request:
 jobs:
   cicd:
-    uses: hanzoai/ci/.github/workflows/build.yml@786934a19d9ed063d273a38ed8c7c29d874b6a7f
+    uses: hanzoai/ci/.github/workflows/build.yml@b36eb92d3b1f3e110308329da3dec0e1fa8fc80d
     permissions:
       contents: write
       packages: write
