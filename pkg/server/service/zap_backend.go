@@ -103,11 +103,14 @@ const (
 	zapNativeScheme   = "zap+native"
 	zapNativePQScheme = "zap+native+pq"
 
+	ingressZapReadTimeoutEnv  = "INGRESS_ZAP_READ_TIMEOUT"
+	ingressZapWriteTimeoutEnv = "INGRESS_ZAP_WRITE_TIMEOUT"
+
 	defaultZAPPort = "9999"
 
 	defaultZapDialTimeout            = 10 * time.Second
-	defaultZapReadTimeout            = 30 * time.Second
-	defaultZapWriteTimeout           = 10 * time.Second
+	defaultZapReadTimeout            = 120 * time.Second
+	defaultZapWriteTimeout           = 30 * time.Second
 	defaultZapProbeTimeout           = 5 * time.Second
 	defaultZapReusedProbeReadTimeout = 1500 * time.Millisecond
 	defaultZapFabricReuseTTL         = 5 * time.Minute
@@ -170,18 +173,19 @@ func (p zapCryptoPolicy) isStrictPurePQ() bool {
 // or loopback HTTP), while non-loopback plaintext http:// is rejected
 // fail-closed by default.
 type zapBackendRoundTripper struct {
-	next             http.RoundTripper
-	allowlist        map[string]struct{}
-	allowPorts       map[string]struct{}
-	portsOnce        sync.Once
-	requirePQ        bool            // Default true; opt out via INGRESS_ALLOW_PLAINTEXT_HTTP / EDGE_ALLOW_PLAINTEXT_HTTP / *_REQUIRE_PQ=false
-	denyLoopbackHTTP bool            // INGRESS_DENY_LOOPBACK_HTTP
-	cryptoPolicy     zapCryptoPolicy // Default strict Pure-PQ; opt in via HANZO_ALLOW_HYBRID_CRYPTO / HANZO_ALLOW_LEGACY_CRYPTO
-	tlsConfig        *tls.Config     // Hardened TLS 1.3 config (Pure-PQ by default; P-256 always banned)
-	initErr          error           // fail-closed error if TLS/protocol validation failed (applies to ZAP requests)
+	next                  http.RoundTripper
+	allowlist             map[string]struct{}
+	allowPorts            map[string]struct{}
+	portsOnce             sync.Once
+	requirePQ             bool            // Default true; opt out via INGRESS_ALLOW_PLAINTEXT_HTTP / EDGE_ALLOW_PLAINTEXT_HTTP / *_REQUIRE_PQ=false
+	denyLoopbackHTTP      bool            // INGRESS_DENY_LOOPBACK_HTTP
+	cryptoPolicy          zapCryptoPolicy // Default strict Pure-PQ; opt in via HANZO_ALLOW_HYBRID_CRYPTO / HANZO_ALLOW_LEGACY_CRYPTO
+	tlsConfig             *tls.Config     // Hardened TLS 1.3 config (Pure-PQ by default; P-256 always banned)
+	initErr               error           // fail-closed error if TLS/protocol validation failed (applies to ZAP requests)
 	maxBody               int64
 	dialTimeout           time.Duration
 	responseHeaderTimeout time.Duration
+	idleConnTimeout       time.Duration
 	nativeClients         sync.Map // host:port -> *pqNativeZapTransport (ONLY ZAP transport)
 }
 
@@ -201,6 +205,7 @@ type zapBackendOptions struct {
 	baseTLS               *tls.Config
 	dialTimeout           time.Duration
 	responseHeaderTimeout time.Duration
+	idleConnTimeout       time.Duration
 }
 
 // newZapBackendRoundTripper wraps next so every zap*:// backend URL and
@@ -260,17 +265,18 @@ func newZapBackendRoundTripper(next http.RoundTripper, options ...zapBackendOpti
 	}
 
 	rt := &zapBackendRoundTripper{
-		next:             next,
-		allowlist:        allow,
-		allowPorts:       allowPorts,
-		requirePQ:        requirePQ,
-		denyLoopbackHTTP: denyLoopbackHTTP,
-		cryptoPolicy:     cryptoPolicy,
-		tlsConfig:        tlsCfg,
-		initErr:          initErr,
+		next:                  next,
+		allowlist:             allow,
+		allowPorts:            allowPorts,
+		requirePQ:             requirePQ,
+		denyLoopbackHTTP:      denyLoopbackHTTP,
+		cryptoPolicy:          cryptoPolicy,
+		tlsConfig:             tlsCfg,
+		initErr:               initErr,
 		maxBody:               parseMaxBody(firstNonEmptyEnv(zapMaxBodyEnv, ingressZapMaxBodyEnv)),
 		dialTimeout:           opts.dialTimeout,
 		responseHeaderTimeout: opts.responseHeaderTimeout,
+		idleConnTimeout:       opts.idleConnTimeout,
 	}
 	rt.portsOnce.Do(rt.initPortSets)
 	return rt
@@ -847,6 +853,54 @@ func loadZapTLSConfigFromEnv() (*tls.Config, error) {
 	return loadZapPurePQTLSConfig(nil)
 }
 
+func parseZapDurationEnv(key string, fallback time.Duration) time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return fallback
+}
+
+func zapReadTimeoutFromEnv() time.Duration {
+	return parseZapDurationEnv(ingressZapReadTimeoutEnv, defaultZapReadTimeout)
+}
+
+func zapWriteTimeoutFromEnv() time.Duration {
+	return parseZapDurationEnv(ingressZapWriteTimeoutEnv, defaultZapWriteTimeout)
+}
+
+// zapTimeoutError wraps a ZAP backend read timeout and implements net.Error so
+// httputil.ComputeStatusCode maps it cleanly to HTTP 504 Gateway Timeout
+// rather than HTTP 500 Internal Server Error.
+type zapTimeoutError struct {
+	err error
+}
+
+var _ net.Error = (*zapTimeoutError)(nil)
+
+func (e *zapTimeoutError) Error() string {
+	if e == nil || e.err == nil {
+		return "zap-backend: read timeout"
+	}
+	return e.err.Error()
+}
+
+func (e *zapTimeoutError) Unwrap() error   { return e.err }
+func (e *zapTimeoutError) Timeout() bool   { return true }
+func (e *zapTimeoutError) Temporary() bool { return true }
+
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // parseMaxBody parses the body-cap env; falls back to the default on empty or
 // invalid input. A non-positive value is rejected (a zero cap would break all
 // bodied requests).
@@ -998,8 +1052,11 @@ func (z *zapBackendRoundTripper) nativeTransportFor(addr string) *pqNativeZapTra
 			}
 		}
 	}
-	if z.responseHeaderTimeout > 0 && z.responseHeaderTimeout < t.readTimeout {
+	if z.responseHeaderTimeout > 0 {
 		t.readTimeout = z.responseHeaderTimeout
+	}
+	if z.idleConnTimeout > 0 {
+		t.idleConnTimeout = z.idleConnTimeout
 	}
 	actual, _ := z.nativeClients.LoadOrStore(addr, t)
 	return actual.(*pqNativeZapTransport)

@@ -50,6 +50,7 @@ const (
 // so steady-state unary and streaming RPCs allocate minimally.
 type nativePQPooledConn struct {
 	reuseUntil time.Time
+	idleSince  time.Time
 	c          net.Conn
 	br         *bufio.Reader
 	wbuf       []byte
@@ -71,17 +72,18 @@ type nativePQPooledConn struct {
 // first head frame with incremental Read backpressure and immediate context
 // cancellation.
 type pqNativeZapTransport struct {
-	addr         string
-	tlsConfig    *tls.Config
-	cryptoPolicy zapCryptoPolicy
-	wrapPQ       *wrapPQConfig // optional lux.network/zap WrapPQ handshake config
+	addr              string
+	tlsConfig         *tls.Config
+	cryptoPolicy      zapCryptoPolicy
+	wrapPQ            *wrapPQConfig // optional lux.network/zap WrapPQ handshake config
 	dialTimeout       time.Duration
 	readTimeout       time.Duration
 	reusedReadTimeout time.Duration // optional test/override cap for first-frame read on a reused pooled socket
 	probeTimeout      time.Duration
 	writeTimeout      time.Duration
-	maxIdleConns int
-	maxBody      int64
+	idleConnTimeout   time.Duration
+	maxIdleConns      int
+	maxBody           int64
 
 	dials     chan struct{}
 	mu        sync.Mutex
@@ -121,9 +123,9 @@ func newPQNativeZapTransportWithPolicy(addr string, base *tls.Config, maxBody in
 		tlsConfig:    bakePQNativeZapTLSConfig(addr, base, pol),
 		cryptoPolicy: pol,
 		dialTimeout:  defaultZapDialTimeout,
-		readTimeout:  defaultZapReadTimeout,
+		readTimeout:  zapReadTimeoutFromEnv(),
 		probeTimeout: defaultZapProbeTimeout,
-		writeTimeout: defaultZapWriteTimeout,
+		writeTimeout: zapWriteTimeoutFromEnv(),
 		maxIdleConns: defaultZapMaxIdleConns,
 		dials:        make(chan struct{}, defaultZapMaxIdleConns),
 		maxBody:      maxBody,
@@ -138,9 +140,9 @@ func newWrapPQNativeZapTransport(addr string, local, expected *handshake.Identit
 		addr:         addr,
 		wrapPQ:       &wrapPQConfig{local: local, expected: expected},
 		dialTimeout:  defaultZapDialTimeout,
-		readTimeout:  defaultZapReadTimeout,
+		readTimeout:  zapReadTimeoutFromEnv(),
 		probeTimeout: defaultZapProbeTimeout,
-		writeTimeout: defaultZapWriteTimeout,
+		writeTimeout: zapWriteTimeoutFromEnv(),
 		maxIdleConns: defaultZapMaxIdleConns,
 		dials:        make(chan struct{}, defaultZapMaxIdleConns),
 		maxBody:      maxBody,
@@ -227,6 +229,10 @@ func (t *pqNativeZapTransport) acquireConn(ctx context.Context) (*nativePQPooled
 	return pc, err
 }
 
+func (t *pqNativeZapTransport) idleExpired(idleSince time.Time) bool {
+	return t.idleConnTimeout > 0 && !idleSince.IsZero() && time.Since(idleSince) >= t.idleConnTimeout
+}
+
 func (t *pqNativeZapTransport) acquireConnWithState(ctx context.Context) (*nativePQPooledConn, bool, error) {
 	for {
 		t.mu.Lock()
@@ -239,7 +245,7 @@ func (t *pqNativeZapTransport) acquireConnWithState(ctx context.Context) (*nativ
 		t.idle[n-1] = nil
 		t.idle = t.idle[:n-1]
 		t.mu.Unlock()
-		if !zapExpired(pc.reuseUntil) {
+		if !zapExpired(pc.reuseUntil) && !t.idleExpired(pc.idleSince) {
 			return pc, true, nil
 		}
 		t.abortConn(pc)
@@ -381,6 +387,7 @@ func (t *pqNativeZapTransport) releaseConn(pc *nativePQPooledConn) {
 		t.abortConn(pc)
 		return
 	}
+	pc.idleSince = time.Now()
 	t.idle = append(t.idle, pc)
 	t.mu.Unlock()
 }
@@ -555,7 +562,11 @@ func (t *pqNativeZapTransport) roundTrip(ctx context.Context, req *http.Request)
 					trace.WroteRequest(httptrace.WroteRequestInfo{Err: nil})
 				}
 			}
-			return fail(fmt.Errorf("zap-native: read response: %w", err))
+			readErr := fmt.Errorf("zap-native: read response: %w", err)
+			if isTimeoutErr(err) {
+				readErr = &zapTimeoutError{err: readErr}
+			}
+			return fail(readErr)
 		}
 		if canRetry && trace != nil {
 			if trace.WroteHeaders != nil {
@@ -707,6 +718,9 @@ func (b *pqNativeStreamBody) Read(p []byte) (int, error) {
 			b.abortLocked()
 			if ctxErr != nil {
 				return 0, ctxCause
+			}
+			if isTimeoutErr(err) {
+				return 0, &zapTimeoutError{err: fmt.Errorf("zap-native: stream read timeout: %w", err)}
 			}
 			return 0, err
 		}
