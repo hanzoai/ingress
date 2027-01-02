@@ -332,6 +332,40 @@ func TestGoVanity_SingleOrgModeAndHeadAndCache(t *testing.T) {
 	})
 }
 
+func TestGoVanity_Folder(t *testing.T) {
+	t.Parallel()
+
+	h, err := New(context.Background(), http.NotFoundHandler(), dynamic.GoVanity{
+		GitHost: "git.example.com",
+		Domains: map[string]string{"example.com": "open", "example.com/team": "closed", "example.org": "other"},
+	}, "go-vanity")
+	require.NoError(t, err)
+
+	tests := []struct {
+		host, path, want string
+	}{
+		{"example.com", "/team/tool", "example.com/team/tool git https://git.example.com/closed/tool.git"},
+		{"www.Example.com:443", "/team/tool/pkg/sub", "example.com/team/tool git https://git.example.com/closed/tool.git"},
+		{"example.com", "/tool", "example.com/tool git https://git.example.com/open/tool.git"},
+		{"example.org", "/team/tool", "example.org/team git https://git.example.com/other/team.git"},
+		{"example.com", "/team", ""},
+		{"example.com", "/team/../tool", ""},
+	}
+	for range 2 { // the second round answers from the cache
+		for _, tc := range tests {
+			req := httptest.NewRequest(http.MethodGet, "https://example.com/?go-get=1", nil)
+			req.Host, req.URL.Path = tc.host, tc.path
+			rw := httptest.NewRecorder()
+			h.ServeHTTP(rw, req)
+			if tc.want == "" {
+				assert.Equal(t, http.StatusNotFound, rw.Code, tc.path)
+				continue
+			}
+			assert.Contains(t, rw.Body.String(), `<meta name="go-import" content="`+tc.want+`">`, tc.host+tc.path)
+		}
+	}
+}
+
 func TestGoVanity_ConfigValidation(t *testing.T) {
 	t.Parallel()
 
@@ -345,6 +379,7 @@ func TestGoVanity_ConfigValidation(t *testing.T) {
 		{name: "missing org and domains", cfg: dynamic.GoVanity{GitHost: "git.hanzo.ai"}},
 		{name: "invalid gitHost", cfg: dynamic.GoVanity{GitHost: "git.hanzo.ai/bad", Org: "hanzoai"}},
 		{name: "invalid domain", cfg: dynamic.GoVanity{GitHost: "git.hanzo.ai", Domains: map[string]string{"bad host": "hanzoai"}}},
+		{name: "invalid folder", cfg: dynamic.GoVanity{GitHost: "git.hanzo.ai", Domains: map[string]string{"hanzo.ai/a/b": "hanzoai"}}},
 		{name: "invalid org", cfg: dynamic.GoVanity{GitHost: "git.hanzo.ai", Org: "../escape"}},
 		{name: "invalid branch", cfg: dynamic.GoVanity{GitHost: "git.hanzo.ai", Org: "hanzoai", DefaultBranch: "main\"xss"}},
 		{name: "invalid vcs", cfg: dynamic.GoVanity{GitHost: "git.hanzo.ai", Org: "hanzoai", VCS: "git;rm"}},

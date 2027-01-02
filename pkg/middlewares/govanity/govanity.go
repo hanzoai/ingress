@@ -6,6 +6,9 @@
 // directly from the edge with escaped <meta name="go-import"> and
 // <meta name="go-source"> tags backed by a pre-parsed domain table, a pooled
 // render buffer, and a lock-free sharded copy-on-write response cache.
+//
+// A configured domain is a host ("example.com") or a host with one folder
+// ("example.com/team"), whose modules belong to their own organization.
 package govanity
 
 import (
@@ -240,7 +243,8 @@ func (c *responseCache) put(host, repo string, resp *cachedResponse) {
 type goVanity struct {
 	next       http.Handler
 	name       string
-	hosts      map[string]*resolvedOrg
+	hosts      map[string]*resolvedOrg // by host, or by host/folder
+	folders    map[string]bool         // the folders in hosts
 	defaultOrg *resolvedOrg
 	cache      *responseCache
 	bufPool    sync.Pool
@@ -285,11 +289,15 @@ func New(ctx context.Context, next http.Handler, config dynamic.GoVanity, name s
 	}
 
 	hosts := make(map[string]*resolvedOrg, len(config.Domains)+len(config.Orgs))
+	folders := make(map[string]bool)
 
 	for rawDomain, rawOrg := range config.Domains {
-		domain := canonicalHost(rawDomain)
-		if !validHost(domain) {
+		domain, folder, ok := parseDomain(rawDomain)
+		if !ok {
 			return nil, fmt.Errorf("govanity: invalid domain %q", rawDomain)
+		}
+		if folder != "" {
+			folders[folder] = true
 		}
 		org := strings.TrimSpace(rawOrg)
 		if !validOrgSlug(org) {
@@ -302,9 +310,12 @@ func New(ctx context.Context, next http.Handler, config dynamic.GoVanity, name s
 	}
 
 	for rawDomain, orgCfg := range config.Orgs {
-		domain := canonicalHost(rawDomain)
-		if !validHost(domain) {
+		domain, folder, ok := parseDomain(rawDomain)
+		if !ok {
 			return nil, fmt.Errorf("govanity: invalid org domain %q", rawDomain)
+		}
+		if folder != "" {
+			folders[folder] = true
 		}
 
 		org := strings.TrimSpace(orgCfg.Org)
@@ -388,6 +399,7 @@ func New(ctx context.Context, next http.Handler, config dynamic.GoVanity, name s
 		next:       next,
 		name:       name,
 		hosts:      hosts,
+		folders:    folders,
 		defaultOrg: defOrg,
 		cache:      cache,
 		bufPool: sync.Pool{
@@ -416,6 +428,17 @@ func (g *goVanity) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 
 	repo, repoOK := extractRepo(r.URL.Path)
 
+	// A folder such as hanzo.ai/inc has its own organization; the repository is
+	// the segment after it.
+	if repoOK && g.folders[repo] {
+		host := canonicalHost(r.Host) + "/" + repo
+		if entry := g.hosts[host]; entry != nil {
+			repo, repoOK = extractRepo(strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/"), repo))
+			g.serve(rw, r, host, repo, repoOK, entry)
+			return
+		}
+	}
+
 	// Lock-free single-lookup fast path: entries are only inserted into g.cache
 	// after canonicalizing and authorizing the host, so a hit on r.Host proves
 	// both host authorization and canonical form without a second map lookup.
@@ -441,7 +464,11 @@ func (g *goVanity) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 			entry = g.defaultOrg
 		}
 	}
+	g.serve(rw, r, host, repo, repoOK, entry)
+}
 
+// serve answers with the tags of one repository, from the cache when it can.
+func (g *goVanity) serve(rw http.ResponseWriter, r *http.Request, host, repo string, repoOK bool, entry *resolvedOrg) {
 	if !repoOK {
 		http.NotFound(rw, r)
 		return
@@ -509,7 +536,7 @@ func writeVanityResponse(rw http.ResponseWriter, method string, resp *cachedResp
 }
 
 // renderHTML appends the go-import / go-source HTML document to dst.
-// Callers guarantee domain satisfies validHost ([a-z0-9.-]) and importSlug /
+// Callers guarantee domain satisfies parseDomain and importSlug /
 // targetRepo satisfy validRepoSlug ([a-zA-Z0-9._-]), which contain no HTML
 // metacharacters; all static org fields are pre-escaped in newResolvedOrg.
 func renderHTML(dst []byte, domain, importSlug string, entry *resolvedOrg) []byte {
@@ -567,6 +594,20 @@ func isGoGet(rawQuery string) bool {
 		}
 	}
 	return false
+}
+
+// parseDomain reads a configured domain, "host" or "host/folder", into its key
+// in hosts and its folder.
+func parseDomain(raw string) (key, folder string, ok bool) {
+	host, folder, nested := strings.Cut(strings.TrimSpace(raw), "/")
+	host = canonicalHost(host)
+	if !validHost(host) {
+		return "", "", false
+	}
+	if !nested {
+		return host, "", true
+	}
+	return host + "/" + folder, folder, validRepoSlug(folder)
 }
 
 // canonicalHost strips port, trailing dot, and optional leading "www.", and
