@@ -359,8 +359,8 @@ func TestBuildContracts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("walk repo: %v", err)
 		}
-		if len(scripts) != 1 || scripts[0] != "scripts/download-modules.sh" {
-			t.Fatalf("shell scripts in repo = %v, want only [scripts/download-modules.sh]", scripts)
+		if len(scripts) != 0 {
+			t.Fatalf("shell scripts in repo = %v, want none", scripts)
 		}
 	})
 }
