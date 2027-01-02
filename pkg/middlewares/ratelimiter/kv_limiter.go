@@ -8,7 +8,7 @@ import (
 	"time"
 
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 	"github.com/rs/zerolog"
 	"golang.org/x/time/rate"
 	"hanzo.ai/ingress/pkg/config/dynamic"

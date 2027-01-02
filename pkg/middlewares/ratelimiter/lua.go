@@ -3,7 +3,7 @@ package ratelimiter
 import (
 	"context"
 
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 )
 
 type KVClient interface {

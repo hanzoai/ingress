@@ -51,7 +51,7 @@ modules() {
 # version before Go can try a vanity Git path and synthesize a go.mod.
 set -f
 pins=$(awk '$1=="require" {sub(/^require[[:space:]]+/, "")}
-    $1 ~ /^(hanzo[.]ai|zap-proto[.]io)\// && $2 ~ /^v/ && $1 != "hanzo.ai/ingress/dynamic/ext" && $1 != "hanzo.ai/kv/v10" {print $1 "@" $2}' go.mod)
+    $1 ~ /^(hanzo[.]ai|zap-proto[.]io)\// && $2 ~ /^v/ && $1 != "hanzo.ai/ingress/dynamic/ext" && $1 != "hanzo.ai/kv" {print $1 "@" $2}' go.mod)
 [ -n "$pins" ] || { echo 'missing pinned vanity modules' >&2; exit 1; }
 # shellcheck disable=SC2086
 modules GOPROXY=https://pkg.hanzo.ai/v1/packages/hanzoai/go GONOPROXY=none 'GOVCS=*:off' \

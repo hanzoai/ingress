@@ -13,7 +13,7 @@ import (
 	"time"
 
 	ptypes "github.com/hanzoai/ingress-parser/types"
-	"hanzo.ai/kv/v10"
+	"hanzo.ai/kv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vulcand/oxy/v2/utils"
