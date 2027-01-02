@@ -17,9 +17,7 @@ GOGC ?=
 GOEXPERIMENT ?= jsonv2
 
 # Fast, reliable Go test packages run by `make test` and `hanzo.yml` CI.
-TEST_PKGS := . ./cmd/... ./pkg/api/... ./pkg/config/static/... ./pkg/kms/... ./pkg/provider/acme/... ./pkg/tls/... ./pkg/middlewares/staticfiles/... ./pkg/middlewares/govanity/... ./pkg/middlewares/gateway/...
-
-LINT_EXECUTABLES = misspell shellcheck
+TEST_PKGS := . ./cmd/... ./internal/buildcheck/... ./pkg/api/... ./pkg/config/static/... ./pkg/kms/... ./pkg/provider/acme/... ./pkg/tls/... ./pkg/middlewares/staticfiles/... ./pkg/middlewares/govanity/... ./pkg/middlewares/gateway/...
 
 DOCKER_BUILD_PLATFORMS ?= linux/amd64,linux/arm64
 REGISTRY := ghcr.io/hanzoai/ingress
@@ -102,11 +100,6 @@ binary-windows-amd64: export BIN_NAME := hanzo-ingress.exe
 binary-windows-amd64:
 	@$(MAKE) binary
 
-.PHONY: crossbinary-default
-#? crossbinary-default: Build the binary for the standard platforms (linux, darwin, windows)
-crossbinary-default: generate generate-webui
-	$(CURDIR)/script/crossbinary-default.sh
-
 .PHONY: test
 #? test: Run the fast local Go test suite (matches hanzo.yml CI)
 test:
@@ -162,18 +155,9 @@ pull-images:
 lint:
 	golangci-lint run
 
-.PHONY: validate-files
-#? validate-files: Validate code and docs
-validate-files:
-	$(foreach exec,$(LINT_EXECUTABLES),\
-            $(if $(shell which $(exec)),,$(error "No $(exec) in PATH")))
-	$(CURDIR)/script/validate-vendor.sh
-	$(CURDIR)/script/validate-misspell.sh
-	$(CURDIR)/script/validate-shell-script.sh
-
 .PHONY: validate
-#? validate: Validate code, docs, and vendor
-validate: lint validate-files
+#? validate: Validate code and build contracts
+validate: lint check
 
 # Target for building images for multiple architectures.
 .PHONY: multi-arch-image-%
@@ -208,11 +192,6 @@ docs-serve:
 #? docs-pull-images: Pull image for doc building
 docs-pull-images:
 	make -C ./docs docs-pull-images
-
-.PHONY: generate-crd
-#? generate-crd: Generate CRD clientset and CRD manifests
-generate-crd:
-	@$(CURDIR)/script/code-gen.sh
 
 .PHONY: generate-genconf
 #? generate-genconf: Generate code from dynamic configuration

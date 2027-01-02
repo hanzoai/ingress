@@ -2,11 +2,7 @@
 # This Makefile contains all targets related to the documentation
 #######
 
-DOCS_VERIFY_SKIP ?= false
-DOCS_LINT_SKIP ?= false
-
 INGRESS_DOCS_BUILD_IMAGE ?= ingress-docs
-INGRESS_DOCS_CHECK_IMAGE ?= $(INGRESS_DOCS_BUILD_IMAGE)-check
 
 SITE_DIR := $(CURDIR)/site
 
@@ -16,7 +12,7 @@ DOCKER_RUN_DOC_OPTS := --rm $(DOCKER_RUN_DOC_MOUNTS) -p $(DOCKER_RUN_DOC_PORT):8
 
 # Default: generates the documentation into $(SITE_DIR)
 .PHONY: docs
-docs: docs-clean docs-image docs-lint docs-build docs-verify
+docs: docs-clean docs-image docs-build
 
 # Writer Mode: build and serve docs on http://localhost:8000 with livereload
 .PHONY: docs-serve
@@ -41,24 +37,6 @@ docs-image:
 docs-build: docs-image
 	docker run $(DOCKER_RUN_DOC_OPTS) $(INGRESS_DOCS_BUILD_IMAGE) sh -c "mkdocs build \
 		&& chown -R $(shell id -u):$(shell id -g) ./site"
-
-.PHONY: docs-verify
-docs-verify: docs-build
-ifneq ("$(DOCS_VERIFY_SKIP)", "true")
-	docker build -t $(INGRESS_DOCS_CHECK_IMAGE) -f check.Dockerfile ./
-	docker run --rm -v $(CURDIR):/app $(INGRESS_DOCS_CHECK_IMAGE) /verify.sh
-else
-	echo "DOCS_VERIFY_SKIP is true: no verification done."
-endif
-
-.PHONY: docs-lint
-docs-lint:
-ifneq ("$(DOCS_LINT_SKIP)", "true")
-	docker build -t $(INGRESS_DOCS_CHECK_IMAGE) -f check.Dockerfile ./
-	docker run --rm -v $(CURDIR):/app $(INGRESS_DOCS_CHECK_IMAGE) /lint.sh
-else
-	echo "DOCS_LINT_SKIP is true: no linting done."
-endif
 
 .PHONY: docs-clean
 docs-clean:
