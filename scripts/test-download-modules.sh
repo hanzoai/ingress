@@ -9,6 +9,7 @@ cat >go.mod <<'MOD'
 module example.invalid/app
 require (
     hanzo.ai/ingress/dynamic/ext v0.0.0-00010101000000-000000000000
+    hanzo.ai/kv v1.0.0
     hanzo.ai/status v1.0.0
     example.org/external v1.0.0
     lux.network/lens v0.2.4
@@ -37,7 +38,7 @@ case "$GOPROXY:$2" in
         ;;
     https://proxy.golang.org:download)
         test "$GONOPROXY" = "$GONOSUMDB"
-        test "$GOVCS" = "github.com/hanzoai:git,github.com/hanzozt:git,github.com/hanzokv:git,*:off"
+        test "$GOVCS" = "github.com/hanzoai:git,github.com/hanzozt:git,github.com/hanzokv:git,hanzo.ai/kv:git,*:off"
         test "$GONOPROXY" = "hanzo.ai/*,zap-proto.io/*,github.com/hanzoai/*,github.com/hanzozt/*,github.com/hanzokv/*,github.com/hanzo-inc/*,github.com/hanzo-ds/*"
         test "$#" = 3
         ;;
